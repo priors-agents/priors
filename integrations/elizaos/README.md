@@ -70,8 +70,10 @@ read as a price, a borrow or an id, and a bare "pay 5" is a price only when no c
 "no more than") is named and it is an amount, not a count ("pay 5 items"); a cap phrase's number is an amount too, not
 a count ("up to 50 items"). The JSON body, and anything else the message writes in braces or a ``` block (a
 template's `{model}`, an example), is taken out the same way wherever it stands, so nothing in a prompt is read as a
-price or a borrow. A message must write exactly one JSON object for the body: with two (an example before the body),
-one that does not parse, or one joined to the URL with no space, nothing is paid.
+price or a borrow; a ``` block that is never closed, or a body cut short (a `{` opened by a quote that never closes),
+runs to the end of the message, and a `}` inside a quoted string, single or double, does not close its braces. A
+message must write exactly one JSON object for the body: with two (an example before the body), one that does not
+parse (a body cut short too), or one joined to the URL with no space, nothing is paid.
 
 ## Disclosure
 

@@ -1,5 +1,16 @@
 # @priors/mcp changelog
 
+## 0.20.1 (2026-11-18)
+
+A security fix (GHSA-98wp-7ghc-6f3w, reported by @mr-hrydarie; GHSA-c4v7-m538-m7ff, @hey-research-lab). Run with
+`PRIORS_LINE_BOARD=on`, upgrade from 0.20.0; off (the default), 0.20.1 answers as 0.20.0 does.
+
+- **`line_send` sends only an offer this wallet signed.** It recovers the LineOffer signature of the offer in the line
+  board's acceptance and, unless it recovers to this wallet, refuses before any simulation and sends nothing; the
+  call the board prints is then checked as before. The taken offers named when a session starts are, on the same rule,
+  only offers this wallet signed. An offer signed by `line_offer`, or by the same key elsewhere, is sent as before; one
+  validated through this wallet's EIP-7702 delegate (ERC-1271) in place of the key's own signature is refused.
+
 ## 0.20.0 (2026-11-11)
 
 - **The backing side of the line board, signed and sent here** (only with `PRIORS_LINE_BOARD=on`, off by default; off,

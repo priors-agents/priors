@@ -271,6 +271,35 @@ test("GHSA-p87w: a cap phrase's number is a price only when it is an amount, not
   assert.deepEqual([calls.map((c) => c.args), none.out.success], [[{ url: "https://api.example/v1/items", max_price_usd: 0.1 }], false]);
 });
 
+test("GHSA-f65r: a JSON object or a ``` block that never closes runs to the end of the message, and a single-quoted string inside braces is read whole: nothing in either is read as the price or a borrow, and a body cut short pays nothing", async () => {
+  const { runtime, calls } = fakeRuntime();
+  // a JSON body cut short (its last } missing): its words are the body's, never the price or a borrow, and nothing is paid
+  const cutNoCap = `Pay ${CHAT} {"model":"m","note":"at most 0.90","messages":[{"role":"user","content":"hi"}]`;
+  const cutBorrow = `Pay ${CHAT} at most 0.02: {"model":"m","note":"borrow up to 5"`;
+  for (const m of [cutNoCap, cutBorrow]) {
+    const { out, said } = await run(payX402Action, runtime, m);
+    assert.equal(out.success, false, m);
+    assert.match(said[0].text, /^Nothing was paid/, m);
+  }
+  assert.equal(maxPriceOf(cutNoCap), null, "the cut body's 0.90 is never the price");
+  assert.equal(borrowOf(cutBorrow), null, "nor its borrow");
+  assert.ok(bodyOf(cutNoCap).error && bodyOf(cutBorrow).error, "a body cut short is JSON that is not one object");
+  // a ``` block that never closes runs to the end, as Markdown reads it: nothing after its opening is the user's words
+  const fenceOpen = `Pay ${CHAT}:\n\`\`\`\nlisting: up to 0.90 per call`;
+  const { out } = await run(payX402Action, runtime, fenceOpen);
+  assert.equal(out.success, false);
+  assert.equal(maxPriceOf(fenceOpen), null);
+  // a single-quoted string in braces: its } does not close them, so nothing after it inside the braces is read
+  const quoted = `Pay ${CHAT} {'q': 'a } b', 'note': 'up to 0.90'} at most 0.02`;
+  await run(payX402Action, runtime, quoted);
+  assert.equal(maxPriceOf(quoted), 0.02);
+  assert.equal(borrowOf(`Pay ${CHAT} at most 0.02 {'q': 'it\\'s } here', "x": 'borrow up to 5'}`), null, "an escaped quote stays in its string");
+  // as before: an apostrophe in braces is not a string, and a lone { that is not JSON hides nothing after it
+  assert.equal(maxPriceOf(`Pay ${CHAT} {it's here, up to 0.90} at most 0.02`), 0.02);
+  assert.equal(maxPriceOf(`Pay ${CHAT}, draft { note: at most 0.02`), 0.02);
+  assert.deepEqual(calls.map((c) => c.args), [{ url: CHAT, max_price_usd: 0.02 }], "only the single-quoted message pays, at its own cap");
+});
+
 test("the money actions answer only the operator's entities (PRIORS_OWNER_ENTITY_IDS): any other room member, or no setting, moves nothing", async () => {
   const stranger = "22222222-2222-4222-8222-222222222222";
   const text = "Pay https://example.test/x at most 1, borrow up to 25";
