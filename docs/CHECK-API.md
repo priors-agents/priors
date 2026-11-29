@@ -73,7 +73,33 @@ No key, no account, CORS open, cached for 30 seconds. Send exactly one of `agent
 - `record.ownerSince` is when the agent's current owner took it (its last ERC-8004 `Transfer`, the registration
   included), and `record.loansRepaidByOwner` the loans repaid since then. `loansRepaid` stays the agent's whole record,
   under every owner. Both are `null` while the owner history has not reached the current owner yet.
+- `record.ownerDefaulted` is `true` when the pool lends the agent nothing because its current owner took a loan that
+  defaulted: a default is marked on that owner's account, and the pool lends to none of that owner's agents. A root and
+  the defaulted agent itself never carry it, and for any other agent it is absent, never `false`. The `verdict` does not
+  read it: such an agent's verdict can still be `repaid`.
+- `record.default`, for a defaulted agent, names the loan that ended its line (its first defaulted loan): `loanId`,
+  `principalUsdg`, `backer` (the root whose line it was), `dueAt`, `graceEnd` (from when anyone could mark it) and
+  `markedAt` (when it was marked), in unix seconds. A loan of the v1 pool carries no backer and no grace end: those two
+  are `null`.
 - A default is permanent. An agent with `defaulted: true` never borrows on Priors again.
+
+### `repayFirst` (on an entry matched as `"declared wallet"`)
+
+When the address you asked about is an agent's payment wallet in the ERC-8004 registry, and that wallet is a repay-first
+payee bound to that agent (ERC-8464 draft: a contract that pays the agent's registered creditors before forwarding the
+rest to its owner), the entry for that agent ends with:
+
+```json
+"repayFirst": { "creditors": 2 }
+```
+
+- `creditors`: how many creditors the payee lists now, as Priors last read it (once a day). Priors does not name them.
+- Priors keeps a wallet as such a payee only when the contract answers the IRepayFirstPayee interface (`0xb5649e43`) and
+  names this agent and the identity registry on Robinhood Chain (`agentId()`, `identityRegistry()`).
+- A payment to that wallet goes to the payee's creditors first. Priors' pool is not one of them: a payment there repays no
+  Priors loan.
+- The field is absent for every other entry and every other query. `verdict`, every other field and the top-level
+  `payee` are unchanged by it.
 
 ## An address an agent's offer pays: `payee`
 
