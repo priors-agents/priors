@@ -204,9 +204,9 @@ buyer's own from then).
 
 *Built 2026-10-31: weights `2.0.5` (`sdk/score-weights.v2.0.5.json`, `leases`), the rule (`sdk/score-v2-inputs.mjs`,
 "Renting", which takes the leases as `leases`) and tests (`scripts/test-score-v2.mjs`). Published on the dev log on
-2026-11-02 (priors.trade/updates); the default from 2026-11-10 00:00 UTC, set once 2.0.4 is in force (2026-11-05).
-AgentLease (`docs/AGENT-LEASE.md`) is deployed since 2026-11-01 (`deployments/4663.agent-lease.json`), with renting
-shown on the test hosts only; 2.0.5 is to be in force before any lease shows in production.*
+2026-11-02 (priors.trade/updates); in force and the default since 2026-11-10 00:00 UTC, set once 2.0.4 was in force
+(2026-11-05). AgentLease (`docs/AGENT-LEASE.md`) is deployed since 2026-11-01 (`deployments/4663.agent-lease.json`);
+renting was shown on the test hosts only until 2.0.5 was in force, and in production since 2026-11-10.*
 
 An agent's owner can rent it out by the day (AgentLease): the renter runs the agent, sells its work on Priors and is
 paid at its own address, and the agent never moves, so its record stays its owner's. Under 2.0.0 to 2.0.4 nothing stops

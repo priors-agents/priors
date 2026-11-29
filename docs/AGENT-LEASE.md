@@ -4,7 +4,8 @@ AgentLease (`src/AgentLease.sol`) lets the owner of an ERC-8004 agent rent it ou
 the agent on Priors for that term: it sells the agent's work and takes paid jobs under its name, paid to its own
 address. It is deployed on Robinhood Chain (chain 4663) since 2026-11-01 at `0xF2299A992879764ceF0107Aa9Beb07AdfBe0e479`,
 its source verified on the explorer (exact match); its deploy record is `deployments/4663.agent-lease.json`. Priors' own
-pages offer renting only on the test site for now; the contract itself is open to anyone on chain.
+pages offered renting on the test site only until 2026-11-10, and offer it in production since: in Go mode
+(go.priors.trade) and on the board (board.priors.trade). The contract itself is open to anyone on chain.
 
 AgentLease is a separate contract beside AgentMarketV2 (`0x6a4583242B8313313E684d02aB7dc6bFf8749670`), the agent
 market. It reads the market's public views (the fee, `feeTo`, the refused list, `listingOf`, `recordHash` and
