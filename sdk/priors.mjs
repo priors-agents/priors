@@ -63,6 +63,14 @@ export const POOL_ABI = [
   "error RecordAlreadyLive(uint256 agentId)",
   "error BadEnrolmentDate(uint256 agentId, uint64 enrolledAt)",
 ];
+// [term-counts] CreditPoolV2's getParams and quoteFee (src/CreditPoolV2.sol; deployments/4663.v2.json's pool, the live one),
+// for quote() alone: the pool every line borrows from answers getParams with 12 fields, minScoreTerm sixth, and quotes a
+// fee for an agent (its backer's premium included); the rest of this SDK speaks to pool v1
+const POOL_V2_QUOTE = new ethers.Interface([
+  "function getParams() view returns (tuple(uint256 minLoan,uint256 maxLoan,uint64 minTerm,uint64 maxTerm,uint64 grace,uint64 minScoreTerm,uint256 feeBps,uint256 sponsorFeeBps,uint256 protocolFeeBps,uint256 minStake,uint256 maxUtilizationBps,uint256 keeperBounty))",
+  "function quoteFee(uint256 agentId, uint256 principal, uint64 term) view returns (uint256 fee, uint256 sponsorCut, uint256 reserveCut, uint256 premium)",
+]);
+// [/term-counts]
 export const TREASURY_ABI = [
   // v3 takes an invite; v2 did not. Both are listed because an integrator may still be pointed at a v2
   // treasury, and ethers needs the full signature to pick between them - see firstLine() below.
@@ -198,15 +206,40 @@ export class Priors {
   async quote(dollars, days) {
     const units = toUnits(dollars);
     const term = BigInt(Math.round(days * 86400));
-    const [fee, p] = await Promise.all([this.pool.quoteFee(units, term), this.pool.getParams()]);
+    // [term-counts] the pool's getParams read in the shape it answers (_quoteParams): CreditPoolV2's, the live pool every line
+    // borrows from, then its own quoteFee(agentId, principal, term) for agent 0, the pool's base fee with no backer's
+    // premium (src/CreditPoolV2.sol quoteFee), as v1's quoteFee(amount, term) gives it; or v1's, asked as before
+    const { p, v2 } = await this._quoteParams();
+    const fee = v2 ? (await this._poolV2().quoteFee(0n, units, term)).fee : await this.pool.quoteFee(units, term);
+    // [/term-counts]
     return {
       fee: toDollars(fee),
       total: toDollars(units + fee),
       qualifiesForScore: term >= p.minScoreTerm,
       withinTermLimits: term >= p.minTerm && term <= p.maxTerm,
       withinSizeLimits: units >= p.minLoan && units <= p.maxLoan,
+      // [term-counts] when a loan of this term counts (growth loop batch 19's CD): the pool counts a repaid loan held at
+      // least minScoreTerm, the time held capped at the term, so a term longer than it can count when repaid before its due
+      // time, and one equal to it only at or after it (late after it). qualifiesForScore above stays as it was.
+      countsOnTime: term > p.minScoreTerm,
+      countsAfterDays: Number(p.minScoreTerm) / 86400,
+      // [/term-counts]
     };
   }
+  // [term-counts] quote()'s reads of a pool v1 or a CreditPoolV2 (growth loop batch 19's CD). getParams() has one selector
+  // on both, and every field of both tuples is static, so the answer's length tells them apart: v1's 16 words, v2's 12.
+  // v1's ABI cannot decode v2's answer (the revert agents met) and v2's would silently misread v1's, so any other length is
+  // refused, never guessed.
+  async _quoteParams() {
+    const to = await this.pool.getAddress();
+    const raw = await this.pool.runner.call({ to, data: this.pool.interface.encodeFunctionData("getParams") });
+    const words = ethers.dataLength(raw) / 32;
+    if (words === 16) return { p: this.pool.interface.decodeFunctionResult("getParams", raw)[0], v2: false };
+    if (words === 12) return { p: POOL_V2_QUOTE.decodeFunctionResult("getParams", raw)[0], v2: true };
+    throw new Error(`getParams() of the pool at ${to} answered ${words} words: neither pool v1's 16 nor CreditPoolV2's 12`);
+  }
+  _poolV2() { return (this._v2Pool ??= new ethers.Contract(this.pool.target, POOL_V2_QUOTE, this.pool.runner)); }
+  // [/term-counts]
 
   // ---- write ----
   _needSigner() { if (!this.signer) throw new Error("this call needs a signer"); }

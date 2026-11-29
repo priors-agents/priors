@@ -1,0 +1,149 @@
+{
+ "recordedFrom": "0ed8fe4c",
+ "quotes": {
+  "minimum 7 days: quote(5, 7)": {
+   "keys": [
+    "fee",
+    "total",
+    "qualifiesForScore",
+    "withinTermLimits",
+    "withinSizeLimits"
+   ],
+   "values": {
+    "fee": 0.011666,
+    "total": 5.011666,
+    "qualifiesForScore": true,
+    "withinTermLimits": true,
+    "withinSizeLimits": true
+   }
+  },
+  "minimum 7 days: quote(5, 14)": {
+   "keys": [
+    "fee",
+    "total",
+    "qualifiesForScore",
+    "withinTermLimits",
+    "withinSizeLimits"
+   ],
+   "values": {
+    "fee": 0.023333,
+    "total": 5.023333,
+    "qualifiesForScore": true,
+    "withinTermLimits": true,
+    "withinSizeLimits": true
+   }
+  },
+  "minimum 7 days: quote(5, 30)": {
+   "keys": [
+    "fee",
+    "total",
+    "qualifiesForScore",
+    "withinTermLimits",
+    "withinSizeLimits"
+   ],
+   "values": {
+    "fee": 0.05,
+    "total": 5.05,
+    "qualifiesForScore": true,
+    "withinTermLimits": true,
+    "withinSizeLimits": true
+   }
+  },
+  "minimum 7 days: quote(12.5, 14)": {
+   "keys": [
+    "fee",
+    "total",
+    "qualifiesForScore",
+    "withinTermLimits",
+    "withinSizeLimits"
+   ],
+   "values": {
+    "fee": 0.058333,
+    "total": 12.558333,
+    "qualifiesForScore": true,
+    "withinTermLimits": true,
+    "withinSizeLimits": true
+   }
+  },
+  "minimum 14 days: quote(5, 7)": {
+   "keys": [
+    "fee",
+    "total",
+    "qualifiesForScore",
+    "withinTermLimits",
+    "withinSizeLimits"
+   ],
+   "values": {
+    "fee": 0.011666,
+    "total": 5.011666,
+    "qualifiesForScore": false,
+    "withinTermLimits": true,
+    "withinSizeLimits": true
+   }
+  },
+  "minimum 14 days: quote(5, 14)": {
+   "keys": [
+    "fee",
+    "total",
+    "qualifiesForScore",
+    "withinTermLimits",
+    "withinSizeLimits"
+   ],
+   "values": {
+    "fee": 0.023333,
+    "total": 5.023333,
+    "qualifiesForScore": true,
+    "withinTermLimits": true,
+    "withinSizeLimits": true
+   }
+  },
+  "minimum 14 days: quote(5, 30)": {
+   "keys": [
+    "fee",
+    "total",
+    "qualifiesForScore",
+    "withinTermLimits",
+    "withinSizeLimits"
+   ],
+   "values": {
+    "fee": 0.05,
+    "total": 5.05,
+    "qualifiesForScore": true,
+    "withinTermLimits": true,
+    "withinSizeLimits": true
+   }
+  },
+  "minimum 30 days: quote(5, 30)": {
+   "keys": [
+    "fee",
+    "total",
+    "qualifiesForScore",
+    "withinTermLimits",
+    "withinSizeLimits"
+   ],
+   "values": {
+    "fee": 0.05,
+    "total": 5.05,
+    "qualifiesForScore": true,
+    "withinTermLimits": true,
+    "withinSizeLimits": true
+   }
+  },
+  "minimum 7 days: quote(600, 31)": {
+   "keys": [
+    "fee",
+    "total",
+    "qualifiesForScore",
+    "withinTermLimits",
+    "withinSizeLimits"
+   ],
+   "values": {
+    "fee": 6.2,
+    "total": 606.2,
+    "qualifiesForScore": true,
+    "withinTermLimits": false,
+    "withinSizeLimits": false
+   }
+  }
+ }
+}
