@@ -20,6 +20,15 @@ import { ethers } from "ethers";
 import { resolve, isDevChain, toUnits, fromUnits, formatUsd } from "../sdk/env.mjs";
 
 const args = process.argv.slice(2);
+// A private key on the command line is refused before anything runs (exit 2, no RPC request), as the v2 CLI refuses it
+// (GHSA-w247): `register --uri <key>` would write it on chain as the identity's URI, readable by anyone (GHSA-h9vj), and
+// any argument lands in shell history. 64 hex digits not part of a longer run, in any argument, glued to other text too
+// (PRIVATE_KEY=0x…, key:0x…, a URL), as @priors/mcp's looksLikeKey reads it; the key is never repeated.
+const looksLikeKey = (s) => /(^|[^0-9a-fA-F])(0x)?[0-9a-fA-F]{64}($|[^0-9a-fA-F])/.test(String(s));
+if (args.some(looksLikeKey)) {
+  console.error("a private key was passed on the command line: refused. Put it in PRIVATE_KEY instead (and rotate it; it is now in your shell history)");
+  process.exit(2);
+}
 const cmd = args[0];
 // Split once, by position: a value-carrying flag consumes the token after it, everything else is positional.
 // (Matching on value rather than index would mis-parse `borrow 5 5 7`, where the same token appears twice.)
