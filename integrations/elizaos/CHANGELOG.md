@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.3 (2026-11-18)
+
+A security fix (GHSA-f65r-wprp-x48q, reported by @mr-hrydarie). 0.3.2 should be upgraded.
+
+- **The parser hides words in an unclosed body or block.** A `{` that a quote opens and that never closes (a JSON body
+  cut short) runs to the end of the message, and such a body is not a JSON object, so nothing is paid; a ``` block
+  that never closes runs to the end of the message, as Markdown reads it; and inside braces a single-quoted string is
+  read whole where a string can open (after `{`, `[`, `,` or `:`), so a `}` inside it does not close the braces, while
+  an apostrophe in words is still no string. None of their words is read as the price, a borrow or an id. A lone `{`
+  that is not JSON and never closes still hides nothing after it, as in 0.3.2.
+
+Still on `@priors/mcp` 0.19.1.
+
 ## 0.3.2 (2026-11-10)
 
 Security fixes from the private reports of 2026-11-07 by @pa-khan (GHSA-p87w-g46g-5w3h) and 2026-11-08 by @mr-hrydarie

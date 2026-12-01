@@ -135,8 +135,8 @@ reversed after the transaction: the USDG is the payee's, the loan is the agent's
   `PRIORS_MAX_SPEND_DAY_USD`). The loan is the agent's, repaid as any other (`repay`).
 
 Their calls, rules and refusal codes are `packages/mcp/src/line-key-core.cjs`. Setting a key up stays the owner's: the
-two transactions above, from the wallet that owns the agent. A screen in Priors' Go mode that sets one up from a Priors
-account runs on Priors' test site only for now; nothing of it is public yet.
+two transactions above, from the wallet that owns the agent. Go mode's Spending key, in an agent's panel at
+go.priors.trade, sets one up from a Priors account: on Priors' test site first, and in production since 2026-11-10.
 
 Priors' work board takes a job paid through a key: a receipt holding the key's `Paid` to the worker's registry wallet,
 for at least the budget, with the pool's transfer of that amount beside it, from an agent the award's payer owns.

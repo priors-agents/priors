@@ -9,19 +9,22 @@ const URL_RE = /https?:\/\/\S+/gi;
 const urlSpans = (t) => [...t.matchAll(URL_RE)].map((m) => [m.index, m.index + m[0].length]);
 const inSpans = (spans, i) => spans.some(([s, e]) => i >= s && i < e);
 
-/** Where the {...} that opens at `start` closes (the index after its "}"), strings read as JSON spells them; -1 if never.
- * `memo` keeps what one scan learns of every { it passes outside a string (a scan from there would read the same), so a
- * run of braces that never close is scanned once, not once per brace. */
+/** Where the {...} that opens at `start` closes (the index after its "}"), strings read as JSON spells them, and a
+ * single-quoted one too where a string can open (after {, [, "," or ":"), so a } inside 'a } b' does not close the braces
+ * while an apostrophe in words ({it's}) is no string; -1 if never. `memo` keeps what one scan learns of every
+ * { it passes outside a string (a scan from there would read the same), so a run of braces that never close is scanned
+ * once, not once per brace. */
 function closeOf(t, start, memo = new Map()) {
   if (memo.has(start)) return memo.get(start);
   const open = [];
-  let inStr = false, esc = false;
+  let quote = null, esc = false, prev = "";
   for (let i = start; i < t.length; i++) {
     const c = t[i];
-    if (inStr) { if (esc) esc = false; else if (c === "\\") esc = true; else if (c === "\"") inStr = false; continue; }
-    if (c === "\"") inStr = true;
+    if (quote) { if (esc) esc = false; else if (c === "\\") esc = true; else if (c === quote) { quote = null; prev = c; } continue; }
+    if (c === "\"" || (c === "'" && prev !== "" && "{[,:".includes(prev))) quote = c;
     else if (c === "{") open.push(i);
     else if (c === "}" && open.length) { memo.set(open.pop(), i + 1); if (!open.length) return i + 1; }
+    if (c.trim()) prev = c;
   }
   for (const j of open) memo.set(j, -1);
   return -1;
@@ -31,11 +34,13 @@ function closeOf(t, start, memo = new Map()) {
 const objectOf = (s) => { try { const v = JSON.parse(s); return v && typeof v === "object" && !Array.isArray(v) ? JSON.stringify(v) : null; } catch { return null; } };
 
 /**
- * The message's objects: each ``` block, and each balanced {...} that opens outside a URL and outside a ``` block (one
- * that never closes is skipped). Each is { start, end, json, body }: `json` when it is written as JSON (a block holding
- * { or [, a {...} opening with a quote or closing at once), `body` the JSON object it holds as compact JSON, or null.
- * None of their text is the message's own words: a request body, an example of one, a template's {model}. A brace
- * inside a URL is the URL's (GHSA-p87w): it was taken for the body, and taking it out cut the URL in two.
+ * The message's objects: each ``` block, and each balanced {...} that opens outside a URL and outside a ``` block. A
+ * ``` block that never closes runs to the end of the message, as Markdown reads it, and so does a { that never closes
+ * when a quote opens it (a JSON body cut short: its words are the body's); any other { that never closes is
+ * skipped (a lone brace hides nothing). Each is { start, end, json, body }: `json` when it is written as JSON (a block
+ * holding { or [, a {...} opening with a double quote or closing at once), `body` the JSON object it holds as compact
+ * JSON, or null. None of their text is the message's own words: a request body, an example of one, a template's
+ * {model}. A brace inside a URL is the URL's (GHSA-p87w): it was taken for the body, and taking it out cut the URL in two.
  */
 function objectsOf(text) {
   const t = String(text || ""), urls = urlSpans(t), out = [], memo = new Map();
@@ -50,13 +55,11 @@ function objectsOf(text) {
         i = objEnd + after[0].length;
         continue;
       }
-      const close = t.indexOf("```", i + 3);
-      if (close >= 0) {
-        const inner = t.slice(i + 3, close).replace(/^json\b/i, "").trim();
-        out.push({ start: i, end: close + 3, json: /^[{[]/.test(inner), body: objectOf(inner) });
-        i = close + 3;
-        continue;
-      }
+      const close = t.indexOf("```", i + 3), end = close >= 0 ? close + 3 : t.length;
+      const inner = t.slice(i + 3, close >= 0 ? close : t.length).replace(/^json\b/i, "").trim();
+      out.push({ start: i, end, json: /^[{[]/.test(inner), body: objectOf(inner) });
+      i = end;
+      continue;
     }
     if (t[i] === "{" && !inSpans(urls, i)) {
       const end = closeOf(t, i, memo);
@@ -66,6 +69,10 @@ function objectsOf(text) {
         i = end;
         continue;
       }
+      const opened = /\{\s*(["'])/y;
+      opened.lastIndex = i;
+      const q = opened.exec(t);
+      if (q) { out.push({ start: i, end: t.length, json: q[1] === "\"", body: null }); break; }
     }
     i++;
   }

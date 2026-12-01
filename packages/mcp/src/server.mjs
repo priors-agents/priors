@@ -1407,6 +1407,11 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         let f, c, q;
         try { f = LMS.offerOf(x.offer); c = LMS.consentOf(acc.consent); q = LMS.requestOf(x.request.request); } catch (_) { continue; }
         if (f.sponsorId !== root || c.sponsorId !== root || c.agentId !== q.agentId || LMS.offerId(f) !== x.id.toLowerCase() || Number(c.deadline) <= nowS) continue;
+        // named only when the offer is this wallet's own LineOffer signature, as line_send sends only that: the board's
+        // word alone names no amount
+        let sig;
+        try { sig = LMS.bytesOf(x.signature); } catch (_) { continue; }
+        if (String(LMS.ecdsa(LMS.MARKET_DOMAIN, LMS.OFFER_TYPES, f, sig).signer || "").toLowerCase() !== me) continue;
         out.push({ requestId: String(x.request.id).toLowerCase(), agent: q.agentId, root, amount: f.amount, deadline: Number(c.deadline), nonce: c.nonce });
       }
     }
@@ -3833,7 +3838,8 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     //     acceptance itself (the request, the offer, the agent owner's consent and its signature: sdk/line-market.mjs
     //     vouchCall) and checked as Go mode checks it (web/line-answer.js callCheck: from this wallet, for the request's
     //     agent, to this package's own pool, on chain 4663, its calldata the pool's own encoding of its arguments), refused
-    //     one byte off; the consent's end against this clock; PRIORS_MAX_BACK_DAY_USD; then simulated from this wallet,
+    //     one byte off, and refused unless the offer's LineOffer signature recovers to this wallet; the consent's end
+    //     against this clock; PRIORS_MAX_BACK_DAY_USD; then simulated from this wallet,
     //     the pool's own reason for a refusal (LoanOpen, ConsentExpired, InsufficientBacking...), and sent (dry_run:
     //     listed, nothing sent).
     //   line_back_own: Builder mode's one-owner path (web/wallet.js doVouch) from a runtime: a root and an agent this
@@ -4038,7 +4044,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
 
     tool("line_send", {
       title: "Send the line of a taken offer",
-      description: `Send the line of an offer of this wallet's root that the agent's owner took on Priors' line board: give the request's id. It reads the board's acceptance (the offer, the agent owner's consent and its signature), rebuilds the pool's vouchWithConsent call from it and checks the call the board prints against it as Go mode does (from this wallet, the root's owner in the ERC-8004 registry, for the request's agent, to the pool, on chain 4663, the pool's own encoding byte for byte), checks the consent has not ended${backDayCap === null ? "" : ` and the day's cap (at most ${amount(backDayCap)} USDG of line a UTC day from this wallet, PRIORS_MAX_BACK_DAY_USD)`}, simulates it from this wallet, then sends it: one transaction, its gas paid in this wallet's ETH. A refusal gives the pool's own reason (a loan open, an ended consent, too little free backing) or the check's, and sends nothing. The line moves the root's free backing into the agent's line: a default on it is paid from the root's stake. Call it with dry_run: true first (checked, simulated and listed, nothing sent), state its answer to the user and get their go-ahead.`,
+      description: `Send the line of an offer of this wallet's root that the agent's owner took on Priors' line board: give the request's id. It reads the board's acceptance (the offer, the agent owner's consent and its signature), refuses an offer this wallet did not sign (its LineOffer signature, recovered here), rebuilds the pool's vouchWithConsent call from it and checks the call the board prints against it as Go mode does (from this wallet, the root's owner in the ERC-8004 registry, for the request's agent, to the pool, on chain 4663, the pool's own encoding byte for byte), checks the consent has not ended${backDayCap === null ? "" : ` and the day's cap (at most ${amount(backDayCap)} USDG of line a UTC day from this wallet, PRIORS_MAX_BACK_DAY_USD)`}, simulates it from this wallet, then sends it: one transaction, its gas paid in this wallet's ETH. A refusal gives the pool's own reason (a loan open, an ended consent, too little free backing) or the check's, and sends nothing. The line moves the root's free backing into the agent's line: a default on it is paid from the root's stake. Call it with dry_run: true first (checked, simulated and listed, nothing sent), state its answer to the user and get their go-ahead.`,
       inputSchema: {
         request_id: z.string().regex(/^0x[0-9a-fA-F]{64}$/).describe("The request's id (its EIP-712 hash): 0x and 64 hex characters, as the session's start or the board names it."),
         dry_run: z.boolean().optional().describe("true: check, simulate and list the call, send nothing."),
@@ -4070,6 +4076,17 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       const rebuilt = LM.vouchCall({ request: { request: q }, offer: { offer: f, signer: offerSigner }, consent: c, signature: sig, pool: addresses.pool, chainId: 4663 });
       const call = acc.call && typeof acc.call === "object" ? acc.call : {};
       if (!same(call.from, me.address) || !same(offerSigner, me.address)) throw new ToolError(`Not sent: the line board's call for this offer is not this wallet's to send (it names ${oneLine(String(call.from ?? "no sender"), 60)}). ${SENT_NOTHING}`);
+      // the offer itself: this wallet's own LineOffer signature, recovered here. The call above is rebuilt from the board's
+      // record, and the pool's Consent names no amount, so this signature alone says the root's owner offered this amount
+      // at this premium on this request
+      // SHORTCUT: the key's own ECDSA signature only, as line_offer signs here; an offer this wallet's EIP-7702 delegate
+      // validated instead (ERC-1271, line-market.mjs rootSigner's contract path) is refused. Add that path if a root
+      // running this server needs to send offers it signed through its delegate.
+      let offerSig = null;
+      try { offerSig = LM.bytesOf(acc.offer.signature); } catch (_) { offerSig = null; }
+      if (!offerSig || !same(LM.ecdsa(LM.MARKET_DOMAIN, LM.OFFER_TYPES, f, offerSig).signer, me.address)) {
+        throw new ToolError(`Not sent: the line board's acceptance names an offer of ${amount(units)} USDG at a premium of ${bpsText(f.premiumBps)} from root #${root} that this wallet did not sign: its LineOffer signature does not recover to this wallet (${me.address}), and line_send sends only an offer this wallet signed. ${SENT_NOTHING}`);
+      }
       const ca = call.args && typeof call.args === "object" ? call.args : {}, cc = ca.c && typeof ca.c === "object" ? ca.c : {};
       let encoded = null;
       try { encoded = POOL_SEND.encodeFunctionData("vouchWithConsent", [ca.sponsorId, ca.agentId, ca.amount, ca.premiumBps, [cc.agentId, cc.sponsorId, cc.owner, cc.maxPremiumBps, cc.nonce, cc.deadline], ca.sig]); } catch (_) { encoded = null; }

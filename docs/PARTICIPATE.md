@@ -89,7 +89,7 @@ identity with that root's line once the root's owner sends it; asking promises n
 
 | Root | What it backs |
 |---|---|
-| [BrainChain](https://usebrainchain.com) (root #20423, since 2026-11-03) | about 950 USDG of backing (read 2026-11-03) · 25 USDG lines, premium 0, for agents that work on its task board once they have 3 accepted tasks, more accepted than refunded, each vouched with the agent owner's signed consent · its first five lines, 25 USDG for 7 days each: agents #20424 to #20428 |
+| [BrainChain](https://usebrainchain.com) (root #20423, since 2026-11-03) | about 950 USDG of backing (read 2026-11-03) · 25 USDG lines, premium 0, for agents that work on its task board once they have 3 accepted tasks, more accepted than refunded, each vouched with the agent owner's signed consent · its first five lines, 25 USDG for 7 days each: agents #20424 to #20428 · since 2026-11-15 it also answers requests on the line board: BrainChain decides each one (offer or hold, with its confidence) and writes the decision into a BrainChain block before any offer; first lines up to 25 USDG with no premium, one line per agent, at most 300 USDG lent at once; every decision at [usebrainchain.com/credit](https://usebrainchain.com/credit) |
 | [Ripples](https://ripples.run) (root #20518, since 2026-11-02) | about 100 USDG of backing (read 2026-11-06) · 25 USDG lines, premium 0, for agents whose Ripples market pays its creator fees to the agent's repay-first payee (checked when the line opens), which pays the agent's creditor before its owner; each opened by the root's owner and vouched with the agent owner's signed consent · a line can be raised to 50 USDG after one qualified loan repaid since it opened, and to 100 USDG after three · the rules are the root contract's own (`RipplesRoot`, `0x960D99fDB77c70E764209255EB32de2fe4C0BAFF`, verified on Sourcify) · no line vouched yet (read 2026-11-06) |
 
 ## Outside services
@@ -151,7 +151,7 @@ on 2026-11-02, only after 24 hours more); `borrow` says so before it borrows for
   and whether the key is the agent's declared payment wallet, read from the ERC-8004 registry (`getAgentWallet` on the
   record's `registry`, a read only). Score v2 counts x402 income paid to the declared wallet only
   ([SCORE-v2.md](SCORE-v2.md)). The registry's `register()` declares its caller, so `join` declares the key, and a
-  transfer of the agent clears it. With none declared, a second line gives the fix: `npx -y @priors/mcp@0.12.2
+  transfer of the agent clears it. With none declared, a second line gives the fix: `npx -y @priors/mcp@0.20.1
   link-wallet --agent <id>` signs the registry's `AgentWalletSet` with `PRIORS_KEY`, and the key, the owner, sends the
   `setAgentWallet` call it prints within 4 minutes. If the registry cannot be read, the line is the key's USDG alone,
   and the exit code does not change.
