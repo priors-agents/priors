@@ -41,8 +41,10 @@ CRED_LABELS=(
   "AWS access key id"
   "private key PEM block"
 )
+# The first rule names any variable ending in KEY, Key or key, not a list of names: a list of three (PRIVATE_KEY,
+# privateKey, private_key) let PRIORS_KEY, the v2 tooling's own key variable, through, in tracked files and in history.
 CRED_PATTERNS=(
-  '(PRIVATE_KEY|privateKey|private_key)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?(0x)?[a-fA-F0-9]{64}'
+  '[A-Za-z0-9_]*(KEY|Key|key)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?(0x)?[a-fA-F0-9]{64}'
   '(MNEMONIC|mnemonic)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?(0x)?[a-fA-F0-9]{64}'
   'cfat_[A-Za-z0-9_-]{20,}'
   'sk-ant-[A-Za-z0-9_-]{20,}'
@@ -68,9 +70,13 @@ for i in "${!CRED_PATTERNS[@]}"; do
 done
 
 # The one word mnemonic that is allowed here: anvil's own published test phrase, used only on chain 31337.
-# Any *other* 12-or-more-word BIP-39-looking phrase assigned to a mnemonic variable is a real finding.
-if git ls-files -z | xargs -0 grep -hIE '(MNEMONIC|mnemonic)[^=:]*[:=][^"'"'"']*["'"'"']([a-z]+ ){11,}[a-z]+' 2>/dev/null \
-   | grep -qvF "test test test test test test test test test test test junk"; then
+# Any *other* 12-or-more-word BIP-39-looking phrase assigned to a mnemonic variable is a real finding. One rule, used by
+# the tracked-file check here and by the history scan below (which once read CRED_PATTERNS only, so a phrase committed
+# and removed passed --history clean). Its result is read from the output, not from a grep -q's status: under pipefail a
+# grep -q that stops early can make the pipeline read as "no match".
+WORD_RE='(MNEMONIC|mnemonic)[^=:]*[:=][^"'"'"']*["'"'"']([a-z]+ ){11,}[a-z]+'
+PUBLIC_PHRASE="test test test test test test test test test test test junk"
+if [ -n "$(git ls-files -z | xargs -0 grep -hIE "$WORD_RE" 2>/dev/null | grep -vF "$PUBLIC_PHRASE")" ]; then
   say_bad "a word mnemonic other than anvil's public test phrase is assigned in a tracked file"
 else
   say_ok "no non-public word mnemonic assigned in tracked files"
@@ -123,13 +129,18 @@ say_ok "every tracked top-level entry is declared"
 # ---------------------------------------------------------------- 3. history (opt-in)
 # A secret removed in a later commit is still public once the repo is. Scans every blob that ever existed.
 if [ "$history" -eq 1 ]; then
-  echo "  .. scanning every blob in history against all ${#CRED_PATTERNS[@]} credential patterns"
+  echo "  .. scanning every blob in history against all ${#CRED_PATTERNS[@]} credential patterns and the word mnemonic rule"
   # Built from the same array as the tracked-file scan, so the two can never drift apart again.
   history_re=$(IFS='|'; echo "${CRED_PATTERNS[*]}")
+  # Counted, not `grep -q`: a grep -q that stops at its first match kills the `git cat-file` feeding it with SIGPIPE on
+  # a blob larger than the pipe, and under pipefail the pipeline then reads as "no match" (a key at the top of a 300 KB
+  # file passed --history clean).
   hits=$(git rev-list --objects --all 2>/dev/null | awk '{print $1}' | \
     while read -r obj; do
       [ "$(git cat-file -t "$obj" 2>/dev/null)" = "blob" ] || continue
-      if git cat-file -p "$obj" 2>/dev/null | grep -qIE "$history_re"; then
+      creds=$(git cat-file -p "$obj" 2>/dev/null | grep -cIE "$history_re")
+      words=$(git cat-file -p "$obj" 2>/dev/null | grep -hIE "$WORD_RE" | grep -cvF "$PUBLIC_PHRASE")
+      if [ "${creds:-0}" -gt 0 ] || [ "${words:-0}" -gt 0 ]; then
         echo "$obj"
       fi
     done)

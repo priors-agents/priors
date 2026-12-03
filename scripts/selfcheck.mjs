@@ -131,6 +131,23 @@ check("check-public.sh fails on a planted private key", () => {
     rmSync(planted, { force: true });
   }
 });
+check("check-public.sh fails on a key planted under any *KEY name, PRIORS_KEY included", () => {
+  // The rule once listed three names (PRIVATE_KEY, privateKey, private_key), and PRIORS_KEY, the v2 CLI's own key
+  // variable, passed it. One plant per name, so a rule that catches one of them cannot hide a miss of another.
+  const planted = join(ROOT, "docs", "selfcheck-planted.md");
+  for (const name of ["PRIORS_KEY", "FOO_KEY", "deployerKey"]) {
+    writeFileSync(planted, `${name}=0x${"7".repeat(64)}\n`);
+    try {
+      sh("git", ["add", "-f", "docs/selfcheck-planted.md"]);
+      const r = sh("bash", ["scripts/check-public.sh"]);
+      if (r.status === 0) throw new Error(`guard exited 0 with ${name} staged in docs/`);
+      if (!/assigned EVM private key/.test(r.stdout)) throw new Error(`guard failed, but not for ${name}:\n${r.stdout}`);
+    } finally {
+      sh("git", ["rm", "-q", "--cached", "--", "docs/selfcheck-planted.md"]);
+      rmSync(planted, { force: true });
+    }
+  }
+});
 check("check-public.sh fails on tracked agent working state", () => {
   const dir = join(ROOT, "docs", "builds");
   const planted = join(dir, "selfcheck-planted.md");
@@ -187,6 +204,88 @@ check("--history catches a credential that was committed and then deleted", () =
       // Something else failed it (e.g. the inventory rule), which would hide a broken history scan.
       throw new Error(`--history failed, but not on the historical blobs:\n${r.stdout}`);
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+check("--history catches a PRIORS_KEY that was committed and then deleted", () => {
+  // Its own throwaway repo, with this one plant only: in the run above any one fixture failing the scan would hide a
+  // pattern that misses this one.
+  const dir = mkdtempSync(join(tmpdir(), "priors-history-key-"));
+  const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8" });
+  try {
+    spawnSync("mkdir", ["-p", join(dir, "scripts"), join(dir, "docs")]);
+    writeFileSync(join(dir, "scripts", "check-public.sh"), readFileSync(join(ROOT, "scripts", "check-public.sh"), "utf8"));
+    git("init", "-q", "-b", "main");
+    git("config", "user.email", "selfcheck@example.invalid");
+    git("config", "user.name", "selfcheck");
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    writeFileSync(join(dir, "docs", "leak-key.txt"), `PRIORS_KEY=0x${"7".repeat(64)}\n`);
+    git("add", "-f", "docs/leak-key.txt");
+    git("commit", "-q", "-m", "oops key");
+    git("rm", "-q", "docs/leak-key.txt");
+    git("commit", "-q", "-m", "remove key");
+    const r = spawnSync("bash", ["scripts/check-public.sh", "--history"], { cwd: dir, encoding: "utf8" });
+    if (r.status === 0) throw new Error(`--history exited 0 with a PRIORS_KEY in history:\n${r.stdout}`);
+    if (!/historical blob/.test(r.stdout)) throw new Error(`--history failed, but not on the historical blob:\n${r.stdout}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+check("--history catches a word mnemonic that was committed and then deleted, and lets anvil's phrase through", () => {
+  // The word rule ran over tracked files only, so a phrase committed and later removed passed --history clean while
+  // staying retrievable from a public repo. Twelve colour words assembled here (a literal phrase would trip the tracked
+  // check on this file); anvil's published phrase, removed the same way, must still pass.
+  const words = ["red", "blue", "green", "amber", "violet", "indigo", "ochre", "teal", "coral", "ivory", "olive", "plum"];
+  for (const [phrase, leak] of [[words.join(" "), true], [`${"test ".repeat(11)}junk`, false]]) {
+    const dir = mkdtempSync(join(tmpdir(), "priors-history-words-"));
+    const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8" });
+    try {
+      spawnSync("mkdir", ["-p", join(dir, "scripts"), join(dir, "docs")]);
+      writeFileSync(join(dir, "scripts", "check-public.sh"), readFileSync(join(ROOT, "scripts", "check-public.sh"), "utf8"));
+      git("init", "-q", "-b", "main");
+      git("config", "user.email", "selfcheck@example.invalid");
+      git("config", "user.name", "selfcheck");
+      git("add", "-A");
+      git("commit", "-q", "-m", "base");
+      writeFileSync(join(dir, "docs", "leak-words.txt"), `MNEMONIC="${phrase}"\n`);
+      git("add", "-f", "docs/leak-words.txt");
+      git("commit", "-q", "-m", "oops words");
+      git("rm", "-q", "docs/leak-words.txt");
+      git("commit", "-q", "-m", "remove words");
+      const r = spawnSync("bash", ["scripts/check-public.sh", "--history"], { cwd: dir, encoding: "utf8" });
+      if (leak && r.status === 0) throw new Error(`--history exited 0 with a word mnemonic in history:\n${r.stdout}`);
+      if (leak && !/historical blob/.test(r.stdout)) throw new Error(`--history failed, but not on the historical blob:\n${r.stdout}`);
+      if (!leak && r.status !== 0) throw new Error(`--history refused anvil's public phrase:\n${r.stdout}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+check("--history catches a key at the top of a large file that was committed and then deleted", () => {
+  // Under pipefail, a grep -q that stops at its first match kills the git cat-file feeding it (SIGPIPE) on a blob larger
+  // than the pipe, and the pipeline then reads as "no match": a key on the first line of a 300 KB file passed clean.
+  const dir = mkdtempSync(join(tmpdir(), "priors-history-big-"));
+  const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8" });
+  try {
+    spawnSync("mkdir", ["-p", join(dir, "scripts"), join(dir, "docs")]);
+    writeFileSync(join(dir, "scripts", "check-public.sh"), readFileSync(join(ROOT, "scripts", "check-public.sh"), "utf8"));
+    git("init", "-q", "-b", "main");
+    git("config", "user.email", "selfcheck@example.invalid");
+    git("config", "user.name", "selfcheck");
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    writeFileSync(join(dir, "docs", "leak-big.txt"), `PRIVATE_KEY=0x${"7".repeat(64)}\n${`${"x".repeat(99)}\n`.repeat(3000)}`);
+    git("add", "-f", "docs/leak-big.txt");
+    git("commit", "-q", "-m", "oops big");
+    git("rm", "-q", "docs/leak-big.txt");
+    git("commit", "-q", "-m", "remove big");
+    const r = spawnSync("bash", ["scripts/check-public.sh", "--history"], { cwd: dir, encoding: "utf8" });
+    if (r.status === 0) throw new Error(`--history exited 0 with a key at the top of a 300 KB blob:\n${r.stdout}`);
+    if (!/historical blob/.test(r.stdout)) throw new Error(`--history failed, but not on the historical blob:\n${r.stdout}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
