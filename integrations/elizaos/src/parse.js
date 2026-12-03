@@ -11,7 +11,7 @@ const inSpans = (spans, i) => spans.some(([s, e]) => i >= s && i < e);
 
 /** Where the {...} that opens at `start` closes (the index after its "}"), strings read as JSON spells them, and a
  * single-quoted one too where a string can open (after {, [, "," or ":"), so a } inside 'a } b' does not close the braces
- * while an apostrophe in words ({it's}) is no string; -1 if never. `memo` keeps what one scan learns of every
+ * (GHSA-f65r) while an apostrophe in words ({it's}) is no string; -1 if never. `memo` keeps what one scan learns of every
  * { it passes outside a string (a scan from there would read the same), so a run of braces that never close is scanned
  * once, not once per brace. */
 function closeOf(t, start, memo = new Map()) {
@@ -36,7 +36,7 @@ const objectOf = (s) => { try { const v = JSON.parse(s); return v && typeof v ==
 /**
  * The message's objects: each ``` block, and each balanced {...} that opens outside a URL and outside a ``` block. A
  * ``` block that never closes runs to the end of the message, as Markdown reads it, and so does a { that never closes
- * when a quote opens it (a JSON body cut short: its words are the body's); any other { that never closes is
+ * when a quote opens it (a JSON body cut short: its words are the body's, GHSA-f65r); any other { that never closes is
  * skipped (a lone brace hides nothing). Each is { start, end, json, body }: `json` when it is written as JSON (a block
  * holding { or [, a {...} opening with a double quote or closing at once), `body` the JSON object it holds as compact
  * JSON, or null. None of their text is the message's own words: a request body, an example of one, a template's
@@ -155,7 +155,7 @@ export function maxBorrowOf(text) {
  * borrow", null when it names none (then @priors/mcp's own setting decides: never, or its auto-borrow). */
 export function borrowOf(text) {
   const t = proseOf(text);
-  if (/\b(?:do not|don't|dont|never|no|without)\s+borrow/i.test(t)) return 0;
+  if (/\b(?:do\s+not|don['’]t|dont|never|no|without)\s+borrow/i.test(t)) return 0;
   const m = t.match(BORROW);
   return m ? num(m[1]) ?? 0 : null;
 }
@@ -183,4 +183,134 @@ export function bodyOf(text) {
   if (written.some((o) => o.body === null)) return { error: "the message holds JSON that is not one JSON object: write the request body as one JSON object" };
   if (written.length > 1) return { error: `the message holds ${written.length} JSON objects (in \`\`\` blocks or braces): give the request body as the only one` };
   return { body: written[0].body, raw: t.slice(written[0].start, written[0].end) };
+}
+
+// ---- The plain-instruction rule -------------------------------------------------------------------------------------------
+// The readers above take out the shapes they know (URLs, braces, ``` blocks) and read the rest; each spelling they did
+// not know was read as the operator's words (RT-7, RT-14). The money actions now act only on a message that is one plain
+// instruction, read whole, and refuse any other, saying what was not clear: nothing in such a message is masked or
+// guessed. The readers give the values once the rule has found exactly one thing for each to read. The README's
+// "What the money actions accept" states the same rule.
+
+const APOSTROPHE_LIKE = "[\\u00B4\\u02B9\\u02BB-\\u02BE\\u02C8\\u02CA\\u02CB\\u02F4\\u0374\\u0384\\u055A\\u055D\\u05F3\\u07F4\\u07F5\\u1FBD\\u1FBF\\u1FEF\\u1FFD\\u1FFE\\u2018\\u201A\\u201B\\u2032\\u2035\\u2039\\u203A\\uA78B\\uA78C]";
+// markup a plain message never holds (outside its request body): what a reader of the message may not see as the
+// operator's own words
+const MARKUP = [
+  [/(?![\n\r\t])[\p{Cc}\p{Cf}]/u, "an invisible or control character"],
+  // the Halfwidth and Fullwidth Forms block (U+FF00 to U+FFEF): the readers know only ASCII braces, quotes, digits and
+  // punctuation, so a body between full-width braces was no body and its prompt was read as the price or a borrow (0.4.1)
+  [/[\uFF00-\uFFEF]/, "a full-width character (such as \uFF5B, \uFF5D or \uFF0C): write the instruction in plain ASCII"],
+  // a character that looks like an apostrophe or a single quote, other than ' (U+0027) and ’ (U+2019), next to a letter:
+  // the readers know only those two, so "don´t borrow 5" or "donʼt borrow 5" was a borrow of 5 (0.4.1). The class is
+  // Unicode's confusables of U+0027 that are punctuation, modifiers or symbols (the backtick is code, the full-width
+  // forms are the row above); letters of other scripts that look alike are left to the English-words rule.
+  [new RegExp(`(?<=\\p{L})${APOSTROPHE_LIKE}|${APOSTROPHE_LIKE}(?=\\p{L})`, "u"), "an apostrophe other than ' or \u2019 (such as \u00B4, \u02BC or \u2018): write ' or \u2019"],
+  [/`/, "code (a backtick)"],
+  [/~~~/, "a ~~~ block"],
+  [/^(?: {4}| {0,3}\t)[ \t]*\S/m, "an indented line (code)"],
+  [/^[ \t]*>/m, "a quoted line (a line starting with >)"],
+  [/<[a-z!/?]/i, "HTML (a tag or a <!-- comment -->)"],
+  [/\]\s*[([]|^[ \t]*\[[^\]\r\n]*\]:/m, "a Markdown link"],
+];
+const markupOf = (t) => (MARKUP.find(([re]) => re.test(t)) || [])[1] || null;
+// a negation: any but the plain no-borrow phrase and the cap phrase "no more than" refuses ("never ever
+// borrow up to 5" was a borrow of 5). It covers the words that refuse an act as well as "not": a refusal verb
+// ("refuse to borrow 5", "decline to pay", "avoid borrowing", "skip", "stop"), any word starting with "never"
+// ("nevermore"), and a contraction written without its apostrophe ("neednt"), so "Refuse to pay <url> at most 0.10" and
+// "avoid borrowing 5" refuse (0.4.1)
+const NEGATION = new RegExp("\\b(?:" + [
+  "not", "no", "none", "nothing", "nor", "neither", "without", "cannot", "never\\w*",
+  "dont", "doesnt", "didnt", "wont", "cant", "isnt", "arent", "shouldnt", "wouldnt", "couldnt", "mustnt", "neednt", "hasnt",
+  "havent", "hadnt", "wasnt", "werent", "aint", "shant", "mightnt", "oughtnt", "darent",
+  "refus\\w*", "declin\\w*", "avoid\\w*", "skip\\w*", "stop\\w*", "ceas(?:e|es|ed|ing)", "quit(?:s|ting)?", "halt\\w*",
+  "abstain\\w*", "refrain\\w*", "fore?go(?:es|ing|ne)?", "forwent", "omit\\w*", "withh(?:old|eld)\\w*", "reject\\w*",
+  "den(?:y|ies|ied|ying)", "forb[ia]d\\w*", "prohibit\\w*",
+].join("|") + ")\\b|\\b[a-z]+n['’]t\\b", "i");
+const NO_BORROW = /\b(?:(?:do\s+not|don['’]t|dont|never)\s+borrow|no\s+borrow(?:ing)?|without\s+borrowing)\b/i;
+// a borrow amount: the borrow phrase's number in USDG (after an optional "$", followed by USDG, the end, a line break,
+// punctuation or a joining word; USD and dollars are refused before it is read), never a count ("borrow up to 10 items")
+// or another unit. The value is then borrowOf's, whose no-borrow spellings are NO_BORROW's.
+const BORROW_AMOUNT = new RegExp(`\\bborrow(?:ing)?\\s+(?:(?:up to|at most|no more than|max(?:imum)?)\\s*)?(?:\\$\\s*)?\\d+(?:[.,]\\d+)?(?!\\d|[.,]\\d)${CAP_AFTER}`, "iy");
+const PAY_VERB = /\b(?:pay|buy|call|fetch)\b/i;
+// the once-only count of the most to pay: every amount shaped like a price (after a cap phrase or "pay", after an
+// optional "$"), whatever word follows it, so "Pay 0.10 and <url>, at most 5" and "at most 0.10 today, pay 5" name it
+// twice (0.4.1; it counted only an amount followed by one of CAP's joining words). The one exception is a count: a whole
+// number, with no "$", followed by a plural noun ("up to 20 items", "pay 5 items"), as CAP and PAY read it. The value
+// itself is still read only from CAP's and PAY's strict forms (maxPriceOf), each of which this count includes.
+const PRICE_SHAPED = /\b(?:(?:at most|max(?:imum)?|up to|no more than)\s*|pay\s+)(\$\s*)?(\d+)([.,]\d+)?(?!\d|[.,]\d)(?:\s*(?:usdg|usd|dollars?)\b)?(?:[ \t]+([a-z]+))?/gi;
+const NOT_A_NOUN = new Set(["plus", "unless", "thanks", "less", "this", "its", "his", "has", "was", "does", "yes", "always", "perhaps", "besides", "afterwards", "sometimes"]);
+const countNoun = (w) => !!w && /^[a-z]{2,}s$/i.test(w) && !NOT_A_NOUN.has(w.toLowerCase());
+const priceShaped = (t) => [...t.matchAll(PRICE_SHAPED)].filter((m) => m[1] || m[3] || !countNoun(m[4]));
+const sticky = (re, t, at) => { re.lastIndex = at; return re.exec(t); };
+// the words of a clause from `at`, at most five, to quote back what was not clear
+const CLAUSE = /^(?:[^.,;:!?\r\n]|[.,](?=\d))*/;
+const firstWords = (t, at) => t.slice(at).match(CLAUSE)[0].match(/^\S+(?:[ \t]+\S+){0,4}/)[0];
+
+/**
+ * What PRIORS_PAY_X402 pays, if the message is one plain instruction: { url, maxPrice, borrow (null when none is
+ * named), body (null when none) }; otherwise { unclear: what was not clear, url? }. The message, its one JSON request
+ * body taken out (bodyOf), holds no markup (MARKUP), no braces outside its URL, exactly one URL (https), a pay verb, no
+ * loan or repayment, no "USD" or "dollars", no negation but "don't borrow" (and its plain spellings) or "no more than",
+ * at most one mention of borrowing (an amount in USDG, or "don't borrow"), and the most to pay exactly once.
+ */
+export function payInstructionOf(text) {
+  const t = String(text || "");
+  const b = bodyOf(t);
+  if (b && b.error) return { unclear: b.error };
+  const outside = without(t, b ? objectsOf(t).filter((o) => o.json).map((o) => [o.start, o.end]) : []);
+  const markup = markupOf(outside);
+  if (markup) return { unclear: `it holds ${markup}` };
+  const urls = urlSpans(outside), words = without(outside, urls);
+  if (/[{}]/.test(words)) return { unclear: "it holds braces that are not the request body" };
+  if (urls.length !== 1) return { unclear: urls.length ? `it names ${urls.length} URLs: name only the one to pay` : "it names no https URL outside the request body" };
+  const url = urlOf(t);
+  if (!url) return { unclear: "the URL to pay must be https" };
+  if (!PAY_VERB.test(words)) return { unclear: "it does not say to pay (pay, buy, call or fetch)", url };
+  if (/\b(?:repay\w*|loans?|lend\w*)\b|\bpay\s+(?:it\s+)?back\b/i.test(words)) return { unclear: "it names a loan or a repayment too: one instruction per message", url };
+  // USD and dollars are not plain USDG: an instruction naming them is refused, never read as USDG ("$" and a bare
+  // amount are USDG, as "USDG" itself)
+  const usd = words.match(/\b(?:usd|dollars?)\b/i);
+  if (usd) return { unclear: `it names "${usd[0]}": amounts are in USDG; write "at most 0.10" or "borrow up to 5 USDG"`, url };
+  const mentions = [...words.matchAll(/\bborrow\w*/gi)];
+  if (mentions.length > 1) return { unclear: "it mentions borrowing more than once", url };
+  let rest = words;
+  if (mentions.length) {
+    const at = mentions[0].index;
+    // the no-borrow phrase (the one mention is its "borrow"), with no number after it in its clause: "never borrow 5"
+    // is not clear
+    const no = words.match(NO_BORROW);
+    const plainNo = no && !/\d/.test(words.slice(no.index + no[0].length).match(CLAUSE)[0]) ? no : null;
+    const amount = plainNo ? null : sticky(BORROW_AMOUNT, words, at);
+    if (!plainNo && !amount) return { unclear: `"${firstWords(words, at)}" is not a borrow in USDG: write "borrow up to 5", or "don't borrow"`, url };
+    const m = plainNo || amount;
+    rest = without(words, [[m.index, m.index + m[0].length]]);
+  }
+  const neg = rest.replace(/\bno more than\b/gi, "at most").match(NEGATION);
+  if (neg) return { unclear: `it holds a negation ("${neg[0]}") other than "don't borrow": say plainly what to pay and whether to borrow`, url };
+  const prices = priceShaped(rest);
+  if (prices.length > 1) return { unclear: `it names the most to pay ${prices.length} times: name it once`, url };
+  const maxPrice = maxPriceOf(t);
+  if (!prices.length || maxPrice === null || maxPrice <= 0) return { unclear: `it names no most to pay for ${url}: say it, for example "at most 0.10"`, url };
+  return { url, maxPrice, borrow: mentions.length ? borrowOf(t) : null, body: b ? b.body : null };
+}
+
+/**
+ * What PRIORS_REPAY repays, if the message is one plain instruction: { loanId }, otherwise { unclear }. The message
+ * holds no markup (MARKUP), no braces and no URL, says to repay ("repay", "pay back"), holds no negation, names no borrow
+ * or price, and names exactly one loan ("loan 50900", "loan #50900") and no other number.
+ */
+export function repayInstructionOf(text) {
+  const t = String(text || "");
+  const markup = markupOf(t);
+  if (markup) return { unclear: `it holds ${markup}` };
+  if (/[{}]/.test(t)) return { unclear: "it holds braces" };
+  if (urlSpans(t).length) return { unclear: "it names a URL: a repayment names only its loan" };
+  if (!/\brepay\b|\bpay\s+(?:it\s+)?back\b/i.test(t)) return { unclear: "it does not say to repay" };
+  const neg = t.match(NEGATION);
+  if (neg) return { unclear: `it holds a negation ("${neg[0]}"): say plainly which loan to repay` };
+  if (/\bborrow\w*/i.test(t) || CAP.test(t)) return { unclear: "it names a borrow or a price too: one instruction per message" };
+  const loans = [...t.matchAll(/\bloan\s*#?\s*\d{1,12}\b/gi)];
+  if (loans.length !== 1) return { unclear: loans.length ? `it names ${loans.length} loans: name only the one to repay` : "it names no loan, as \"loan 50900\"" };
+  if (/\d/.test(without(t, [[loans[0].index, loans[0].index + loans[0][0].length]]))) return { unclear: "it holds a number other than the loan's" };
+  return { loanId: loanIdOf(t) };
 }

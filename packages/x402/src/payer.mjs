@@ -17,6 +17,7 @@
 //      network @x402/evm's v1 scheme knows; they go to the v1 signer ported from sdk/float.mjs instead.
 // `createUsdgClient()` still gives a plain x402Client for @x402/fetch's wrapper or @x402/mcp's client, with the
 // same USDG allowance, price cap and 600 s authorization cap, for callers that never borrow.
+// Its `wrapFetch(fetch)` is that wrapper with point 2's rule across calls: one payment per purchase.
 //
 // Base (eip155:8453, networks.mjs): a payer signs a Base USDC requirement only when `networks` names Base, and pays it
 // from the USDC the wallet already holds there (its Base float, read through `baseProvider`). Nothing on the Robinhood
@@ -32,6 +33,7 @@
 // Robinhood Chain merchant's, with every rule above, and must ask no more than the quote.
 import { ethers } from "ethers";
 import { x402Client, x402HTTPClient, decodePaymentResponseHeader } from "@x402/fetch";
+import { wrapFetchWithPayment } from "@x402/fetch";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { robinhood, ROBINHOOD_NETWORKS, DEFAULT_MAX_PRICE, MAX_VALIDITY_SECONDS, TRANSFER_WITH_AUTHORIZATION_TYPES, toAtomicUsdg, formatUsdg } from "./robinhood.mjs";
 import { PayError, borrowGap, settleLoans, poolContract, ERC20_ABI } from "./credit.mjs";
@@ -127,6 +129,12 @@ export class CappedExactEvmScheme {
  * for a fork or test token) and refuses any requirement above `maxPrice` (atomic units of the 6-decimal dollar token,
  * or "$0.10"; default 0.10). Use it with @x402/fetch's `wrapFetchWithPayment` or @x402/mcp's
  * `wrapMCPClientWithPayment` when no borrowing is wanted.
+ * Its `wrapFetch(fetch)` is @x402/fetch's wrapper over it that keeps one payment per purchase across calls, as
+ * createPayer does: a request sent again, after a merchant took the payment and dropped its answer, resends the payment
+ * signed for it and signs none (keepOnePayment, below). `wrapFetchWithPayment(fetch, client)`
+ * never shows the client the request, so over the client alone it still signs a new payment on every call, retries
+ * included, each within `maxPrice` to the payee the merchant named. For borrowing, a pending loop or the signed headers,
+ * use createPayer().pay().
  * @param {{ signer: any, maxPrice?: bigint|number|string, maxValiditySeconds?: number, asset?: string, networks?: string[] }} o
  */
 export function createUsdgClient({ signer, maxPrice = DEFAULT_MAX_PRICE, maxValiditySeconds = MAX_VALIDITY_SECONDS, asset = robinhood.usdg, x402Signer, networks = DEFAULT_PAY_NETWORKS } = {}) {
@@ -139,7 +147,67 @@ export function createUsdgClient({ signer, maxPrice = DEFAULT_MAX_PRICE, maxVali
     client.register(id, scheme);
     allowedAssets.push({ network: id, asset: id === robinhood.network ? asset : networkOf(id).asset, maxAmountPerPayment: cap.toString() });
   }
+  client.wrapFetch = keepOnePayment(client); // the client's own fetch, one payment per purchase
   return client.setSpendControls({ allowedAssets });
+}
+
+/** The payments one client's `wrapFetch` keeps at once: signed, and not known to be settled. */
+const MAX_KEPT_PAYMENTS = 1000;
+
+/**
+ * createUsdgClient's `wrapFetch(fetchImpl = globalThis.fetch)`: @x402/fetch's `wrapFetchWithPayment` over the client,
+ * keeping one payment per purchase across calls as createPayer keeps it. The wrapper alone never
+ * shows the client the request, so it signed a new payment on every call, a retry after a merchant took the payment
+ * and dropped its answer included: two authorizations for one purchase, both cashable.
+ *   - A purchase is purchaseKey(request), the request as the merchant reads it (P-24): the same request again, or one
+ *     purchaseKey merges, is the same purchase; any other (another URL, method or body, or a spelling purchaseKey keeps
+ *     apart) is a new one, signed under the client's spend controls (`maxPrice`) and run through its hooks like any.
+ *   - The payment signed for a purchase is sent again, never signed again, for every call of that purchase until a 2xx
+ *     answers the request that carried it (settled: the next call is a new purchase), or until its validBefore plus
+ *     SKEW_SECONDS (it can no longer settle). Whatever the merchant's next 402 asks; within one call too (a response
+ *     hook's `recovered`); and for two calls at once (the second waits for the first's signature).
+ *   - At most MAX_KEPT_PAYMENTS at once: past that a new purchase is refused, TOO_MANY_UNSETTLED, before anything is
+ *     signed. None is evicted: a payment forgotten is one signed again.
+ * SHORTCUT: kept in this process's memory, at a fixed count. A restart forgets them (P-15's class, as createPayer
+ * without onSigned), and a client with 1,000 payments unsettled at once refuses new purchases until one settles or
+ * expires (at most 660 s). Upgrade trigger: a caller that needs either: an onSigned record as createPayer's, or a cap
+ * of its own.
+ */
+function keepOnePayment(client) {
+  const kept = new Map(); // keccak256(purchaseKey) -> { payload: Promise<PaymentPayload>, validBefore }
+  return (fetchImpl = globalThis.fetch) => {
+    if (typeof fetchImpl !== "function") throw new PayError("NO_FETCH", "createUsdgClient: wrapFetch needs a fetch implementation");
+    return async (input, init) => {
+      const request = new Request(input, init);
+      const purchase = ethers.id(await purchaseKey(request));
+      let used = null, refusal = null;
+      // the client as the wrapper sees it in this call: all of it the client's own, but the payload is this purchase's
+      const forThisCall = Object.create(client, { createPaymentPayload: { value: async (paymentRequired) => {
+        const nowS = Math.floor(Date.now() / 1000);
+        for (const [k, v] of kept) if (v.validBefore + SKEW_SECONDS <= nowS) kept.delete(k);
+        let out = kept.get(purchase);
+        if (!out) {
+          if (kept.size >= MAX_KEPT_PAYMENTS) throw (refusal = new PayError("TOO_MANY_UNSETTLED", `createUsdgClient: ${MAX_KEPT_PAYMENTS} payments of this client may still settle; nothing is signed for a new purchase until one settles or expires`));
+          // kept before its signature is awaited: a second call for the same purchase waits for this one
+          out = { payload: client.createPaymentPayload(paymentRequired), validBefore: Infinity };
+          kept.set(purchase, out);
+          try {
+            const validBefore = Number((await out.payload)?.payload?.authorization?.validBefore);
+            out.validBefore = Number.isSafeInteger(validBefore) ? validBefore : nowS + MAX_VALIDITY_SECONDS;
+          } catch (e) {
+            if (kept.get(purchase) === out) kept.delete(purchase); // nothing was signed
+            throw e;
+          }
+        }
+        used = out;
+        return out.payload;
+      } } });
+      let response;
+      try { response = await wrapFetchWithPayment(fetchImpl, forThisCall)(request); } catch (e) { throw refusal ?? e; }
+      if (used && response.ok && kept.get(purchase) === used) kept.delete(purchase);
+      return response;
+    };
+  };
 }
 
 /** A payTo is a 0x address: ethers also accepts an ICAP "XE..." form, whose 30 characters the merchant chooses and
@@ -472,6 +540,12 @@ function multipartFields(bytes, boundary) {
 /** Seconds an unsettled authorization is kept past its validBefore, for clock skew between the payer and the chain. */
 export const SKEW_SECONDS = 60;
 
+/** freezes an object and everything in it (a structuredClone'd requirement: plain objects and arrays) */
+function deepFreeze(o) {
+  if (o && typeof o === "object" && !Object.isFrozen(o)) { Object.freeze(o); for (const v of Object.values(o)) deepFreeze(v); }
+  return o;
+}
+
 /**
  * A payer for x402 USDG on Robinhood Chain (and, with `networks` naming Base and a `baseProvider`, USDC on Base from
  * the wallet's Base float).
@@ -479,11 +553,12 @@ export const SKEW_SECONDS = 60;
  * @returns {import("../index.d.ts").Payer}
  */
 export function createPayer(opts = {}) {
-  const { signer, agentId, pool, termSeconds, fitTerm, beforeBorrow, maxFee, asset, fetchImpl = globalThis.fetch, pendingRetries = 6, sleep = defaultSleep, maxSleepMs = 30_000, timeoutMs = DEFAULT_TIMEOUT_MS, signal, maxValiditySeconds = MAX_VALIDITY_SECONDS, topUp, onSigned, reserve, v5, v5Root, baseProvider, baseReserve } = opts;
+  const { signer, agentId, pool, termSeconds, fitTerm, beforeBorrow, beforePay, maxFee, asset, fetchImpl = globalThis.fetch, pendingRetries = 6, sleep = defaultSleep, maxSleepMs = 30_000, timeoutMs = DEFAULT_TIMEOUT_MS, signal, maxValiditySeconds = MAX_VALIDITY_SECONDS, topUp, onSigned, reserve, v5, v5Root, baseProvider, baseReserve } = opts;
   if (!signer || typeof signer.getAddress !== "function" || typeof signer.signTypedData !== "function") {
     throw new PayError("NO_SIGNER", "createPayer: `signer` must be an ethers v6 Signer (a Wallet connected to a Robinhood Chain provider)");
   }
   if (typeof fetchImpl !== "function") throw new PayError("NO_FETCH", "createPayer: no fetch implementation");
+  if (beforePay != null && typeof beforePay !== "function") throw new PayError("BAD_BEFORE_PAY", "createPayer: `beforePay` must be a function (null or undefined: off)");
   // The networks it signs for (networks.mjs): Robinhood Chain only unless the caller names another. Every network but
   // Robinhood Chain is paid from what the wallet holds there, read through that network's provider: Base's is needed.
   let networks;
@@ -616,6 +691,27 @@ export function createPayer(opts = {}) {
       try { client.selectPaymentRequirements(2, [req]); } catch (_) {
         throw new PayError("NO_USDG_REQUIREMENT", "pay: x402 core would not sign the requirement this payer picked; nothing was read, borrowed or signed");
       }
+    }
+    // The caller's last word on the payment itself, once its requirement is picked and has passed the price cap, the
+    // gateway's pins and core's own selection, and before anything is read, topped up, borrowed or signed: a check of
+    // the payee, an allowlist, a budget. A throw refuses the payment. The hook is shown a frozen deep copy of the
+    // requirement (`extra` included): what is signed is always the payer's own `req`, so a hook that writes to what it
+    // was shown changes nothing that is signed, nor the result's `paid`; the 402's top-level `extensions` (x402 v2) are
+    // shown the same way (null when absent). It is also given the caller's abort (`signal`:
+    // init.signal and the payer's) to stop its own reads. A PayError is passed on as the caller threw it; any other
+    // error becomes BEFORE_PAY_REFUSED with the caller's message and the error as `cause`: unlike beforeBorrow (whose
+    // caller already knows a loan was asked for), a pay() caller branches on PayError codes, and this one also says
+    // that nothing was read, borrowed or signed.
+    if (beforePay) {
+      stopIfAborted();
+      const signals = [base.signal, signal].filter(Boolean);
+      try {
+        await beforePay(Object.freeze({ requirement: deepFreeze(structuredClone(req)), extensions: deepFreeze(structuredClone(paymentRequired?.extensions ?? null)), x402Version: version, resource: base.url, price, payTo: req.payTo, network: n.network, asset: token, payer: me, signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0] }));
+      } catch (e) {
+        if (e instanceof PayError) throw e;
+        throw new PayError("BEFORE_PAY_REFUSED", `pay: beforePay refused the payment; nothing was read, borrowed or signed${e?.message ? ` (${String(e.message).slice(0, 200)})` : ""}`, { cause: e });
+      }
+      stopIfAborted();
     }
     let savings;
     let loan = { borrowed: 0n, loanId: null, dueAt: null };

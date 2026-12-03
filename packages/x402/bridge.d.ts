@@ -6,6 +6,8 @@ export { PayError } from "./index.js";
 /** Codes the bridge throws (PayError), besides the payer's own. `moved` on the error says whether money left the wallet. */
 export type BridgeErrorCode =
   | "BAD_AMOUNT" | "NO_PROVIDER" | "BAD_HASH" | "BAD_REQUEST_ID" | "BAD_SIGNATURE"
+  /** depositStatus, relayStatus: the host could not be read, or answered a redirect, which is never followed. */
+  | "BRIDGE_STATUS_FAILED" | "RELAY_STATUS_FAILED"
   /** Across: nothing was sent. */
   | "BRIDGE_QUOTE_FAILED" | "BRIDGE_QUOTE_REFUSED" | "BRIDGE_FEE_TOO_HIGH" | "INSUFFICIENT_USDG" | "BRIDGE_WOULD_REVERT" | "BRIDGE_REVERTED" | "NO_GAS" | "NOT_RECORDED"
   /** Across: the deposit may be out; never send it again. */
@@ -75,6 +77,9 @@ export interface RelayReturnPlan {
   message: { from: string; to: string; value: bigint; validAfter: bigint; validBefore: bigint; nonce: string };
   submit: { endpoint: "/execute/permits"; body: { kind: "eip3009"; requestId: string; api: "swap" } };
   amount: bigint; expectedOut: bigint; minimumOut: bigint; fee: bigint; feeBps: number; nonce: string; validBefore: number;
+  /** The amount less the minimum out: the most the return may cost, held to maxFeeBps (fee and feeBps are the expected
+   *  ones); worstFeeBps is rounded up. */
+  worstFee: bigint; worstFeeBps: number;
 }
 export declare function relayQuote(o: { me: string; amount: bigint; fetchImpl?: typeof fetch; timeoutMs?: number }): Promise<unknown>;
 /** Check a Relay /quote answer field by field (pure) and rebuild the one ReceiveWithAuthorization to sign. */

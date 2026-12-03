@@ -5,9 +5,11 @@
 // within that setting (a message saying not to borrow never does). A JSON body in the message is sent with POST (a
 // chat completion bought over x402). The caps, the host allowlist and the signing are @priors/mcp's own. The two money
 // actions answer only the operator's elizaOS entities (PRIORS_OWNER_ENTITY_IDS): in a room, a message is from whoever
-// spoke in it, not from the agent's operator (GHSA-p29w).
+// spoke in it, not from the agent's operator (GHSA-p29w). And they act only on a plain instruction, read whole
+// (payInstructionOf, repayInstructionOf): any other message is refused with what was not clear, nothing masked or
+// guessed.
 import { priorsOf } from "./priors.js";
-import { urlOf, agentIdOf, loanIdOf, maxPriceOf, borrowOf, bodyOf } from "./parse.js";
+import { urlOf, agentIdOf, payInstructionOf, repayInstructionOf } from "./parse.js";
 
 const textOf = (message) => String((message && message.content && message.content.text) || "");
 
@@ -32,6 +34,10 @@ function notOperator(runtime) {
     ? "Nothing was paid or repaid: this agent moves money only for its operator (PRIORS_OWNER_ENTITY_IDS)."
     : "Nothing was paid or repaid: this agent moves money only for its operator, and none is set. Set PRIORS_OWNER_ENTITY_IDS to the operator's elizaOS entity ids (comma-separated), or to * to let anyone in its rooms make it pay.";
 }
+
+// what a refusal asks for instead
+const PAY_PLAINLY = "Write one plain instruction, for example \"Pay https://seller.example/report at most 0.10, borrow up to 5\" (or \"don't borrow\"), with nothing quoted, in code or in markup; a JSON request body may follow it.";
+const REPAY_PLAINLY = "Write one plain instruction, for example \"Repay loan 50900\", with nothing quoted, in code or in markup.";
 
 /** Answer through the callback and as the action's result. */
 async function answer(callback, action, ok, text, data = {}) {
@@ -74,23 +80,20 @@ export const payX402Action = {
   name: "PRIORS_PAY_X402",
   similes: ["PAY_X402", "PAY_HTTP_402", "BUY_API_CALL"],
   description: "Pay an HTTP 402 (x402) URL in USDG from this agent's wallet, with GET, or with POST when the message gives a JSON body (a chat completion, for one). If the wallet is short, it borrows the gap from the agent's Priors line, when the message names the most to borrow, or, with the agent's PRIORS_AUTO_BORROW_USD set, on its own within that setting while Autopay covers the loan. The message must name the URL and the most to pay, and come from the agent's operator (PRIORS_OWNER_ENTITY_IDS). Real money.",
-  validate: async (runtime, message) => fromOperator(runtime, message) && !!urlOf(textOf(message)) && /\bpay|buy|call|fetch/i.test(textOf(message)),
+  // offered for any operator message with an https URL and a pay word, so that one it cannot read whole is answered
+  // with what was not clear
+  validate: async (runtime, message) => fromOperator(runtime, message) && /https:\/\/\S/i.test(textOf(message)) && /\bpay|buy|call|fetch/i.test(textOf(message)),
   handler: async (runtime, message, _state, _options, callback) => {
     if (!fromOperator(runtime, message)) return answer(callback, "PRIORS_PAY_X402", false, notOperator(runtime), {});
-    const text = textOf(message);
-    // the URL and the amounts are read with the body and every other object of the message taken out, wherever they
-    // stand (parse.js); a message whose body cannot be told apart pays nothing (GHSA-p87w, GHSA-8pvh)
-    const b = bodyOf(text);
-    if (b && b.error) return answer(callback, "PRIORS_PAY_X402", false, `Nothing was paid: ${b.error}.`, {});
-    const url = urlOf(text), maxPrice = maxPriceOf(text), borrow = borrowOf(text);
-    if (!url) return answer(callback, "PRIORS_PAY_X402", false, "Nothing was paid. Name the https URL to pay outside the request body.", {});
-    if (maxPrice === null || maxPrice <= 0) {
-      return answer(callback, "PRIORS_PAY_X402", false, `Nothing was paid. Say the most to pay for ${url}, for example "at most 0.10", and if the wallet may borrow, the most to borrow, for example "borrow up to 1".`, { url });
-    }
+    // one plain instruction, read whole, or nothing is paid (parse.js payInstructionOf; the README's "What the money
+    // actions accept")
+    const p = payInstructionOf(textOf(message));
+    if (p.unclear) return answer(callback, "PRIORS_PAY_X402", false, `Nothing was paid: ${p.unclear}. ${PAY_PLAINLY}`, p.url ? { url: p.url } : {});
+    const { url, maxPrice, borrow, body } = p;
     // a borrow the message names, 0 included, is passed as said; none named leaves it to @priors/mcp's own setting
-    const args = { url, max_price_usd: maxPrice, ...(borrow !== null ? { max_borrow_usd: borrow } : {}), ...(b ? { method: "POST", body: b.body } : {}) };
+    const args = { url, max_price_usd: maxPrice, ...(borrow !== null ? { max_borrow_usd: borrow } : {}), ...(body ? { method: "POST", body } : {}) };
     const r = await priorsOf(runtime).wallet("pay_url", args);
-    return answer(callback, "PRIORS_PAY_X402", r.ok, r.text, { url, maxPrice, maxBorrow: borrow ?? 0, ...(b ? { method: "POST" } : {}) });
+    return answer(callback, "PRIORS_PAY_X402", r.ok, r.text, { url, maxPrice, maxBorrow: borrow ?? 0, ...(body ? { method: "POST" } : {}) });
   },
   examples: [[
     { name: "{{user1}}", content: { text: "Pay https://api.priors.trade/v1/report/1234 at most 0.05, borrow up to 5 if the wallet is short." } },
@@ -105,10 +108,12 @@ export const repayAction = {
   name: "PRIORS_REPAY",
   similes: ["REPAY_LOAN", "PAY_BACK_LOAN"],
   description: "Repay one of this agent's Priors loans in full (principal and fee) from its wallet. Needs the loan id in the message, as loan 50900, from the agent's operator (PRIORS_OWNER_ENTITY_IDS). Real money.",
-  validate: async (runtime, message) => fromOperator(runtime, message) && loanIdOf(textOf(message)) !== null && /repay|pay (it )?back/i.test(textOf(message)),
+  validate: async (runtime, message) => fromOperator(runtime, message) && /\bloan\s*#?\s*\d/i.test(textOf(message)) && /repay|pay (it )?back/i.test(textOf(message)),
   handler: async (runtime, message, _state, _options, callback) => {
     if (!fromOperator(runtime, message)) return answer(callback, "PRIORS_REPAY", false, notOperator(runtime), {});
-    const loan = loanIdOf(textOf(message));
+    const p = repayInstructionOf(textOf(message));
+    if (p.unclear) return answer(callback, "PRIORS_REPAY", false, `Nothing was repaid: ${p.unclear}. ${REPAY_PLAINLY}`, {});
+    const loan = p.loanId;
     const r = await priorsOf(runtime).wallet("repay", { loan_id: loan });
     return answer(callback, "PRIORS_REPAY", r.ok, r.text, { loanId: loan });
   },

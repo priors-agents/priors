@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.3.0 (2026-12-01)
+
+Security fixes from the private reports of 2026-11-17 to 2026-11-29 (GHSA-jgxm-2r33-h9hf, GHSA-hwr4-6gh2-4vhx,
+GHSA-75gx-pg9h-r2pv, GHSA-m962-g569-h464, GHSA-v2qx-gg34-mhq3, GHSA-hh99-f5fg-rhmh, GHSA-mhvh-7643-3xxw). 0.2.5 and
+earlier should be upgraded. One of them changes `autoBorrow`, so this is a minor version: read the migration note first.
+
+**Migrating from 0.2.x.** With `autoBorrow` set, add `agents: [<your agent id>]` to it, listing every agent whose loans
+the wallet's Autopay repays. Without `agents`, 0.3.0 auto-borrows nothing, and `borrow_from_priors` refuses while
+`autoBorrow` is set; each answer says why and nothing is borrowed, so an app that was not changed keeps running. A list
+that is not a list of agent ids (an empty one too) throws when the provider is built. Without `autoBorrow`, nothing
+changes for the caller. The package now depends on `undici` 6.29.1.
+
+- **`borrow_from_priors` is held to `autoBorrow`'s limits** (GHSA-jgxm-2r33-h9hf, reported by @Endangdanngz; also
+  GHSA-hwr4-6gh2-4vhx, @Nsptra1, and GHSA-3w98-q42x-pjxm, @pismol). With `autoBorrow` set, the model's own borrow was
+  sent with no check of `perCall`, `perDay` or Autopay: only `pay_x402_with_priors_credit`'s borrow was held to them, so
+  a model could take the agent's whole line into the wallet, then pay it out through the pay action within `maxPrice`.
+  Whenever `autoBorrow` is set, `borrow_from_priors` is now held to the same limits and checks: at most `perCall` a
+  call, counted in `perDay` on the pay action's own count (a manual borrow uses up the day's room, and the pool's record
+  of the agent's loans today counts too), and only while Autopay covers the loan. Its term is still the `days` the model
+  names. Without `autoBorrow` it borrows as before. 0.2.0 to 0.2.5 are affected.
+- **A repay or its approval whose answer is lost is named with its transaction** (GHSA-75gx-pg9h-r2pv, reported by
+  @Endangdanngz). `repay_priors_loan` answered a receipt that never came with a bare error ("Error repaying loan #N:
+  Error: timeout exceeded"), no transaction, when the approval or the repay may have gone through. As the borrow's
+  answer does since 0.2.4 (RT-5), it now names the transaction: the repay as one that may have repaid the loan, the
+  approval as one that may have gone through, the repay then not sent. 0.2.5 and earlier are affected.
+- **One record per wallet for every provider object of the process** (GHSA-m962-g569-h464, reported by @baubaup). The
+  record of a signed payment that may still settle, and the queue of a wallet's money calls, belonged to each provider
+  object, so with two objects for one wallet (two AgentKit instances on one wallet provider, or two providers in one) a
+  purchase whose paid answer was lost was signed again through the other, and both authorizations stayed valid until
+  their `validBefore`. Both are now kept per wallet for the whole process, as the README says: a call for the same
+  purchase from any provider object sends that payment again, and a wallet's money calls run one at a time across them.
+  A restart still forgets the record (the residual of 0.2.3). 0.2.3 to 0.2.5 are affected.
+- **Breaking for auto-borrow: `autoBorrow.agents`** (GHSA-v2qx-gg34-mhq3, reported by @baubaup). AutoRepay pays every
+  agent's plan on a wallet from that wallet's one USDG approval, and the Autopay check added up the open loans of the
+  agent it borrowed for only, so a wallet acting for two agents could auto-borrow for the second past what that approval
+  can repay. `autoBorrow` now takes `agents`, the agents whose loans the wallet's Autopay repays: the check counts the
+  open loans of every listed agent whose plan the wallet holds, and auto-borrow (and `borrow_from_priors` under
+  `autoBorrow`) borrows only for a listed agent. Without `agents`, nothing is auto-borrowed: add `agents: [<your agent
+  id>]` when upgrading. 0.2.0 to 0.2.5 are affected.
+- **The host check holds when fetch connects** (GHSA-hh99-f5fg-rhmh, reported by @scarlettpierce74).
+  `pay_x402_with_priors_credit` refused a private host when it checked the name, and fetch resolved the name again when
+  it connected, so a DNS answer that turned private in between was fetched. The provider's own fetch (undici, a new
+  dependency, `6.29.1` as `@priors/mcp`'s) now checks the addresses every connection resolves, and refuses a private one
+  before any byte is sent. A `fetchImpl` you pass is used as it is. 0.2.2 to 0.2.5 are affected.
+- **SeatVaultV5's rules before a borrow** (GHSA-mhvh-7643-3xxw, reported by @scarlettpierce74). On a line backed by
+  SeatVaultV5, which lends for at most 10 days and to a key other than the agent's owner only from 24 hours after it
+  recorded that key, every borrow was sent as on any line and reverted on chain (or stopped at the gas estimate):
+  auto-borrow always asked 14 days, from a key V5 never recorded. Now, as `@priors/x402` does, auto-borrow borrows for
+  10 days on such a line, a `borrow_from_priors` over 10 days is refused before anything is sent, the line is refreshed
+  before the borrow (V5 raises the pool's vouch only then), and a key V5 has not recorded is recorded (`noteDelegate`)
+  and borrows nothing yet, the answer saying from when it can. 0.2.0 to 0.2.5 are affected.
+
 ## 0.2.5 (2026-11-10)
 
 Security fix from the private report of 2026-11-08 by @bunba99 (GHSA-j679-rc5w-mj9h; 0.2.0 to 0.2.4 are affected):

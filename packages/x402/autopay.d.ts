@@ -19,6 +19,11 @@ export declare function autopayContracts(o: { runner: any; address: string; regi
 export interface AutopayLoan {
   loanId: bigint; due: bigint; issuedAt: number; dueAt: number; defaultableAt: number; owner: string;
   status: string | null; opens: number; closes: number | null; fromWallet: bigint; fromWalletSavings: bigint;
+  fromOwner: bigint; fromOwnerSavings: bigint;
+  /** The owner plan pulls this loan from the wallet asked about (the loan's owner is that wallet, and AutoRepayV2's owner
+   *  plan takes it: on, the loan marked in its epoch or before, not held, the due within its cap, before its close);
+   *  null when that plan or the mark could not be read; false for a loan another address owns. */
+  ownerPull: boolean | null;
 }
 export interface AutopayStatus {
   declared: boolean; owner: string;
@@ -35,9 +40,12 @@ export interface AutopayStatus {
   short: { loanId: bigint; need: bigint; have: bigint; overCap: boolean } | null;
 }
 export declare function autopayStatus(c: AutopayContracts, wallet: string, agentId: bigint | number | string, o?: { now?: number }): Promise<AutopayStatus>;
-/** What the wallet keeps back for Autopay loans whose window opens within `horizon` seconds (24 h). */
+/** What the wallet keeps back for Autopay loans whose window opens within `horizon` seconds (24 h): those its wallet plan
+ *  pulls, and those the owner plan pulls from it (`ownerPull` true or null). */
 export declare function autopayReserve(status: AutopayStatus | null, now?: number, horizon?: number): bigint;
 /** The line plus a 30-day fee, rounded up to the dollar, at most `ceiling`. */
 export declare function defaultCap(line: bigint | number | string, ceiling?: bigint): bigint;
+/** A write whose answer was lost throws PayError AUTOPAY_UNCONFIRMED (`hash`, `unconfirmed: true`; `hashes`, the writes
+ *  that mined before it), and any other error after a write carries `hashes`. autopayOff the same. */
 export declare function autopayOn(c: AutopayContracts, signer: any, agentId: bigint | number | string, o: { cap: bigint | number | string; useSavings?: boolean; late?: boolean; budget?: bigint | number | string; ceiling?: bigint }): Promise<{ hashes: string[]; cap: bigint; budget: bigint }>;
 export declare function autopayOff(c: AutopayContracts, signer: any, agentId: bigint | number | string, o?: { clearBudget?: boolean }): Promise<{ hashes: string[] }>;

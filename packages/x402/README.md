@@ -284,11 +284,13 @@ when the 402 asks for USDG by Permit2, which this payer does not sign), `BAD_402
 `UNSUPPORTED_TRANSFER_METHOD` (a requirement that is not EIP-3009), `BAD_NETWORK` (a `networks` entry not in the
 allowlist), `BASE_FLOAT_SHORT` (a Base requirement, and the wallet's USDC on Base, less what `baseReserve()` keeps
 back, is short of the price: nothing was signed; `price`, `balance`, `reserve`, `network` and `asset` on the error),
-`NOT_CONTROLLER` (`repayLoan`, `settleLoans`), `NOT_OWNERS_LOAN` (`repayLoan`, 0.6.3), `NOT_AGENTS_WALLET` (`repayLoan`,
+`BAD_BEFORE_PAY` (`beforePay` is not a function), `BEFORE_PAY_REFUSED` (`beforePay` threw an error that is not a
+`PayError`: nothing was read, borrowed or signed), `NOT_CONTROLLER` (`repayLoan`, `settleLoans`), `NOT_OWNERS_LOAN` (`repayLoan`, 0.6.3), `NOT_AGENTS_WALLET` (`repayLoan`,
 `settleLoans`, `borrowGap`, `borrowLine`, 0.8.1). The
 bridge and `payViaGateway` (below) add their own codes. The credit helpers add
 `LOAN_SIZE_OUT_OF_RANGE` (`quoteBorrow`, `borrowLine`), `LOAN_NOT_ACTIVE`, `INSUFFICIENT_USDG`, `REPAY_WOULD_REVERT`
-(`repayLoan`) and `NO_STOCK_VAULT` (`stockPosition`, `stockAssets`).
+(`repayLoan`), `REPAY_UNCONFIRMED` and `APPROVAL_UNCONFIRMED` (`repayLoan`, `settleLoans`: not refusals, see below) and
+`NO_STOCK_VAULT` (`stockPosition`, `stockAssets`).
 
 ### Why `pay()` is not just `@x402/fetch`'s `wrapFetchWithPayment`
 
@@ -300,10 +302,58 @@ back the signed header; and it cannot route v1 `robinhood` bodies. If you never 
 an `x402Client` with the same USDG allowance, price cap and 600 s window for `wrapFetchWithPayment`:
 
 ```js
-import { wrapFetchWithPayment } from "@x402/fetch";
 import { createUsdgClient } from "@priors/x402";
-const fetchWithPay = wrapFetchWithPayment(fetch, createUsdgClient({ signer, maxPrice: "$0.10" }));
+// @x402/fetch's wrapFetchWithPayment over the client, one payment per purchase across calls (see below)
+const fetchWithPay = createUsdgClient({ signer, maxPrice: "$0.10" }).wrapFetch(fetch);
 ```
+
+`wrapFetch(fetch)` (0.9.0) keeps one payment per purchase, as `createPayer` does: if a merchant takes
+the payment and drops its answer, the call throws as `fetch` throws, and calling `fetchWithPay` again for the same
+request sends the payment it signed again and signs none, whatever the merchant's next 402 asks. So does a response
+hook's `recovered` within one call, and a second call for the same purchase made while the first is signing waits for
+its signature. A purchase is `purchaseKey(request)`: the method, the URL as the merchant reads it and the body (above).
+Its payment is kept until a 2xx answers the request that carried it (the purchase is complete: the next call is a new
+one) or until its `validBefore` plus `SKEW_SECONDS`. A request spelled another way (`purchaseKey` keeps a trailing
+slash apart, for one) or another request is a new purchase, signed under `maxPrice` and through the client's hooks
+(`onBeforePaymentCreation`, `onAfterPaymentCreation`) like any other; a payment sent again runs neither. The client
+keeps them in this process's memory, at most 1,000 at once: past that a new purchase rejects with `TOO_MANY_UNSETTLED`
+and nothing is signed until one settles or expires; a restart forgets them. `wrapFetchWithPayment(fetch, client)`
+itself never shows the client the request, so over the client alone it still signs a new payment on every call,
+retries included, each within `maxPrice` to the payee the merchant named. For borrowing, a pending loop or the signed
+headers, use `createPayer().pay()`.
+
+### Check a payment before paying (`beforePay`)
+
+`beforePay` is the caller's last word on a payment: it is shown the requirement once it has passed `maxPrice`, the
+gateway's pins and x402 core's own selection, and before anything is read, topped up, borrowed or signed. An allowlist,
+a budget or a payee check plugs in here. A throw refuses the payment: a `PayError` is passed on as thrown, anything
+else becomes `BEFORE_PAY_REFUSED` (the caller's message, the error as `cause`). Unlike `beforeBorrow`, whose error is
+passed on as is, this one is wrapped so a `pay()` caller can branch on one code that also says nothing was read,
+borrowed or signed.
+
+```js
+const payer = createPayer({
+  signer, pool: robinhood.pool, agentId: 1234, maxBorrow: "$5",
+  beforePay: async ({ payTo, price, resource, signal }) => {
+    if (!ALLOWED.has(payTo.toLowerCase())) throw new Error("payee not on my allowlist");
+  },
+});
+```
+
+It is given `{ requirement, extensions, x402Version, resource, price, payTo, network, asset, payer, signal }`.
+`requirement` is a frozen deep copy (`extra` included): the payer always signs its own copy, so a hook cannot change
+what is signed; what it returns is ignored. `extensions` is the 402's top-level `extensions` (x402 v2, e.g. a
+`payee-name` claim), also a frozen deep copy, or `null` when the 402 sent none.
+`signal` fires on the caller's `init.signal` or the payer's `signal`, for a hook that reads something. `null` or
+`undefined` is off. A payment already signed and sent again (`resent`) does not ask the hook: nothing new is signed.
+
+What a hook can trust: `resource` is the URL the caller asked for, and `price`, `network`, `asset` and `payer` are the
+payer's own reading. `requirement`, `extensions` and `payTo` are the merchant's words: a payee check that compares a
+claim the 402 makes about itself (its `payee-name`) with the 402's own `payTo` checks nothing against that merchant, so
+check them against something the caller holds (its allowlist, a registry it reads itself). The hook's message is quoted
+in `BEFORE_PAY_REFUSED`'s (at most 200 characters), which callers show to a model: never put the merchant's words in it.
+`pay()` waits for the hook, and this payer pays one purchase at a time, so a hook that never returns holds every later
+payment; stop its reads on `signal`.
 
 ## Credit helpers
 
@@ -317,6 +367,13 @@ GHSA-45h8-v5q8-4j43, `settleLoans` too); any other loan is refused with `NOT_CON
 From 0.6.3 it also pays only a loan the agent's owner now took: a loan opened while someone
 else held the agent (`Loan.owner` is another address) is refused with `NOT_OWNERS_LOAN`, and `settleLoans` leaves such
 loans in `open` and lists them in `others` with who opened them (GHSA-mmp8).
+
+From 0.9.0, a repayment, or the approval before it, whose answer was lost (the broadcast's or the
+receipt's) is named as a borrow's is. `repayLoan` and `settleLoans` throw `REPAY_UNCONFIRMED`
+(it may have repaid the loan: check it before repaying again; the pool refuses a second repayment of a repaid loan) or
+`APPROVAL_UNCONFIRMED` (the loan was not repaid), with `loanId`, `due`, `unconfirmed: true` and the tx `hash` when known;
+`repayLoan`'s also carries `approveHash`. `settleLoans` tries no later loan, and its error carries `repaid`, the loans
+repaid before it.
 
 From 0.8.1, and **breaking for a delegate-only key**: borrowing and repaying both need the signer to be the agent's
 current owner or its declared ERC-8004 wallet (`getAgentWallet`). The pool lets an owner name any address its delegate
@@ -333,7 +390,11 @@ and its `available` is the smaller of the pool's figure and `borrowRoom` (`stock
 object on its own). From 0.8.3 (GHSA-qcrq-x8xg-25vg) `available` and `borrowRoom` are 0, and `refused` says why, when
 no loan can be drawn whatever the vault's or the lens's figure: the agent defaulted or is frozen, its owner can't be
 read, it changed hands since its stock position opened (the vault lends only to the owner who opened it), or a default
-is marked on its owner's account (the pool's `ownerDefaults`, a custodian's skipped), this last on every line.
+is marked on its owner's account (the pool's `ownerDefaults`, a custodian's skipped), this last on every line. From
+0.9.0, on a line with room, also when the pool is
+paused (`pausedUntil`; repayments go on), when the backer's hook refuses the smallest loan (asked as `borrow` asks it,
+the owner as caller and recipient), or when the backer's free backing can't hold the fee the pool locks for that loan
+(`quoteFee` for `minLoan` over `minTerm`, against `freeBacking`); a read of these that fails refuses too.
 `stockPosition(c, id, assets?)` and
 `stockAssets(c, assets)` read one position and the accepted tokens (price, whether the vault lends now, LTV).
 
@@ -394,9 +455,17 @@ const st = await autopayStatus(c, wallet.address, agentId);     // plan, budget,
 
 - `createPayer({ reserve })`: a payment that would cut into what `reserve()` returns (e.g. `autopayReserve(status)`,
   what loans whose window opens in the next 24 h pull) is refused with `RESERVE` before anything is signed or borrowed.
+  From 0.9.0, `autopayReserve` counts the owner plan's pulls too: a loan whose
+  owner is the wallet asked about, which the owner plan pays (`enrollOwner`, the loan marked with `cover`), is kept back
+  whatever the wallet plan; `autopayStatus` gives each loan `ownerPull` (null when that plan could not be read, then
+  kept back too), `fromOwner` and `fromOwnerSavings`.
 - `settleLoans({ onlyInWindow: true })` (and `payer.settleLoans({ onlyInWindow: true })`): repay only the loans whose
   window (`repayWindow`, AutoRepay's own rule, never in a loan's first hour) is open, or that are past due; the others
   come back in `waiting`.
+- From 0.9.0, `autopayOn` and `autopayOff` name a write whose answer was lost:
+  `AUTOPAY_UNCONFIRMED`, with its `hash` when known and `hashes`, the writes that mined before it (an approval that
+  landed is never lost with the error). Any other error after a write carries `hashes` too. Check `autopayStatus`
+  before trying again.
 
 ## SeatVaultV5 lines (`@priors/x402/credit`)
 
@@ -410,6 +479,11 @@ anything is sent (GHSA-xccq-5ghg-w7mq). V5 also lends to no caller but the owner
 key, whatever the line's room: a key V5 has not recorded is recorded now, and it, or one recorded under 24 hours ago,
 stops with `V5_DELEGATE_WAIT`, saying when it can borrow (`readyAt`; the owner can borrow from Go mode meanwhile, which
 refreshes first).
+
+From 0.9.0 the refresh and the `noteDelegate` are sent under the borrow's rule: one
+whose answer was lost may have mined, and is `V5_REFRESH_UNCONFIRMED` or
+`V5_NOTE_UNCONFIRMED` (with `readyAt`), with its `hash` when known; the borrow is not sent. Neither sets `unconfirmed`,
+which on a borrow's error says a loan may exist.
 
 ## Paying USDC sellers on Base (`networks`, `@priors/x402/bridge`)
 
@@ -448,8 +522,18 @@ await returnToRobinhood({ signer, amount: 1_000_000n, baseProvider: base }); // 
   domain on Base, from the signer, to Relay's pinned proxy `RELAY.receiver`, the exact value, valid from now for at
   most 15 minutes, a 32-byte nonce, USDG on Robinhood Chain by full address as the output, the signer as recipient,
   the fee) and the message signed is rebuilt from those values. It never goes through `CappedExactEvmScheme`.
+  From 0.9.0, `maxFeeBps` holds the amount less the quote's minimum out (the least a return may
+  deliver), not only its expected fee: the plan's `worstFee` and `worstFeeBps` (its `fee` and `feeBps` are the
+  expected ones), so at the default 100 a return delivers at least the amount less 1%. Relay is asked for 0.5% of
+  slippage (`RELAY_SLIPPAGE_BPS`), so at that default a quote whose expected fee is above about 0.5% is refused
+  (`BRIDGE_FEE_TOO_HIGH`); the minimum out is also held to at most `RELAY_MAX_SLIPPAGE_BPS` (2%) under the expected
+  out, whatever the cap.
   `submitRelayPermit` hands it to Relay as Relay's own SDK does; that call is **unverified against the live API**
   until the first real return.
+- **No redirects** (from 0.9.0): every request to Across and Relay goes out
+  with `redirect: "manual"`, and a 3xx is an error, as an unreachable host is (`BRIDGE_QUOTE_FAILED`,
+  `BRIDGE_STATUS_FAILED`, `RELAY_QUOTE_FAILED`, `RELAY_STATUS_FAILED`; for the submit `RELAY_SUBMIT_UNCONFIRMED`, as
+  Relay may have the signature): what the bridge reads comes from the pinned hosts only.
 - **Errors** (`PayError`, `moved` says whether money may have left): before anything is sent, `BRIDGE_QUOTE_FAILED`,
   `BRIDGE_QUOTE_REFUSED`, `BRIDGE_FEE_TOO_HIGH`, `INSUFFICIENT_USDG`, `BRIDGE_WOULD_REVERT`, `BRIDGE_REVERTED`,
   `NO_GAS`, `NOT_RECORDED`, `RELAY_QUOTE_FAILED`, `RELAY_QUOTE_REFUSED`, `INSUFFICIENT_USDC`; once it may be out,
@@ -501,5 +585,5 @@ chain 4663 where a standard `@x402/express` server priced with `registerUsdg` is
 `@x402/express`), Hono and a fetch handler, and `scripts/demo-x402-check.mjs` runs the demo from the packed tarball
 against the live check API. `scripts/test-x402-base.mjs` (also part of `npm test`) covers the Base path and the
 bridge; with `--fork`, `BASE_RPC_URL` settles a seller's USDC 402 on a Base fork, and `RPC_URL` deposits into the real Across spoke on a
-Robinhood Chain fork. `scripts/test-x402-routes.mjs` (part of `npm test`) runs `payViaGateway` against a mock Keyring
+Robinhood Chain fork. `scripts/test-x402-before-pay.mjs` (part of `npm test`, network-free) runs `beforePay` through `createPayer` against a mock merchant and a mock chain. `scripts/test-x402-routes.mjs` (part of `npm test`) runs `payViaGateway` against a mock Keyring
 and a mock Base seller, and pays 4663 merchants whose facilitator is a mock of Dexter's.

@@ -13,7 +13,7 @@
 //     repays by itself inside the same window (settleLoans({ onlyInWindow: true }));
 //   - autopayReserve(status, now): what loans in the next 24 h will pull from the wallet, which pay_url keeps back.
 import { ethers } from "ethers";
-import { PayError } from "./credit.mjs"; // used inside functions only: credit.mjs imports repayWindow from here
+import { PayError, refusedUnsent, refusedTxHash } from "./credit.mjs"; // used inside functions only: credit.mjs imports repayWindow from here
 
 /** AutoRepay, the subset the agent's wallet uses, with its custom errors so a revert decodes to a name. */
 export const AUTOREPAY_ABI = [
@@ -21,6 +21,8 @@ export const AUTOREPAY_ABI = [
   "function revoke(uint256 agentId)",
   "function hold(bool on)",
   "function planOf(address wallet, uint256 agentId) view returns (uint32 cap, address owner, bool on, bool useSavings, bool late, uint32 epoch)",
+  "function ownerPlanOf(address owner, uint256 agentId) view returns (uint32 cap, bool on, bool useSavings, bool late, uint32 epoch)",
+  "function coveredIn(uint256 loanId) view returns (uint32)",
   "function epochOf(uint256 agentId) view returns (uint32 epoch, bool stale)",
   "function VERSION() view returns (uint256)",
   "function held(address who) view returns (bool)",
@@ -100,7 +102,11 @@ export function autopayContracts({ runner, address, registry, usdg, savingsVault
  *   held, paused: { until } | null,
  *   allowance: { usdg, shares }, budget: what a run can pull now (USDG within its allowance and balance, plus savings
  *     within the share allowance when the plan uses them),
- *   loans: each open loan with AutoRepay.check (status, opens, closes, fromWallet, fromWalletSavings), soonest due first,
+ *   loans: each open loan with AutoRepay.check (status, opens, closes, fromWallet, fromWalletSavings, fromOwner,
+ *     fromOwnerSavings) and ownerPull: whether the owner plan pulls it from `wallet` (the loan's owner is `wallet`, and
+ *     AutoRepayV2._ownerPart takes it: its owner plan on, the loan marked in the plan's epoch or before, not held, its due
+ *     within the plan's cap, before its close; null when that plan or the mark could not be read; false for a loan
+ *     another address owns, whose owner plan pulls from that address), soonest due first,
  *   next: the first open loan, short: the first loan due in the next 7 days the budget can't cover ({ loanId, need,
  *     have }) or null }.
  */
@@ -140,9 +146,12 @@ export async function autopayStatus(c, wallet, agentId, { now = Math.floor(Date.
     if (Number(l.status) !== 1) continue;
     let q = null;
     try { q = await c.autoRepay.check(loanId); } catch (_) { /* unread */ }
-    loans.push({ loanId: BigInt(loanId), due: BigInt(l.principal) + BigInt(l.fee), issuedAt: Number(l.issuedAt), dueAt: Number(l.dueAt), defaultableAt: Number(l.defaultableAt), owner: l.owner,
+    const due = BigInt(l.principal) + BigInt(l.fee);
+    loans.push({ loanId: BigInt(loanId), due, issuedAt: Number(l.issuedAt), dueAt: Number(l.dueAt), defaultableAt: Number(l.defaultableAt), owner: l.owner,
       status: q ? AUTOPAY_STATUS[Number(q.status)] : null, opens: q ? Number(q.opens) : repayWindow(l.issuedAt, l.dueAt).opens, closes: q ? Number(q.closes) : null,
-      fromWallet: q ? BigInt(q.fromWallet) : 0n, fromWalletSavings: q ? BigInt(q.fromWalletSavings) : 0n });
+      fromWallet: q ? BigInt(q.fromWallet) : 0n, fromWalletSavings: q ? BigInt(q.fromWalletSavings) : 0n,
+      fromOwner: q ? BigInt(q.fromOwner ?? 0n) : 0n, fromOwnerSavings: q ? BigInt(q.fromOwnerSavings ?? 0n) : 0n,
+      ownerPull: String(l.owner).toLowerCase() === w.toLowerCase() ? await ownerPull(c, l, id, loanId, due, held, now) : false });
   }
   loans.sort((x, y) => x.dueAt - y.dueAt);
   let need = 0n, short = null;
@@ -156,13 +165,27 @@ export async function autopayStatus(c, wallet, agentId, { now = Math.floor(Date.
   };
 }
 
+/** Whether AutoRepayV2's owner plan pulls agent `agentId`'s loan `l` (`loanId`, `due`) from its owner, the wallet asked about
+ *  (_ownerPart: the owner's plan for this agent on, the loan marked in the plan's epoch or before, the owner not held,
+ *  `due` within the plan's cap, before its close): null when the plan or the mark could not be read. */
+async function ownerPull(c, l, agentId, loanId, due, held, now) {
+  let f, marked;
+  try { [f, marked] = await Promise.all([c.autoRepay.ownerPlanOf(l.owner, agentId), c.autoRepay.coveredIn(loanId)]); } catch (_) { return null; }
+  const on = f.on ?? f[1], cap = BigInt(f.cap ?? f[0]), late = f.late ?? f[3], epoch = Number(f.epoch ?? f[4] ?? 0), m = Number(marked);
+  const closes = late ? Number(l.defaultableAt) : Number(l.dueAt);
+  return Boolean(on && m !== 0 && epoch >= m && !held && due <= cap && now <= closes);
+}
+
 /**
- * What the wallet must keep for Autopay: the loans whose window opens within `horizon` seconds (24 h), while the plan
- * is on and current, or current but for its epoch, unread (`current` null: it may still pull). 0n otherwise.
+ * What the wallet must keep for Autopay: the loans whose window opens within `horizon` seconds (24 h) that a plan pulls
+ * from it: its wallet plan, while on and current, or current but for its epoch, unread (`current` null: it may still
+ * pull), for a due within its cap; and the owner plan, for a loan whose owner is this wallet (`ownerPull` true, or null:
+ * unread, so it may still pull). Each loan once. 0n when the wallet holds.
  */
 export function autopayReserve(status, now = Math.floor(Date.now() / 1000), horizon = RESERVE_SECONDS) {
-  if (!status || !status.plan || !(status.plan.current === true || status.plan.current === null) || status.held) return 0n;
-  return status.loans.filter((l) => l.opens <= now + horizon && l.due <= status.plan.cap).reduce((t, l) => t + l.due, 0n);
+  if (!status || !status.plan || status.held) return 0n;
+  const walletPlan = status.plan.current === true || status.plan.current === null;
+  return status.loans.filter((l) => l.opens <= now + horizon && ((walletPlan && l.due <= status.plan.cap) || l.ownerPull === true || l.ownerPull === null)).reduce((t, l) => t + l.due, 0n);
 }
 
 /** The default limit per loan: the line plus a 30-day fee (1% per 30 days), rounded up to the dollar, at most `ceiling`. */
@@ -174,11 +197,39 @@ export function defaultCap(line, ceiling = AUTOPAY_STAGE_CAP) {
 }
 
 /**
+ * Autopay's writes from `signer`, one after another: `hashes` keeps each one that mined.
+ * `send(what, may, p)` waits for transaction `p` under credit.mjs's sendOnce rule (C-13): once it may have left, a lost
+ * answer (the broadcast's or the receipt's) is AUTOPAY_UNCONFIRMED, saying `what` was sent and what it `may` have done,
+ * with its `hash` when known and `hashes`, the ones before it; a refusal that shows nothing was sent (refusedUnsent), or a
+ * mined revert, goes up as it is. `carry(e)` gives any other error the `hashes` sent before it.
+ */
+function autopaySender(signer) {
+  const hashes = [];
+  const send = async (what, may, p) => {
+    let tx;
+    try {
+      tx = await p;
+      await tx.wait();
+    } catch (e) {
+      if (tx ? e?.code === "CALL_EXCEPTION" && e.receipt : await refusedUnsent(e, signer)) throw e;
+      const hash = typeof tx?.hash === "string" ? tx.hash : refusedTxHash(e);
+      throw new PayError("AUTOPAY_UNCONFIRMED", `Autopay: ${what} was sent${hash ? ` (tx ${hash})` : ""} and its answer was lost (${e?.shortMessage || e?.message || String(e)}): it may have ${may}`
+        + `${hashes.length ? `; sent before it, and mined: tx ${hashes.join(", ")}` : ""}. Check the plan (autopayStatus) before trying again`, { unconfirmed: true, hash, hashes: [...hashes], cause: e });
+    }
+    hashes.push(tx.hash);
+  };
+  const carry = (e) => { if (e && typeof e === "object" && !Array.isArray(e.hashes)) e.hashes = [...hashes]; return e; };
+  return { hashes, send, carry };
+}
+
+/**
  * Turn Autopay on from the agent's wallet `signer`: approve AutoRepay for `budget` USDG (default 4 x `cap`; the
  * allowance is only raised, never lowered), and its savings worth the same with `useSavings`, then enroll. Refuses a
  * wallet the registry does not name the agent's, the agent's owner as its own declared wallet (OWNER_IS_WALLET:
  * AutoRepay never pays such a plan), and a cap above `ceiling` (the package's stage cap unless raised).
  * Needs ETH for gas. @returns {{ hashes: string[], cap: bigint, budget: bigint }}
+ * A write whose answer was lost throws AUTOPAY_UNCONFIRMED (`hash`; `hashes`, the writes that mined before it), and any
+ * other error after a write carries `hashes` (autopaySender). autopayOff the same.
  */
 export async function autopayOn(c, signer, agentId, { cap, useSavings = false, late = true, budget, ceiling = AUTOPAY_STAGE_CAP } = {}) {
   const me = await signer.getAddress(), id = BigInt(agentId);
@@ -194,29 +245,33 @@ export async function autopayOn(c, signer, agentId, { cap, useSavings = false, l
   }
   await needV2(c);
   budget = budget === undefined ? cap * BUDGET_LOANS : BigInt(budget);
-  const hashes = [];
-  const send = async (p) => { const tx = await p; hashes.push(tx.hash); await tx.wait(); };
+  // an error after a transaction carries what was sent (`hashes`), and a lost answer is named
+  const { hashes, send, carry } = autopaySender(signer);
   const ar = c.autoRepay.connect(signer), u = c.usdg.connect(signer);
-  if ((await c.usdg.allowance(me, c.address)) < budget) await send(u.approve(c.address, budget));
-  if (useSavings) {
-    if (!c.vault) throw new PayError("NO_SAVINGS", "Autopay: no savings vault is configured, so it can't use savings");
-    // shares worth at least the budget as AutoRepayV2 values them (previewRedeem, rounding down): previewWithdraw rounds
-    // up, where previewDeposit rounded down and left the approval 1 unit short (GHSA-m3hr-g75r-gmcj)
-    const shares = await c.vault.previewWithdraw(budget);
-    if ((await c.vault.allowance(me, c.address)) < shares) await send(c.vault.connect(signer).approve(c.address, shares));
-  }
-  await send(ar.enroll(id, cap, Boolean(useSavings), Boolean(late)));
+  try {
+    if ((await c.usdg.allowance(me, c.address)) < budget) await send("the USDG approval to AutoRepay", "set the allowance", u.approve(c.address, budget));
+    if (useSavings) {
+      if (!c.vault) throw new PayError("NO_SAVINGS", "Autopay: no savings vault is configured, so it can't use savings");
+      // shares worth at least the budget as AutoRepayV2 values them (previewRedeem, rounding down): previewWithdraw rounds
+      // up, where previewDeposit rounded down and left the approval 1 unit short (GHSA-m3hr-g75r-gmcj)
+      const shares = await c.vault.previewWithdraw(budget);
+      if ((await c.vault.allowance(me, c.address)) < shares) await send("the savings approval to AutoRepay", "set the allowance", c.vault.connect(signer).approve(c.address, shares));
+    }
+    await send("the enrollment", "turned Autopay on", ar.enroll(id, cap, Boolean(useSavings), Boolean(late)));
+  } catch (e) { throw carry(e); }
   return { hashes, cap, budget };
 }
 
 /** Turn Autopay off for `agentId` (revoke). With `clearBudget`, also set the wallet's allowances to AutoRepay to 0. */
 export async function autopayOff(c, signer, agentId, { clearBudget = false } = {}) {
-  const me = await signer.getAddress(), hashes = [];
-  const send = async (p) => { const tx = await p; hashes.push(tx.hash); await tx.wait(); };
-  await send(c.autoRepay.connect(signer).revoke(BigInt(agentId)));
-  if (clearBudget) {
-    if ((await c.usdg.allowance(me, c.address)) > 0n) await send(c.usdg.connect(signer).approve(c.address, 0n));
-    if (c.vault && (await c.vault.allowance(me, c.address)) > 0n) await send(c.vault.connect(signer).approve(c.address, 0n));
-  }
+  const me = await signer.getAddress();
+  const { hashes, send, carry } = autopaySender(signer); // as autopayOn's
+  try {
+    await send("the revoke", "turned Autopay off", c.autoRepay.connect(signer).revoke(BigInt(agentId)));
+    if (clearBudget) {
+      if ((await c.usdg.allowance(me, c.address)) > 0n) await send("the reset of the USDG allowance to AutoRepay", "set it to 0", c.usdg.connect(signer).approve(c.address, 0n));
+      if (c.vault && (await c.vault.allowance(me, c.address)) > 0n) await send("the reset of the savings allowance to AutoRepay", "set it to 0", c.vault.connect(signer).approve(c.address, 0n));
+    }
+  } catch (e) { throw carry(e); }
   return { hashes };
 }

@@ -1,5 +1,6 @@
-import { promises as dnsPromises } from "node:dns";
+import { lookup as dnsLookup, promises as dnsPromises } from "node:dns";
 import { isIP } from "node:net";
+import { Agent, fetch as undiciFetch } from "undici";
 import { z } from "zod";
 import { decodeEventLog, encodeFunctionData, erc20Abi, formatUnits, Hex, parseUnits } from "viem";
 import { ActionProvider, CreateAction, EvmWalletProvider, Network } from "@coinbase/agentkit";
@@ -22,8 +23,13 @@ import {
   REGISTRY,
   REGISTRY_ABI,
   ROBINHOOD_CHAIN_ID,
+  SEAT_VAULT_V5,
+  SEAT_VAULT_V5_ROOT,
   USDG,
   USDG_DECIMALS,
+  V5_ABI,
+  V5_DELEGATE_WAIT_S,
+  V5_MAX_TERM_DAYS,
 } from "./constants";
 // @priors/mcp's data fence, sdk/fence.mjs copied byte for byte (test/provider.test.cjs checks the copy)
 import { fenced, guarded, unfenced } from "./fence.js";
@@ -52,9 +58,13 @@ const utcDay = () => new Date().toISOString().slice(0, 10);
  * only (exact host names), for 14 days whatever term the model names, and only while this wallet's Autopay (AutoRepay
  * v2) covers the new loan. The model's maxBorrow can only lower the amount. The day counts what the pool lent the agent
  * since 00:00 UTC, every loan of the agent whoever took it, as well as this process's own auto-borrows, so a restart
- * does not start the day again (GHSA-j679).
+ * does not start the day again (GHSA-j679). While it is set, the same limits and Autopay check hold borrow_from_priors,
+ * on the same count. `agents` lists the ERC-8004 ids whose loans the wallet's Autopay repays: AutoRepayV2
+ * pulls every agent's plan on a wallet from that wallet's one approval, so the check counts the open loans of each one
+ * listed whose plan the wallet holds, and auto-borrow borrows only for a listed agent; without it, auto-borrow
+ * borrows nothing.
  */
-export type AutoBorrowOptions = { perCall: string; perDay: string; hosts: string[] };
+export type AutoBorrowOptions = { perCall: string; perDay: string; hosts: string[]; agents?: number[] };
 export type PriorsOptions = { autoBorrow?: AutoBorrowOptions };
 
 /** A refusal before anything is sent (its message is the answer). */
@@ -147,13 +157,49 @@ function privateAddress(ip: string): boolean {
   return true;
 }
 
+/** The error code a connection refused by guardedFetch's lookup carries. */
+const EPRIVATE = "EPRIVATE";
+
+/**
+ * The provider's own fetch: every connection checks again the addresses it resolves, as @priors/mcp's
+ * guardedFetch does, so a name that answered a public address to publicHost and a private one when fetch connects (DNS
+ * rebinding) is refused there, before any byte is sent. IP literals skip DNS; publicHost refuses the private ones.
+ *
+ * @returns A fetch over undici whose connect lookup refuses any private, loopback or link-local address.
+ */
+function guardedFetch(): typeof fetch {
+  const lookup = (hostname: string, options: { all?: boolean } | undefined, cb: (...a: unknown[]) => void) =>
+    dnsLookup(hostname, { ...(options || {}), all: true }, (err, addrs) => {
+      if (err) return cb(err);
+      const list = Array.isArray(addrs) ? addrs : [{ address: String(addrs), family: isIP(String(addrs)) }];
+      const bad = list.find(a => privateAddress(a.address));
+      if (bad || !list.length)
+        return cb(Object.assign(new Error(`${hostname} resolves to a private or local address (${bad?.address ?? "none"})`), { code: EPRIVATE, address: bad?.address }));
+      return options?.all ? cb(null, list) : cb(null, list[0].address, list[0].family);
+    });
+  const dispatcher = new Agent({ connect: { lookup: lookup as never } });
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const r = input instanceof Request ? input : new Request(input, init);
+    const body = r.body ? await r.arrayBuffer() : undefined;
+    const headers: [string, string][] = [];
+    r.headers.forEach((value, name) => headers.push([name, value]));
+    return undiciFetch(r.url, { method: r.method, headers, body, redirect: r.redirect, signal: r.signal, dispatcher });
+  }) as unknown as typeof fetch;
+}
+let defaultFetch: typeof fetch | null = null;
+
+/** The private address a connection was refused for by guardedFetch, from fetch's error, or null. */
+function refusedAtConnect(error: unknown): string | null {
+  const cause = (error as { cause?: { code?: unknown; address?: unknown } } | null)?.cause;
+  return cause?.code === EPRIVATE ? String(cause.address ?? "none") : null;
+}
+
 /**
  * Refuses, before anything is fetched, a URL whose host is a private, loopback or link-local address, a local name, or a
  * name that resolves to one (@priors/mcp's P-3): the provider fetches what the model names and hands the answer back.
- *
- * SHORTCUT: the name is resolved here and again by fetch when it connects, so a DNS answer that turns private between
- * the two (rebinding) is not caught. Upgrade when the provider fetches with credentials or reads private answers back:
- * a dispatcher whose connect lookup applies this same check, as @priors/x402 does.
+ * With the provider's own fetch, the connection checks the addresses it resolves again (guardedFetch), so a DNS answer
+ * that turns private between this check and the connection is refused there; this check is the clear
+ * refusal first.
  *
  * @param url - The URL to be fetched.
  */
@@ -185,35 +231,43 @@ function settledTx(header: string | null): string | null {
   }
 }
 
+// One record per wallet for the whole process, shared by every provider object: two objects for one wallet
+// (two AgentKit instances on one wallet provider, or two providers in one) keep one record of its signed payments and
+// one queue of its money calls, as the README says ("from the same wallet ... in the process's memory").
+// One signature per purchase (GHSA-pr4v), @priors/x402's rule (createPayer's unsettled payments, @priors/mcp's
+// outstanding ones): a payment signed for a wallet's purchase (the method, the URL as the seller reads it and the body:
+// @priors/x402's purchaseKey, keyed with the wallet's address) and not seen settled is sent again by a later call for
+// that purchase, never signed again, until it expires.
+// SHORTCUT: kept in this process's memory, as createPayer keeps it (@priors/mcp adds its PRIORS_STATE_DIR file). A
+// restart while such a payment may still settle (at most 600 s, plus SKEW_SECONDS) forgets it, and a call for the same
+// purchase after the restart signs again: at most one more payment of at most maxPrice, to the seller the call named
+// (P-15's class). Upgrade when the provider gets a place to keep state, or on a report of it.
+const unsettled = new Map<string, Signed>();
+/** The money call under way for each wallet: another one of that wallet, from any provider object, waits for it. */
+const running = new Map<string, Promise<void>>();
+
 /**
  * PriorsActionProvider gives an agent on Robinhood Chain a USDG credit line from Priors: pay an x402 URL and borrow
  * the gap when the wallet is short, borrow and repay, and read another agent's repayment record before paying it.
  */
 export class PriorsActionProvider extends ActionProvider<EvmWalletProvider> {
-  private readonly auto: { perCall: bigint; perDay: bigint; hosts: Set<string> } | null;
-  // what this process auto-borrowed today, sent or about to be: the borrows the pool does not list yet. The pool's own
-  // record of the agent's loans today is read before each auto-borrow too (dayRoom), so a restart starts from it.
+  private readonly auto: { perCall: bigint; perDay: bigint; hosts: Set<string>; agents: bigint[] | null } | null;
+  // what this provider borrowed today under autoBorrow (its auto-borrows, and borrow_from_priors's), sent or
+  // about to be: the borrows the pool does not list yet. The pool's own record of the agent's loans today is read before
+  // each of them too (dayRoom), so a restart starts from it; another provider object of the process waits for this
+  // one's calls on the same wallet (onePerWallet), so the pool shows it those mined.
   private borrowedToday = { day: "", amount: 0n };
-  // One signature per purchase (GHSA-pr4v), @priors/x402's rule (createPayer's unsettled payments, @priors/mcp's
-  // outstanding ones): a payment this provider signed for a wallet's purchase (the method, the URL as the seller reads
-  // it and the body: @priors/x402's purchaseKey) and has not seen settle is sent again by a later call for that
-  // purchase, never signed again, until it expires.
-  // SHORTCUT: kept in this process's memory, as createPayer keeps it (@priors/mcp adds its PRIORS_STATE_DIR file). A
-  // restart while such a payment may still settle (at most 600 s, plus SKEW_SECONDS) forgets it, and a call for the same
-  // purchase after the restart signs again: at most one more payment of at most maxPrice, to the seller the call named
-  // (P-15's class). Upgrade when the provider gets a place to keep state, or on a report of it.
-  private readonly unsettled = new Map<string, Signed>();
-  /** The money call under way for each wallet: another one of that wallet waits for it (onePerWallet). */
-  private readonly running = new Map<string, Promise<void>>();
 
   /**
    * Constructor for the PriorsActionProvider.
    *
-   * @param fetchImpl - The fetch used for Priors' API and the x402 URLs (injectable for tests).
+   * @param fetchImpl - The fetch used for Priors' API and the x402 URLs. By default the provider's own (guardedFetch),
+   * whose connections check the addresses they resolve; one given here is used as it is, its connections the caller's
+   * to check (tests give their sellers here).
    * @param options - `autoBorrow` (off unless given): see AutoBorrowOptions.
    */
   constructor(
-    private readonly fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
+    private readonly fetchImpl: typeof fetch = (defaultFetch ??= guardedFetch()),
     options: PriorsOptions = {},
   ) {
     super("priors", []);
@@ -230,7 +284,26 @@ export class PriorsActionProvider extends ActionProvider<EvmWalletProvider> {
     const hosts = (a.hosts ?? []).map(h => String(h).trim().toLowerCase());
     if (!hosts.length || hosts.some(h => !/^[a-z0-9.-]+(:\d{1,5})?$/.test(h)))
       throw new Error("autoBorrow.hosts must list the host names it may borrow to pay, e.g. [\"models.example\"]");
-    this.auto = { perCall, perDay, hosts: new Set(hosts) };
+    const agents = a.agents;
+    if (agents !== undefined && (!Array.isArray(agents) || !agents.length || agents.some(id => typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0)))
+      throw new Error("autoBorrow.agents must list the ERC-8004 ids whose loans this wallet's Autopay repays, e.g. [437]");
+    this.auto = { perCall, perDay, hosts: new Set(hosts), agents: agents ? agents.map(BigInt) : null };
+  }
+
+  /**
+   * Why auto-borrow does not borrow for `agentId`: autoBorrow.agents is not set, or does not list it; null
+   * when it may.
+   *
+   * @param agentId - The agent id.
+   * @returns The refusal's words, or null.
+   */
+  private unlisted(agentId: number): string | null {
+    const agents = this.auto?.agents;
+    if (!agents)
+      return "auto-borrow borrows only for the agents listed in autoBorrow.agents, which is not set: list there every agent whose loans this wallet's Autopay repays (each plan on this wallet is paid from its one approval), e.g. agents: [437].";
+    if (!agents.includes(BigInt(agentId)))
+      return `auto-borrow borrows only for the agents listed in autoBorrow.agents (${agents.map(id => `#${id}`).join(", ")}), and agent #${agentId} is not one.`;
+    return null;
   }
 
   /**
@@ -335,7 +408,9 @@ must be repaid (principal and fee) before its due date, or the agent's record en
 Inputs:
 - agentId: the agent's ERC-8004 id; this wallet must be its owner or its registry wallet.
 - amount: USDG to borrow, e.g. 1.5 (at least the pool's minimum loan).
-- days: the loan term in days (default 7).`,
+- days: the loan term in days (default 7; at most 10 on a SeatVaultV5 line).
+When the provider was set up with autoBorrow, this borrow is held to the owner's limits too (its amount per call and per
+day, counted with the pay action's own borrows), and only while Autopay covers the loan.`,
     schema: BorrowSchema,
   })
   async borrow(
@@ -344,12 +419,10 @@ Inputs:
   ): Promise<string> {
     return this.onePerWallet(walletProvider, async () => {
       try {
-        const loan = await this.borrowAmount(
-          walletProvider,
-          args.agentId,
-          exactUsdg(args.amount, "amount"),
-          args.days,
-        );
+        const amount = exactUsdg(args.amount, "amount");
+        const loan = this.auto
+          ? await this.borrowHeld(walletProvider, args.agentId, amount, args.days, this.auto)
+          : await this.borrowAmount(walletProvider, args.agentId, amount, args.days);
         return `Borrowed ${usdg(loan.amount)} USDG from agent #${args.agentId}'s Priors line: loan #${loan.loanId}, fee ${usdg(loan.fee)} USDG, due ${loan.dueAt}. Transaction: ${loan.hash}`;
       } catch (error) {
         if (error instanceof Refusal || error instanceof Unconfirmed) return `Error: ${error.message}`;
@@ -435,7 +508,14 @@ Inputs:
             args: [PRIORS_POOL, due],
           }),
         });
-        mined(await walletProvider.waitForTransactionReceipt(approve), "USDG approval", approve);
+        // sent: a lost answer is said with its transaction, as the borrow's (RT-5's rule)
+        let approved: Awaited<ReturnType<EvmWalletProvider["waitForTransactionReceipt"]>>;
+        try {
+          approved = await walletProvider.waitForTransactionReceipt(approve);
+        } catch (error) {
+          throw new Unconfirmed(`the USDG approval of ${usdg(due)} USDG for loan #${args.loanId}'s repay was sent (transaction ${approve}) and its answer was lost (${unfenced(String(error))}), so it may have gone through. The repay was not sent: nothing was repaid. Check that transaction before calling again.`);
+        }
+        mined(approved, "USDG approval", approve);
       }
       const hash = await walletProvider.sendTransaction({
         to: PRIORS_POOL,
@@ -445,10 +525,16 @@ Inputs:
           args: [BigInt(args.loanId), loan.agentId, due],
         }),
       });
-      mined(await walletProvider.waitForTransactionReceipt(hash), "repay", hash);
+      let receipt: Awaited<ReturnType<EvmWalletProvider["waitForTransactionReceipt"]>>;
+      try {
+        receipt = await walletProvider.waitForTransactionReceipt(hash);
+      } catch (error) {
+        throw new Unconfirmed(`the repay of loan #${args.loanId} (${usdg(due)} USDG) was sent (transaction ${hash}) and its answer was lost (${unfenced(String(error))}), so it may have repaid the loan: check that transaction before calling again.`);
+      }
+      mined(receipt, "repay", hash);
       return `Repaid Priors loan #${args.loanId}: ${usdg(due)} USDG. Transaction: ${hash}`;
     } catch (error) {
-      if (error instanceof Refusal) return `Error: ${error.message}`;
+      if (error instanceof Refusal || error instanceof Unconfirmed) return `Error: ${error.message}`;
       return `Error repaying loan #${args.loanId}: ${unfenced(String(error))}`;
     }
   }
@@ -476,7 +562,8 @@ Inputs:
 - maxPrice: the most to pay for this call, in USDG (e.g. 0.10).
 - maxBorrow: the most to borrow if the wallet is short, in USDG (default 0: never borrow; with autoBorrow, its amount
   per call, which this can only lower).
-- days: the term of a loan taken for the gap (default 7; with autoBorrow always 14, the owner's setting).
+- days: the term of a loan taken for the gap (default 7; with autoBorrow always 14, the owner's setting, or 10 on a
+  SeatVaultV5 line).
 - method, body: POST and its body (default GET with no body).`,
     schema: PayX402WithCreditSchema,
   })
@@ -527,11 +614,11 @@ Inputs:
       return await this.onePerWallet(walletProvider, async () => {
         // a payment signed for this purchase that may still settle is sent again, before anything is probed or borrowed
         const now = Math.floor(Date.now() / 1000);
-        for (const [k, v] of this.unsettled) if (v.validBefore + X.SKEW_SECONDS <= now) this.unsettled.delete(k);
-        const out = this.unsettled.get(purchase);
+        for (const [k, v] of unsettled) if (v.validBefore + X.SKEW_SECONDS <= now) unsettled.delete(k);
+        const out = unsettled.get(purchase);
         if (out) {
           const r = await X.resend(args.url, out.paymentHeaders, { ...RESEND, init: init(), fetchImpl: this.fetchImpl, timeoutMs: X.DEFAULT_TIMEOUT_MS });
-          if (r.response.ok) this.unsettled.delete(purchase);
+          if (r.response.ok) unsettled.delete(purchase);
           const first = out.borrowed ? `Its first attempt: ${out.borrowed}` : "\n";
           return guarded(`No new payment was signed: the payment of ${usdg(out.price)} USDG to ${out.payTo} signed earlier for this purchase was sent again. ${first}${await this.outcome(X, r, out)}`);
         }
@@ -544,6 +631,9 @@ Inputs:
           const name = (error as { name?: string })?.name;
           if (name === "TimeoutError" || name === "AbortError")
             return `Error: ${host} did not answer within ${X.DEFAULT_TIMEOUT_MS / 1000} s. Nothing was signed or paid.`;
+          const at = refusedAtConnect(error);
+          if (at !== null)
+            return `Error: ${host} resolved to a private, loopback or link-local address when connecting (${at}), after it resolved to a public one when checked: refused, no connection made. Nothing was fetched or paid.`;
           throw error;
         }
         const probeText = async () => {
@@ -608,6 +698,8 @@ Inputs:
           const amount = gap > params.minLoan ? gap : params.minLoan;
           if (auto && !autoHere)
             return `Error: the wallet holds ${usdg(balance)} USDG, short of ${usdg(price)}, and auto-borrow borrows only to pay ${[...auto.hosts].join(", ")}. Nothing was borrowed or paid.`;
+          const unlisted = auto ? this.unlisted(args.agentId) : null;
+          if (unlisted) return `Error: the wallet holds ${usdg(balance)} USDG, short of ${usdg(price)}, and ${unlisted} Nothing was borrowed or paid.`;
           if (amount > maxBorrow) {
             return `Error: the wallet holds ${usdg(balance)} USDG, short of ${usdg(price)}; borrowing ${usdg(amount)} (the pool's minimum loan is ${usdg(params.minLoan)}) is above ${auto ? `the most this call may borrow, ${usdg(maxBorrow)}` : `maxBorrow ${args.maxBorrow || "0"}`}. Nothing was paid.`;
           }
@@ -628,7 +720,8 @@ Inputs:
             reserved = { day: today, amount };
           }
           const day = reserved?.day ?? "";
-          // auto: 14 days, brought down to the pool's maxTerm; otherwise the term asked, as before
+          // auto: 14 days, brought down to the pool's maxTerm (and on a SeatVaultV5 line to its 10 days, borrowAmount);
+          // otherwise the term asked, as before
           const termDays = auto && params.maxTerm !== undefined && BigInt(days) * 86400n > BigInt(params.maxTerm) ? Number(BigInt(params.maxTerm) / 86400n) : days;
           const loan = await this.borrowAmount(walletProvider, args.agentId, amount, termDays,
             auto
@@ -640,7 +733,8 @@ Inputs:
             "borrowed or paid",
             () => {
               sending = true; // right before the borrow's transaction is sent, every check passed
-            })
+            },
+            !!auto)
             .catch((error: unknown) => {
               if (reserved && (!sending || error instanceof Reverted) && this.borrowedToday.day === reserved.day) this.borrowedToday.amount -= reserved.amount;
               throw error;
@@ -659,9 +753,9 @@ Inputs:
           payTo,
           borrowed,
         };
-        this.unsettled.set(purchase, signed);
+        unsettled.set(purchase, signed);
         const r = await X.resend(args.url, signed.paymentHeaders, { ...RESEND, init: init(), fetchImpl: this.fetchImpl, timeoutMs: X.DEFAULT_TIMEOUT_MS });
-        if (r.response.ok) this.unsettled.delete(purchase);
+        if (r.response.ok) unsettled.delete(purchase);
         return guarded(`${borrowed}${await this.outcome(X, r, signed)}`);
       });
     } catch (error) {
@@ -674,8 +768,9 @@ Inputs:
   /**
    * Auto-borrow's condition, read before the borrow is sent: this wallet is the agent's declared wallet, its Autopay
    * plan is on and set under the agent's current owner and key, not held or paused, its limit per loan is at least
-   * `due`, and its USDG approval to AutoRepay covers `due` on top of the agent's open loans it already repays (those
-   * within its limit), as @priors/mcp's check. Throws a Refusal saying what to turn on otherwise.
+   * `due`, and its USDG approval to AutoRepay covers `due` on top of the open loans it already repays: those of every
+   * agent in autoBorrow.agents whose plan on this wallet is on, each within its plan's limit. Throws a
+   * Refusal saying what to turn on otherwise.
    *
    * @param walletProvider - The wallet provider.
    * @param agentId - The agent id.
@@ -709,13 +804,19 @@ Inputs:
     if (held) throw no("Autopay is on hold for this wallet");
     if (BigInt(pausedUntil) > BigInt(Math.floor(Date.now() / 1000))) throw no("Autopay is paused by the Safe");
     if (BigInt(cap) < due) throw no(`Autopay's limit is ${usdg(BigInt(cap))} USDG per loan`);
-    // what the agent's open loans already need from that approval: each active loan within the plan's limit
-    const ids = (await walletProvider.readContract({ address: PRIORS_POOL, abi: POOL_ABI, functionName: "loansOf", args: [id] })) as readonly bigint[];
+    // what the open loans already need from that approval: AutoRepayV2 keeps a plan per wallet and agent and
+    // pulls each from the wallet's one approval, so every agent of autoBorrow.agents whose plan on this wallet is on
+    // counts, each of its active loans within its plan's limit (unlisted() has refused an agent not listed)
     let owed = 0n;
-    for (const loanId of ids) {
-      const l = (await walletProvider.readContract({ address: PRIORS_POOL, abi: POOL_ABI, functionName: "getLoan", args: [loanId] })) as { principal: bigint; fee: bigint; status: number };
-      const loanDue = BigInt(l.principal) + BigInt(l.fee);
-      if (Number(l.status) === LOAN_ACTIVE && loanDue <= BigInt(cap)) owed += loanDue;
+    for (const other of this.auto?.agents ?? [id]) {
+      const [otherCap, , otherOn] = other === id ? plan : (await read(AUTOREPAY, AUTOREPAY_ABI, "planOf", [me, other])) as typeof plan;
+      if (!otherOn) continue;
+      const ids = (await walletProvider.readContract({ address: PRIORS_POOL, abi: POOL_ABI, functionName: "loansOf", args: [other] })) as readonly bigint[];
+      for (const loanId of ids) {
+        const l = (await walletProvider.readContract({ address: PRIORS_POOL, abi: POOL_ABI, functionName: "getLoan", args: [loanId] })) as { principal: bigint; fee: bigint; status: number };
+        const loanDue = BigInt(l.principal) + BigInt(l.fee);
+        if (Number(l.status) === LOAN_ACTIVE && loanDue <= BigInt(otherCap)) owed += loanDue;
+      }
     }
     if (BigInt(allowance) < owed + due)
       throw no(`Autopay may pull ${usdg(BigInt(allowance))} USDG from this wallet, and its open loans already need ${usdg(owed)} USDG`);
@@ -837,13 +938,65 @@ Inputs:
    */
   private async onePerWallet<T>(walletProvider: EvmWalletProvider, fn: () => Promise<T>): Promise<T> {
     const key = String(walletProvider.getAddress()).toLowerCase();
-    const run = (this.running.get(key) ?? Promise.resolve()).then(fn);
+    const run = (running.get(key) ?? Promise.resolve()).then(fn);
     const done = run.then(() => undefined, () => undefined);
-    this.running.set(key, done);
+    running.set(key, done);
     try {
       return await run;
     } finally {
-      if (this.running.get(key) === done) this.running.delete(key);
+      if (running.get(key) === done) running.delete(key);
+    }
+  }
+
+  /**
+   * borrow_from_priors with autoBorrow set: the owner's limits hold the model's own borrow as they
+   * hold the pay action's. At most `perCall`; counted in `perDay` on the same count, this process's (taken before any
+   * await, given back when the borrow stops before it is sent or reverts, as the pay action's) and the pool's day
+   * (dayRoom); and only while Autopay covers the loan (autopayCovers). A manual borrow so uses up the day's room the pay
+   * action has, and a balance it funds stays within the limits whoever spends it. The term is the model's `days`.
+   *
+   * @param walletProvider - The wallet provider.
+   * @param agentId - The agent id.
+   * @param amount - Atomic USDG.
+   * @param days - The term in days.
+   * @param auto - The owner's autoBorrow limits.
+   * @returns The loan.
+   */
+  private async borrowHeld(
+    walletProvider: EvmWalletProvider,
+    agentId: number,
+    amount: bigint,
+    days: number,
+    auto: { perCall: bigint; perDay: bigint },
+  ) {
+    const held = (why: string) => new Refusal(`autoBorrow is set, so borrow_from_priors is held to its limits and checks: ${why}`);
+    const unlisted = this.unlisted(agentId);
+    if (unlisted) throw held(`${unlisted} Nothing was borrowed.`);
+    if (amount > auto.perCall)
+      throw held(`${usdg(amount)} USDG is above autoBorrow's limit of ${usdg(auto.perCall)} USDG a call. Nothing was borrowed.`);
+    const today = utcDay();
+    if (this.borrowedToday.day !== today) this.borrowedToday = { day: today, amount: 0n };
+    if (this.borrowedToday.amount + amount > auto.perDay)
+      throw held(`autoBorrow's limit of ${usdg(auto.perDay)} USDG a day has ${usdg(auto.perDay - this.borrowedToday.amount)} left, after what this process borrowed today, less than ${usdg(amount)}. Nothing was borrowed.`);
+    this.borrowedToday.amount += amount;
+    let sending = false;
+    try {
+      return await this.borrowAmount(walletProvider, agentId, amount, days,
+        async (fee: bigint) => {
+          try {
+            await this.autopayCovers(walletProvider, agentId, amount + fee);
+            await this.dayRoom(walletProvider, agentId, amount, auto.perDay, today);
+          } catch (error) {
+            throw error instanceof Refusal ? held(error.message) : error;
+          }
+        },
+        "borrowed",
+        () => {
+          sending = true; // right before the borrow's transaction is sent, every check passed
+        });
+    } catch (error) {
+      if ((!sending || error instanceof Reverted) && this.borrowedToday.day === today) this.borrowedToday.amount -= amount;
+      throw error;
     }
   }
 
@@ -855,8 +1008,13 @@ Inputs:
    * @param amount - Atomic USDG.
    * @param days - The term in days.
    * @param check - Called with the quoted fee before the borrow is sent; a throw refuses it.
+   * On a SeatVaultV5 line, V5's rules before anything is sent, as @priors/x402's v5BeforeBorrow: a term
+   * over V5's 10 days is brought down to them when `fit` (auto-borrow's own term), else refused; then the key step
+   * (v5Ready).
+   *
    * @param did - What did not happen when the borrow is refused ("borrowed", "borrowed or paid").
    * @param onSend - Called once every check has passed, right before the borrow's transaction is sent.
+   * @param fit - Whether the term is the provider's own (auto-borrow's), brought down to V5's longest on its line.
    * @returns The loan.
    */
   private async borrowAmount(
@@ -867,8 +1025,21 @@ Inputs:
     check?: (fee: bigint) => Promise<void>,
     did = "borrowed",
     onSend?: () => void,
+    fit = false,
   ) {
     const me = walletProvider.getAddress() as Hex;
+    const line = (await walletProvider.readContract({
+      address: PRIORS_POOL,
+      abi: POOL_ABI,
+      functionName: "getAgent",
+      args: [BigInt(agentId)],
+    })) as { sponsor: bigint };
+    const v5 = BigInt(line.sponsor) === SEAT_VAULT_V5_ROOT;
+    if (v5 && days > V5_MAX_TERM_DAYS) {
+      if (!fit)
+        throw new Refusal(`agent #${agentId}'s line is on SeatVaultV5, which lends for at most ${V5_MAX_TERM_DAYS} days: a term of ${days} days would be refused on chain (BorrowBlockedByBacker), so nothing was ${did}. Borrow for ${V5_MAX_TERM_DAYS} days or less.`);
+      days = V5_MAX_TERM_DAYS;
+    }
     const term = BigInt(days * 86400);
     const [fee] = (await walletProvider.readContract({
       address: PRIORS_POOL,
@@ -880,6 +1051,7 @@ Inputs:
     // the same rule as repay, before anything is sent: no key borrows here for an agent it would then be refused to
     // repay for
     await this.control(walletProvider, BigInt(agentId), did);
+    if (v5) await this.v5Ready(walletProvider, agentId, did);
     onSend?.();
     const hash = await walletProvider.sendTransaction({
       to: PRIORS_POOL,
@@ -917,6 +1089,51 @@ Inputs:
       }
     }
     return { amount, fee, hash, loanId, dueAt };
+  }
+
+  /**
+   * SeatVaultV5's key rule before a borrow on its line, as @priors/x402's v5BeforeBorrow: V5 lends only to
+   * the agent's owner, or to the pool delegate it recorded (noteDelegate) from 24 hours after. The owner's key, or one
+   * recorded that long ago, raises the pool's vouch to the line V5 allows now (refresh: V5 vouches nothing until then),
+   * and the borrow follows. A key V5 has not recorded is recorded now (control() has found this wallet controls the
+   * agent, so it is the pool's delegate) and, like one recorded under 24 hours ago, borrows nothing: the Refusal says
+   * from when it can. Each transaction's receipt is checked, a lost answer said with its transaction.
+   *
+   * @param walletProvider - The wallet provider.
+   * @param agentId - The agent id.
+   * @param did - What did not happen when refused ("borrowed", "borrowed or paid").
+   */
+  private async v5Ready(walletProvider: EvmWalletProvider, agentId: number, did: string) {
+    const me = walletProvider.getAddress() as Hex;
+    const id = BigInt(agentId);
+    const send = async (functionName: "refresh" | "noteDelegate", lost: (hash: string, error: unknown) => string) => {
+      const hash = await walletProvider.sendTransaction({ to: SEAT_VAULT_V5, data: encodeFunctionData({ abi: V5_ABI, functionName, args: [id] }) });
+      let receipt: Awaited<ReturnType<EvmWalletProvider["waitForTransactionReceipt"]>>;
+      try {
+        receipt = await walletProvider.waitForTransactionReceipt(hash);
+      } catch (error) {
+        throw new Unconfirmed(lost(hash, error));
+      }
+      mined(receipt, `SeatVaultV5 ${functionName}`, hash);
+      return hash;
+    };
+    const owner = String(await walletProvider.readContract({ address: REGISTRY, abi: REGISTRY_ABI, functionName: "ownerOf", args: [id] }));
+    if (!sameAddress(owner, me)) {
+      const [who, at] = (await walletProvider.readContract({ address: SEAT_VAULT_V5, abi: V5_ABI, functionName: "delegateOf", args: [id] })) as readonly [string, bigint];
+      const now = Math.floor(Date.now() / 1000);
+      const recorded = sameAddress(who, me);
+      if (!recorded || now < Number(at) + V5_DELEGATE_WAIT_S) {
+        const from = (s: number) => new Date(s * 1000).toISOString();
+        let noted = "";
+        if (!recorded) {
+          const readyAt = from(now + V5_DELEGATE_WAIT_S);
+          const hash = await send("noteDelegate", (h, e) => `agent #${agentId}'s line is on SeatVaultV5: V5's record of this key (noteDelegate) was sent (transaction ${h}) and its answer was lost (${unfenced(String(e))}), so it may have recorded it; then this key can borrow from ${readyAt}. Nothing was ${did}.`);
+          noted = ` (recorded now, transaction ${hash})`;
+        }
+        throw new Refusal(`agent #${agentId}'s line is on SeatVaultV5, which lends only to the agent's owner, or to the agent's key from 24 hours after V5 recorded it${noted}: this key can borrow from ${from(recorded ? Number(at) + V5_DELEGATE_WAIT_S : now + V5_DELEGATE_WAIT_S)}. Nothing was ${did}.`);
+      }
+    }
+    await send("refresh", (h, e) => `agent #${agentId}'s line is on SeatVaultV5: its refresh was sent (transaction ${h}) and its answer was lost (${unfenced(String(e))}), so it may have raised the line. The borrow was not sent: nothing was ${did}.`);
   }
 }
 

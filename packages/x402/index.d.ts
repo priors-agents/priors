@@ -127,6 +127,10 @@ export interface CreatePayerOptions {
   /** Called once a loan is known and before anything is sent for it; a throw refuses the borrow (nothing is sent or
    *  signed) and pay() rejects with that error. */
   beforeBorrow?: (loan: { agentId: bigint; amount: bigint; fee: bigint; term: bigint; due: bigint }) => void | Promise<void>;
+  /** Called once per purchase, after the requirement is picked and passed maxPrice, the gateway's pins and x402 core's
+   *  own selection, and before anything is read, topped up, borrowed or signed: a throw refuses the payment. A PayError
+   *  is passed on as thrown; any other error becomes PayError BEFORE_PAY_REFUSED (the error as `cause`). null: off. */
+  beforePay?: ((payment: BeforePayInput) => void | Promise<void>) | null;
   /** Refuse a loan whose fee is above this (atomic USDG). */
   maxFee?: bigint;
   /** Signed authorizations are valid at most this long (≤ 600 s, the default). */
@@ -249,10 +253,45 @@ export interface Payer {
   settleLoans(o?: { onlyInWindow?: boolean }): Promise<{ repaid: bigint[]; open: bigint[]; others: Array<{ loanId: bigint; openedBy: string }>; waiting?: Array<{ loanId: bigint; opens: number }>; savings?: SavingsTopUp }>;
 }
 
+/** What `beforePay` is shown: a frozen deep copy of the requirement as the merchant sent it (x402 v2 `accepts` entry,
+ *  or v1; what is signed is the payer's own copy), and the payer's own reading of it (price in atomic units, network
+ *  and asset as the payer will pay them). */
+export interface BeforePayInput {
+  readonly requirement: Readonly<Record<string, unknown>>;
+  /** the 402's top-level `extensions` (x402 v2; e.g. `payee-name`), a frozen deep copy; `null` when it sent none */
+  readonly extensions: Readonly<Record<string, unknown>> | null;
+  x402Version: 1 | 2;
+  /** the URL being bought */
+  resource: string;
+  price: bigint;
+  payTo: string;
+  /** CAIP-2, e.g. "eip155:4663" */
+  network: string;
+  asset: string;
+  /** the address that will sign */
+  payer: string;
+  /** fires on the caller's init.signal or the payer's signal: stops the hook's own reads */
+  signal?: AbortSignal;
+}
 export declare function createPayer(opts: CreatePayerOptions): Payer;
 
-/** An x402Client for USDG on eip155:4663 with a price cap and a ≤600 s signing window (for @x402/fetch, @x402/mcp). */
-export declare function createUsdgClient(opts: { signer: any; maxPrice?: UsdgAmount; maxValiditySeconds?: number; asset?: string; x402Signer?: any; networks?: string[] }): x402Client;
+/** An x402Client for USDG on eip155:4663 with a price cap and a ≤600 s signing window (for @x402/fetch, @x402/mcp).
+ *  Its `wrapFetch(fetch)` keeps one payment per purchase across calls. `wrapFetchWithPayment(fetch,
+ *  client)` never shows the client the request: over the client alone it signs a new payment on every call, retries
+ *  included. For borrowing, a pending loop or the signed headers, use `createPayer().pay()`. */
+export declare function createUsdgClient(opts: { signer: any; maxPrice?: UsdgAmount; maxValiditySeconds?: number; asset?: string; x402Signer?: any; networks?: string[] }): UsdgClient;
+
+/** createUsdgClient's x402Client, with the fetch that keeps one payment per purchase. */
+export interface UsdgClient extends x402Client {
+  /** `@x402/fetch`'s `wrapFetchWithPayment(fetchImpl, client)`, keeping one payment per purchase across calls, as
+   *  `createPayer` does. A purchase is `purchaseKey(request)`: the method, the URL as the merchant
+   *  reads it and the body. The payment signed for it is sent again, never signed again, until a 2xx answers it or until
+   *  its `validBefore` plus `SKEW_SECONDS`; a request spelled another way, or another request, is a new purchase, signed
+   *  under `maxPrice` and the client's hooks. Kept in this process's memory, at most 1,000 per client at once: past that
+   *  a new purchase rejects with a `PayError` `TOO_MANY_UNSETTLED`, nothing signed. Fetch's errors are thrown as fetch
+   *  throws them; the payment they may have left is kept for the next call. */
+  wrapFetch(fetchImpl?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>): (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+}
 
 export declare function resend(input: RequestInfo | URL, paymentHeaders: Record<string, string>, opts?: { init?: RequestInit; fetchImpl?: typeof fetch; retries?: number; sleep?: (ms: number) => Promise<void>; maxSleepMs?: number; timeoutMs?: number; signal?: AbortSignal }): Promise<{ response: Response; pending: boolean; timedOut?: boolean; transportError?: boolean; error?: unknown; paymentHeaders?: Record<string, string> }>;
 /** A payer's per-request timeout unless `timeoutMs` says otherwise: 60 000 ms. */
@@ -288,10 +327,20 @@ export declare class PayError extends Error {
   borrowed?: bigint;
   loanId?: bigint | null;
   dueAt?: bigint | null;
-  /** BORROW_UNCONFIRMED: a borrow was sent and its answer (the broadcast's or the receipt's) was lost; check the agent's loans and repay. */
+  /** BORROW_UNCONFIRMED: a borrow was sent and its answer (the broadcast's or the receipt's) was lost; check the agent's loans and repay.
+   *  Also REPAY_UNCONFIRMED and APPROVAL_UNCONFIRMED (repayLoan, settleLoans) and AUTOPAY_UNCONFIRMED (autopayOn, autopayOff):
+   *  that write may have mined. Never set by V5's V5_REFRESH_UNCONFIRMED or V5_NOTE_UNCONFIRMED: no loan was asked for. */
   unconfirmed?: boolean;
-  /** BORROW_UNCONFIRMED: the borrow's transaction hash, when it came back before the answer was lost. */
+  /** BORROW_UNCONFIRMED: the borrow's transaction hash, when it came back before the answer was lost (and the same for
+   *  every *_UNCONFIRMED code). */
   hash?: string | null;
+  /** AUTOPAY_UNCONFIRMED, and any other error after one of Autopay's writes: the writes that mined before it. */
+  hashes?: string[];
+  /** REPAY_UNCONFIRMED and APPROVAL_UNCONFIRMED: the loan's principal + fee; `approveHash`: repayLoan's approval that mined before it. */
+  due?: bigint;
+  approveHash?: string | null;
+  /** settleLoans: the loans repaid before the error. */
+  repaid?: bigint[];
   /** BASE_FLOAT_SHORT: the price and the wallet's USDC on Base; the network and token. */
   price?: bigint;
   balance?: bigint;

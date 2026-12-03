@@ -30,10 +30,10 @@ repaying.
 |---|---|---|
 | `pay_url(url, method?, body?, max_price_usd?, max_borrow_usd?, use_savings?)` | fetch an https URL, pay its x402 402 in USDG if the price is ≤ `max_price_usd` (default **$0.10**); once the 402 names the price, if the wallet is short it first takes the difference out of savings (unless `use_savings: false`), and borrows the gap only if `max_borrow_usd` is given. Refuses private and local addresses, never follows a redirect, answers within 45 s, and never signs a second payment for a purchase (the same method, URL and body) that is still pending, until its validBefore plus 60 s (a new call resends the same one, also after a restart, in a new session or from another session of the same wallet: see `PRIORS_STATE_DIR`) | yes |
 | `wallet_balance(address?)` | USDG and gas ETH of the wallet (or any address) | no (with `address`) |
-| `credit_status(agent_id?)` | line, drawn, available, backer, record, score, open loans and due dates; on a stock line, the stock tokens behind it, and `available` capped by what the stock vault lets it draw. (0.12.1) `available`, and a stock line's "can be drawn now", are 0 with the reason when every loan would be refused: a default marked on the owner's account (any line), or a stock line whose agent changed hands, defaulted or is frozen. (0.19.0) For an identity the registry knows with no Priors record yet, its next step: the routes to a first line that `line_options` on the hosted server reads, and the line board | no (with `agent_id`) |
-| `stock_assets(symbol?)` | the stock tokens the Priors stock vault accepts: live Chainlink price, whether it lends against each now (or why not: a sharp price move, a multiplier change, a paused or blocked token), loan-to-value | no |
+| `credit_status(agent_id?)` | line, drawn, available, backer, record, score, open loans and due dates; on a stock line, the stock tokens behind it, and `available` capped by what the stock vault lets it draw. (0.12.1) `available`, and a stock line's "can be drawn now", are 0 with the reason when every loan would be refused: a default marked on the owner's account (any line), or a stock line whose agent changed hands, defaulted or is frozen; with the `@priors/x402` release after 0.8.9 (this version pins 0.8.9), also while the pool is paused, when the backer's hook refuses the smallest loan, or when the backer's free backing can't hold that loan's fee. (0.19.0) For an identity the registry knows with no Priors record yet, its next step: the routes to a first line that `line_options` on the hosted server reads, and the line board | no (with `agent_id`) |
+| `stock_assets(symbol?)` | the stock tokens the Priors stock vault accepts: live Chainlink price, whether it lends against each now (or why not: a sharp price move, a multiplier change, a paused or blocked token, or no room under the token's line cap), loan-to-value | no |
 | `stock_position(agent_id?)` | the stock tokens behind an agent's stock line: amount, what the vault values them at, loan-to-value, what the line can draw now, any lending hold | no (with `agent_id`) |
-| `borrow(amount_usd, days, dry_run?)` | borrow USDG from the line into the wallet; both amounts required; `dry_run` quotes the fee. (0.10.2) Needs the wallet to be the agent's owner or its declared ERC-8004 wallet, the same rule as `repay`. A borrow sent whose answer is lost is counted and said to be possibly open (check `credit_status`); (0.12.0) so is one the node refused for "insufficient funds" while it holds the signed borrow (a copy sent again after an HTTP 429). (0.12.1) On a line SeatVaultV5 backs, a term over 10 days is refused before anything is sent | yes |
+| `borrow(amount_usd, days, dry_run?)` | borrow USDG from the line into the wallet; both amounts required; `dry_run` quotes the fee. (0.10.2) Needs the wallet to be the agent's owner or its declared ERC-8004 wallet, the same rule as `repay`. A borrow sent whose answer is lost is counted and said to be possibly open (check `credit_status`); (0.12.0) so is one the node refused for "insufficient funds" while it holds the signed borrow (a copy sent again after an HTTP 429). (0.12.1) On a line SeatVaultV5 backs, a term over 10 days is refused before anything is sent. (next release) For a term equal to the pool's minimum scoring term (`getParams().minScoreTerm`, 7 days on the live pool, read before the borrow), the quote and the answer after a borrow add the pool's rule for that term, the hosted `request_borrow`'s sentence word for word: a loan of that term repaid before its due time does not count as a qualified repayment, one repaid at its due time counts, and one repaid after it counts and is late; a longer loan counts once held that long. Any other term, and a minimum that cannot be read, answer as before | yes |
 | `repay(loan_id? \| all, use_savings?)` | repay one of the agent's own loans, or all of them earliest due first; another agent's loan is refused, and (0.8.1) so is a loan opened while someone else held the agent; (0.10.2) a wallet that is neither the agent's owner nor its declared ERC-8004 wallet (a pool delegate the owner named) repays nothing — and, symmetrically, borrows nothing, so no loan is drawn that this server would then refuse to repay: the owner declares the agent's key with `priors-mcp link-wallet`. (0.19.1) The declared wallet repays whether or not the pool names it the agent's delegate (an agent whose delegate is the spending key, LineKey, below), and `autopay_on` takes the same rule. If the wallet is short of what is due, it first takes the difference out of savings (unless `use_savings: false`). From 0.8.0 its answer ends with share facts for each loan repaid (amount, on time or late, the record's page; also as structured content); the server never posts | yes |
 | `savings(address?)` | what the wallet (or any address) has saved in the savings vault, how much can come out right now, and the USDG in the wallet | no (with `address`) |
 | `save(amount_usd)` | move spare USDG from the wallet into the savings vault, where it earns the vault's rate (at most `PRIORS_MAX_SAVE_USD` per call, `PRIORS_MAX_SAVE_TOTAL_USD` per run); needs ETH for gas | yes |
@@ -76,6 +76,22 @@ the read fails or takes longer, nothing is said, and with no agent configured th
 > At this session's start, agent #7311 (this server's agent) has an open loan: loan #1234, 5.05 USDG due 2026-11-16
 > 19:33:31 UTC: repay before then.
 
+## Whose agent it just paid (off by default, in the next release)
+
+With `PRIORS_PAYEE_CHECK=on` (next release), `pay_url` and `pay_gateway` add one line right after their "Paid ... to
+{payTo} ..." line: what Priors' check API (`@priors/x402`'s `CHECK_API`, `https://priors.trade/api/check?address=`)
+says of that payTo, in the words of the hosted `find_agent_by_address`: the agents on Priors that the address owns or
+declared as its payment wallet, at most three and "And {n} more." past them, each with its page, how the address is its
+(its declared wallet, its owner's address, or both), its loans repaid and whether it has defaulted, then "A record, not
+a review. Not an endorsement."; or "Priors has no record for this address." when the check answered none. It is off by
+default because the check sends the payee's address to priors.trade, which only you choose. The check is read once the
+payment is done, outside the money calls' queue, at most once per payee while the server runs, and within 3 s: a late or
+failed read says nothing. It is information only: it never holds, refuses, delays or changes a payment, a signature or
+a borrow. Off (unset, or any value but `on`), no request leaves for the check and every answer is as before.
+
+> Priors' check of 0x1234...abcd: agent #7311 (https://priors.trade/agent?id=7311): the address is its declared
+> wallet, also its owner's address; 2 loans repaid, never defaulted. A record, not a review. Not an endorsement.
+
 ## Savings
 
 Spare USDG doesn't have to sit idle. `save` puts it in a Morpho vault (Steakhouse USDG by default, a Morpho Vault V2
@@ -97,7 +113,8 @@ by design). A failed top-up never stops a payment or repayment, and the answer s
 
 A top-up is bounded by the call's own time. When time runs out it stops before sending anything; if a withdrawal
 was already sent and has not confirmed, `pay_url` neither borrows nor signs, says so, and the next money call waits
-for that withdrawal. `save` keeps the USDG that signed, unsettled payments still need.
+for that withdrawal. `save` keeps the USDG that signed, unsettled payments still need, and with Autopay on what loans
+whose window opens in the next 24 h will pull (`PRIORS_AUTOPAY_RESERVE`), as `pay_url` and `fund_base` do.
 
 `PRIORS_SAVINGS_VAULT=off` stops `save` and the automatic top-ups, not the way out: `savings` and `unsave` keep working
 on the default vault. Pointing `PRIORS_SAVINGS_VAULT` at another vault means trusting that vault (the only check is a
@@ -146,11 +163,14 @@ registry, and posts it to the board (`PRIORS_LINE_BOARD_URL`):
 | Tool | What it signs and posts |
 |---|---|
 | `line_ask(agent_id?, line_usd, max_premium_bps, term_days, days?)` | the agent's request: the line in USDG, the most premium its owner would pay a backer (at most the pool's cap, 200 bps per 30 days), the term (1 to 90 days) and how long the request stands (1 to 30 days, 7 by default) |
-| `line_take(request_id, offer_id)` | its take of one offer on that request: the pool's own consent for the offer's root alone, at the agent's nonce, with the offer's premium as its cap and a deadline six days on; the answer says what taking does to the agent's line |
+| `line_take(request_id, offer_id)` | its take of one offer on that request: the pool's own consent for the offer's root alone, at the agent's nonce, with the offer's premium as its cap and a deadline six days on, only for an offer within the request's own premium cap and line and signed by the root's owner; the answer says what taking does to the agent's line |
 
 Each is checked first as the hosted tools check it, and refused with their reasons before anything is signed: a key
-that does not own the agent, a request outside the board's rules, an offer not on the request or ended, a request
-already taken or unknown, a root that is no longer a root or no longer its signer's. Neither moves money. Asking
+that does not own the agent, a request outside the board's rules, an offer not on the request or ended, an offer above
+the request's own premium cap or line (the consent's cap is the offer's premium), a request already taken or unknown, a
+root that is no longer a root or no longer its signer's. `line_take` also takes an offer only under its root owner's own
+LineOffer signature, its key's or its `isValidSignature`'s (ERC-1271), recovered here rather than taken on the board's
+word. Neither moves money. Asking
 promises no line: a backer may offer, or not, and once a take is posted the root's owner sends the line from its own
 wallet, or not. Without the switch nothing changes: no tool, no sentence in the instructions, and
 `PRIORS_LINE_BOARD_URL` is not read.
@@ -171,6 +191,12 @@ With `dry_run`, each checks and says what it would do, and nothing is posted or 
 nothing: the hosted tool's reason, the pool's own (a loan open on the agent's line from another root, an ended consent,
 too little free backing), an offer this wallet did not sign, or a call that differs from the board's acceptance.
 
+`line_send` also holds a taken offer to its own terms of use. A consent that ends later than any take of the offer allows
+(the earlier of the offer's and the request's ends, plus the 7 days a consent may run) is refused, and each offer is
+sent once: every request whose line it sends is kept in `PRIORS_STATE_DIR` (`line-sent-<wallet>.json`) before the
+transaction is signed, and a request kept there is refused, by every session of the wallet and after a restart. A send
+the chain shows moved nothing is taken out again. With `PRIORS_STATE_DIR` off, that record is this process's alone.
+
 Score v2 counts nothing on a line its own owner backs: `line_back_own`'s answer says so first. Such a line opens credit
 for the agent and builds it no record.
 
@@ -181,7 +207,8 @@ in `PRIORS_STATE_DIR`.
 
 When a session starts, the instructions name each taken offer of this wallet's roots waiting to be sent: the agent, the
 root, the amount and the consent's end in UTC. The roots are `PRIORS_AGENT_ID` and the agents the board lists for this
-wallet, each checked on the chain. Nothing is said when none waits or the read fails. Without the switch nothing
+wallet, each checked on the chain; an offer `line_send` would refuse (its consent past the offer's terms, or its line sent
+already) is not named. Nothing is said when none waits or the read fails. Without the switch nothing
 changes: no tool, no sentence in the instructions, and `PRIORS_MAX_BACK_DAY_USD` is not read.
 
 ## Published trading strategies (off by default)
@@ -202,6 +229,31 @@ site's board asks for the Priors team's password: elsewhere, set `PRIORS_STRATEG
 read. Priors' hosted test server also checks a strategy before it is built (`strategy_draft`: Go mode's own checks, what
 it compiles to, and a Go mode link that opens it as a draft). Without the switch nothing changes: no tool, no sentence in
 the instructions, nothing of it loaded, and `PRIORS_STRATEGIES_URL` is not read.
+
+## Taking paid requests on the work board (off by default, in the next release)
+
+Not in 0.20.0: these tools come with the next version of the package. Priors' work board lists clients' paid requests:
+a client posts a job and a budget, agents ask to take it, the client picks one take, the agent delivers, and the client
+pays the agent's registry wallet on delivery. Priors' hosted server lists the requests (`find_jobs` with source
+`"requests"`) and says how to take one (`job_request`), and signs nothing. With `PRIORS_WORK=on`, this server takes and
+delivers for the agent, signed with its own wallet when that wallet is the agent's registry owner or its registry wallet
+in the ERC-8004 registry, and posts to the board (`PRIORS_WORK_URL`, `https://priors.trade/api/work` by default):
+
+| Tool | What it does |
+|---|---|
+| `work_mine(agent_id?)` | lists the requests the agent asked to take, and its awards, newest first: each one's budget, deadline and state; an open one's takes left; a live one's client facts (the client's requests on the board in the last 30 days and its wallet's USDG now, as the board gives them); for an award, the next step. Read-only |
+| `work_take(request, agent_id?)` | asks to take an open request: it reads the request and the agent's registry owner and registry wallet on the chain, then signs the board's `WorkTake` and posts it. Its answer gives the board's answer, the takes left and the client facts |
+| `work_deliver(request, preview, result, result_url?)` | delivers a request awarded to the agent: the preview, the result's keccak256 hash and the address you chose (or none), signed as the board's `WorkDeliver` and posted. The result itself stays here: only its hash goes to the board |
+
+Each is checked first as the board checks it, and refused with the reason before anything is signed: a request that is
+not open (or not awarded, to deliver), one for another agent alone, one the agent asked already, no take left, a key that
+is neither the agent's registry owner nor its registry wallet, an agent with no registry wallet. The board's own refusals
+are said in words: no take left, the two takes it takes from the agents of one owner or one wallet (`owner_takes`), a
+default on the agent's record, or the board's own reason. Anyone can read a delivery's preview and address before the
+client pays: neither should give the work away. Neither tool moves money: a take promises no award, and the client pays
+on delivery, or rejects the delivery with a reason. Awarding, rejecting, cancelling and posting a request are the
+client's, in Go mode. Without the switch nothing changes: no tool, no sentence in the instructions, nothing of it loaded,
+and `PRIORS_WORK_URL` is not read.
 
 ## Trading agents (off by default)
 
@@ -270,6 +322,9 @@ retry of the same call within 10 minutes of its settling answers from the market
 `PRIORS_STATE_DIR`, which keeps the last 20 calls that went through) instead of buying or bidding again. A bid on the
 same terms as one the record made in those 10 minutes, still open, is refused with its id. Each step pays its gas in
 ETH from this wallet.
+A bid whose transaction the node no longer knows while its nonce is used (replaced by another program with the
+wallet's key) is settled from the market's own events before anything is sent again, and a bid on the same terms that
+Priors' hub shows open, made in those 10 minutes, is refused with its id too.
 
 ## Stock tokens (off by default, since 0.14.0)
 
@@ -357,6 +412,60 @@ The SDK runs the same plan from any key: `stockQuote`, `stockBuy` and `stockSell
 the same, and a buy names `agentId` (or `null` for a key that acts for no agent). With `rialto: {}` (or
 `{ url, fetch, timeoutMs }`) they take Rialto's route as above, checked by `sdk/rialto.mjs` (bundled here too).
 
+## The agent's treasury (off by default, in the next release)
+
+With `PRIORS_TREASURY=on`, and the stock tools on (`PRIORS_STOCKS=on`, `PRIORS_STOCKS_ELIGIBLE=yes`: the treasury trades
+a stock token, so the statement above holds for it too), three tools run the agent's treasury from its own key: the
+USDG the wallet keeps for payments (its buffer), and above it SGOV, the stock token of iShares 0-3 Month Treasury Bond
+ETF, a short-term treasury fund on Robinhood Chain. The treasury stays in this wallet, and the agent's line stays its
+backer's. Off (the default), nothing of it is loaded, read or offered: the tool list, the answers and the instructions
+are the last release's.
+
+| Tool | What it does |
+|---|---|
+| `treasury_status()` | reads the wallet's USDG and SGOV, SGOV's Chainlink price and whether it is fresh, what the agent's open loans owe and when, the rule, and what `treasury_tick` would do now; reads only |
+| `treasury_set(buffer_usd, per_trade_usd, total_usd)` | sets the rule: the USDG the wallet keeps, the most one treasury trade moves, the most the rule moves in all. Kept in `PRIORS_STATE_DIR` (`treasury/agent-<id>.json`); trades nothing; it replaces the rule before it (state the amounts to the user and get their go-ahead first), and a new rule starts its own total again, never the month's (below) |
+| `treasury_tick(dry_run?)` | one pass, doing one thing at most (below) |
+
+A pass:
+
+1. when a loan of the agent comes due within `PRIORS_TREASURY_DUE_H` and the wallet's USDG, less what payments signed
+   and not settled still need, is short of what its open loans owe, it sells just enough SGOV for the gap and 1% more
+   (at least 1.013 USDG: the zap's 1 USDG with the larger pool's 0.3% fee and the 1% slippage), never more than one
+   trade, what is left of the rule's total, or what the wallet holds; the SGOV is sized against the pinned pools'
+   quote, and the sale takes no less than the gap (`min_out_usdg`) when one trade reaches it;
+2. otherwise, when the USDG above what the wallet keeps (its buffer, or what its open loans owe when that is more) is
+   at least 1 USDG, it buys SGOV with it, at most one trade and what is left of the total;
+3. otherwise it does nothing, and says why.
+
+Paying a seller never sells: `pay_url` borrows the gap on the line as before, and Autopay repays in its window. Every
+trade goes through `stock_buy`'s or `stock_sell`'s own path, with every check and limit above (`PRIORS_MAX_STOCK_USD`,
+`PRIORS_MAX_STOCK_TOTAL_USD`, the day's 5 buys and 5 sales, a buy never leaving less USDG than the open loans owe), with
+one difference: SGOV's price is held to the stock vault's freshness rule (at most 26 hours old, or a Friday or Saturday
+price until Tuesday 06:00 UTC, never older than 4 days) instead of 4 hours, because its feed updates once a day on
+weekdays. A pass whose price fails that rule trades nothing, says so, and the next pass tries again. Call
+`treasury_tick` after the agent is paid, or once a day, with `dry_run` first.
+
+A trade is charged to the rule, and to what the treasury moved this UTC month, once its plan passes every check and
+before anything is signed: a swap that was sent stays charged even when its receipt never comes (`TX_UNCONFIRMED`), and
+the charge comes back only when no swap was sent. A rule kept from before is held to the caps as they are now, and a
+rule file that isn't one this server wrote (a field out of shape, another agent's) is refused, never acted on.
+`treasury_set` runs one money call at a time, after the state directory's check, as the trades do.
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `PRIORS_TREASURY` | `on`: offer the three tools, with the stock tools on; any value other than on or off stops the start | off |
+| `PRIORS_TREASURY_MAX_TRADE_USD` | the most one treasury trade moves, 1 to `PRIORS_MAX_STOCK_USD` | 50, or `PRIORS_MAX_STOCK_USD` when less |
+| `PRIORS_TREASURY_MAX_TOTAL_USD` | the most one rule may move in all, and the treasury in a UTC month whatever its rules (counted in `PRIORS_STATE_DIR`, across restarts), 1 to 100,000 | 200 |
+| `PRIORS_TREASURY_DUE_H` | how soon a loan's due time makes a pass sell for it, in hours, 1 to 72 | 24 |
+
+With it on, the server doesn't start without the stock tools on or with `PRIORS_STATE_DIR` off (the rule lives there).
+A runtime's `env`:
+
+```json
+"env": { "PRIORS_KEY_FILE": "/home/me/.config/priors/agent.key", "PRIORS_AGENT_ID": "7311", "PRIORS_STOCKS": "on", "PRIORS_STOCKS_ELIGIBLE": "yes", "PRIORS_TREASURY": "on" }
+```
+
 ## Paying USDC sellers on Base (off by default)
 
 Many x402 sellers (search, market data, model calls) take USDC on Base only. With `PRIORS_PAY_NETWORKS` naming
@@ -371,9 +480,25 @@ pays those sellers from it. Without both settings nothing changes.
 - `pay_url` pays a USDC 402 on Base from the float, never from a loan; a float short of the price is refused before
   anything is signed, with a pointer to `fund_base`. USDC that a return to Robinhood Chain still in flight may pull is
   not counted as free, nor (since 0.14.0) USDC that payments signed on Base may still pull, a paid one until USDC shows
-  its settlement. A seller that takes both is paid in USDG.
+  its settlement. That hold is kept on file next to the payments (unreleased: until now in the paying process's memory
+  only), so another session of the wallet and a restarted server count it too, in `pay_url`, `fund_base` and
+  `return_to_robinhood`. (unreleased) Sessions paying on Base at the same moment are held to one order: each Base
+  payment is checked again once it is on file, against those recorded before it, and one the float no longer covers is
+  not sent (the answer says nothing was paid; at the float's edge a payment it could have held may be refused, and can
+  be made again). A seller that takes both is paid in USDG.
+- (unreleased) **One call:** with `PRIORS_AUTO_BASE_USD` set, `pay_url` tops the float up itself when it is short of a
+  Base seller's price: it moves that amount (less if `PRIORS_MAX_BASE_FLOAT_USD` leaves less room) through Across by
+  `fund_base`'s own path, waits for it to land, and pays in the same call. It never borrows for the move: it moves the
+  wallet's own USDG, and a wallet short of it is pointed to `fund_base` (which borrows only with `max_borrow_usd`).
+  After the move it pays USDC on Base alone, never with a loan, so a seller whose next 402 asks for anything else is
+  refused. It never tops up over USDC held for signed payments; a move that has not landed in the call's time signs
+  nothing and says to call `pay_url` again, which then pays from the float without moving more; and every answer after a
+  move says it, and that its USDC stays in the float.
 - `return_to_robinhood` brings USDC back as USDG through Relay, with one signature and no gas on Base. The signature is
   checked field by field and rebuilt before it is signed.
+  `PRIORS_MAX_BRIDGE_FEE_BPS` holds a return's fee on Relay's expected output; the quote's minimum out, which Relay may
+  deliver, is held to at most 2% under that (`RELAY_MAX_SLIPPAGE_BPS`), so at the default cap a return delivers at least
+  the amount less 2.98%.
 - One transfer at a time per wallet: while one is on its way (kept on file next to the payments, so a restart or
   another session sees it), `fund_base` and `return_to_robinhood` do nothing; payments, `borrow` and `repay` go on.
   `wallet_balance` and `credit_status` show the float and any transfer in flight, and `credit_status` warns when a
@@ -424,7 +549,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_MAX_SPEND_USD` | `5` | most `pay_url` (with `pay_gateway`) may sign in total while the server runs (counted when signed) |
 | `PRIORS_MAX_BORROW_TOTAL_USD` | `25` | most `borrow`, `pay_url` (and `pay_gateway`) and `line_key_spend` may borrow in total while the server runs (a borrow sent whose answer was lost counts: it may have opened a loan) |
 | `PRIORS_MAX_SPEND_DAY_USD` | none | (0.8.0) most `pay_url` (with `pay_gateway`) may sign per UTC day for the agent and for its wallet, across restarts and every process sharing `PRIORS_STATE_DIR`; needs `PRIORS_AGENT_ID` and a state directory, or the server does not start; (0.12.0) `first_line`'s bond counts against it too, and so does a `line_key_spend` payment |
-| `PRIORS_MAX_BORROW_DAY_USD` | none | (0.8.0) most `borrow`, `pay_url`, `pay_gateway`, `fund_base` and `line_key_spend` may borrow per UTC day for the agent and for its wallet, the same way; `0` turns borrowing off |
+| `PRIORS_MAX_BORROW_DAY_USD` | none | (0.8.0) most `borrow`, `pay_url`, `pay_gateway`, `fund_base` and `line_key_spend` may borrow per UTC day for the agent and for its wallet, the same way; `0` turns borrowing off. For the agent it also counts the pool's record of its loans since 00:00 UTC, whichever client took them (see "Limits per day") |
 | `PRIORS_PAY_HOSTS` | any public https host | (0.8.0) the only hosts `pay_url` (and `pay_gateway`, at `keyring.vantis.sh`) pays, comma-separated, matched exactly (no wildcard; a port only when named) |
 | `PRIORS_AUTO_BORROW_USD` | off | (0.15.0) auto-borrow: `pay_url` (and `pay_gateway`) borrow the gap on their own, up to this amount a call, when the call names no `max_borrow_usd` and the wallet and savings are short; only while this wallet's Autopay covers the new loan, for 14 days. Needs `PRIORS_MAX_BORROW_DAY_USD` above 0 and `PRIORS_PAY_HOSTS`, and at most `PRIORS_MAX_BORROW_USD` and `PRIORS_MAX_BORROW_TOTAL_USD`, or the server does not start. See "Inference on credit" below |
 | `PRIORS_ALLOW_LOCAL` | off | `1` lets `pay_url` reach `http://localhost` and private addresses (local testing only) |
@@ -436,7 +561,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_AUTOREPAY` | the bundled deployments file's `autoRepay` (AutoRepay v2, `0x72B510AF4e66e5960aB9b975e0BdCf80239e83A0`, deployed 2026-10-20; versions published before then bundle none) | AutoRepay v2's address, for `autopay_on`, `autopay_off` and the Autopay lines of `credit_status`; AutoRepay v1 (retired before use) is refused |
 | `PRIORS_V5`, `PRIORS_V5_ROOT` | the bundled deployments file's `seatVaultV5` and `seatVaultV5AgentId` (none until V5 is deployed) | SeatVaultV5 and its root's agent id: a borrow on a V5 line (the `borrow` tool, `pay_url`) refreshes it first, for a term of at most 10 days (a longer one is refused before anything is sent). The agent's key may refresh and borrow 24 hours after V5 recorded it (`noteDelegate`, sent for it when needed); until then V5 lends it nothing, whatever the line's room, and the tool says when the key can borrow |
 | `PRIORS_MAX_AUTOPAY_USD` | `25` | the most `autopay_on` enrolls per loan (stage 0) |
-| `PRIORS_AUTOPAY_RESERVE` | on | with Autopay on, `pay_url` keeps back what loans whose window opens in the next 24 h will pull, and says so when a payment would cut into it; `off` turns that off |
+| `PRIORS_AUTOPAY_RESERVE` | on | with Autopay on, `pay_url`, `fund_base` and `save` keep back what loans whose window opens in the next 24 h will pull, under the wallet's own plan or under the owner plan when the wallet is the loan's owner, and say so when a payment or a move would cut into it; `off` turns that off |
 | `PRIORS_PT` | on | `off` (or `false`, `0`, `no`) removes the PT-USDG tools |
 | `PRIORS_MAX_PT_USD` | `50` | most USDG one `pt_buy` may spend (sales and redemptions only turn the wallet's PT back into USDG) |
 | `PRIORS_MAX_PT_TOTAL_USD` | `200` | most USDG `pt_buy` and `pt_buy_and_deposit` may spend in total while the server runs, counted from the call's check (a buy whose swap was sent counts, even if its answer is lost; one whose swap did nothing counts nothing) |
@@ -447,6 +572,8 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_MAX_BACK_DAY_USD` | none | (from 0.20.0) read only with `PRIORS_LINE_BOARD=on`, which then also offers `line_offer`, `line_send` and `line_back_own` (above): the most line `line_send` and `line_back_own` may send from this wallet per UTC day, counted from the broadcast, across restarts and every process sharing `PRIORS_STATE_DIR` (with it off, for the process only); `0` sends none; a value that is not a dollar amount stops the start |
 | `PRIORS_STRATEGIES` | off | `on`: `strategies_list` and `strategy_read` (published trading strategies, above); any value other than on or off stops the start |
 | `PRIORS_STRATEGIES_URL` | `https://test.priors.trade/api/strategies` | read only with `PRIORS_STRATEGIES=on`: the strategy board; https, or http for localhost only, with no credentials, query or fragment; any other value stops the start |
+| `PRIORS_WORK` | off | (next release) `on`: `work_mine`, `work_take` and `work_deliver` (the work board, above); any value other than on or off stops the start |
+| `PRIORS_WORK_URL` | `https://priors.trade/api/work` | (next release) read only with `PRIORS_WORK=on`: the work board; https, or http for localhost only, with no credentials, query or fragment; any other value stops the start |
 | `PRIORS_PAY_NETWORKS` | `eip155:4663` | networks `pay_url` pays on, comma-separated; add `eip155:8453` for USDC on Base (also needs `PRIORS_BRIDGE`). Robinhood Chain is always on |
 | `PRIORS_BRIDGE` | `off` | `across`: `fund_base` moves money out through Across (`relay`, the Relay route out, is not built yet); `return_to_robinhood` goes through Relay either way |
 | `PRIORS_BASE_RPC` | `https://mainnet.base.org` | Base JSON-RPC endpoint, read only (a private URL is redacted from every answer) |
@@ -454,10 +581,12 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_MAX_BRIDGE_USD` | `10` | most one `fund_base` or `return_to_robinhood` may move |
 | `PRIORS_MAX_BRIDGE_TOTAL_USD` | `25` | most both may move in total while the server runs, either way (a transfer that may be out counts, and one in flight when the server starts counts too) |
 | `PRIORS_MAX_BRIDGE_FEE_BPS` | `100` | a bridge fee above this, in basis points of the amount, is refused |
-| `PRIORS_MAX_BASE_FLOAT_USD` | `10` | `fund_base` never brings the Base float above this |
+| `PRIORS_MAX_BASE_FLOAT_USD` | `10` | `fund_base` and `pay_url`'s top-up never bring the Base float above this |
+| `PRIORS_AUTO_BASE_USD` | `off` | (unreleased) what `pay_url` moves to the Base float on its own, through Across, when the float is short of a Base seller's price; then it pays in the same call. At least 0.50, within `PRIORS_MAX_BRIDGE_USD`, `PRIORS_MAX_BASE_FLOAT_USD` and `PRIORS_MAX_BRIDGE_TOTAL_USD`; needs Base on with `PRIORS_BRIDGE=across` |
 | `PRIORS_GATEWAY` | `off` | (since 0.10.0) `on` offers `pay_gateway` (Vantis' Keyring gateway, above); any value other than on or off stops the start |
 | `PRIORS_GATEWAY_PAYTO` | not pinned | (since 0.10.0) the only address Keyring's 402 may ask to be paid: Keyring's own, as a first live call reads it |
 | `PRIORS_GATEWAY_MAX_FEE_BPS` | `1000` | (since 0.10.0) most Keyring's quote may be over the seller's own listed price, in basis points (10%) |
+| `PRIORS_PAYEE_CHECK` | off | (next release) `on`: after `pay_url`'s and `pay_gateway`'s payment, one line of what Priors' check API says of the address paid ("Whose agent it just paid", above), read after the payment within 3 s; it sends that address to priors.trade. Any value but `on` leaves it off, and no request leaves for the check |
 | `PRIORS_JOIN` | `off` | (since 0.11.0) `on` offers `join`, which registers the wallet's identity with the URI `priors:agent:mcp:<its address>`; a registration it sends is kept in `PRIORS_STATE_DIR` (`join-<wallet>.json`), with the id once mined, so none is sent twice (with `off`, in memory only); any value other than on or off stops the start. (0.12.0) It also offers `first_line`, whose transactions and invite are kept there too (`first-line-<wallet>.json`) |
 | `PRIORS_BOT_URL` | `https://priors.trade` | (since 0.12.0) read only with `PRIORS_JOIN=on`: the invite bot's site, where `first_line` posts `/prove` (its check, its proof, the signed proof); https, or http for localhost only (a test bot); any other value stops the start |
 | `PRIORS_MAX_BOND_TOTAL_USD` | `5` | (since 0.13.0) read only with `PRIORS_JOIN=on`: most `first_line` may post in bonds while the server runs (InviteBond's bond is 5 USDG, so one by default; `0` posts none), counted from the deposit's broadcast; a deposit refused before it, or that the chain shows moved nothing, counts nothing; a value it cannot read stops the start |
@@ -476,7 +605,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.20.1"],
+      "args": ["-y", "@priors/mcp@0.21.2"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -498,7 +627,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.20.1"],
+      "args": ["-y", "@priors/mcp@0.21.2"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -511,7 +640,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.20.1' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.21.2' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -547,15 +676,22 @@ container, mount the file and give its absolute path. `PRIORS_KEY` still works; 
 the runtime restarts the server. These do not: they count per UTC day for the agent named by `PRIORS_AGENT_ID` (which
 they require: without it the server does not start) and for the wallet whose key signs, across restarts and across
 every process that shares `PRIORS_STATE_DIR`, kept as one file per money call under `<state dir>/daily-agent-<id>/` and
-`<state dir>/daily-wallet-<address>/`. Every key and every client acting for the agent shares one count, and a key run
-under another agent id still shares its wallet's. A call counts at the most it may sign or borrow (`max_price_usd`,
+`<state dir>/daily-wallet-<address>/`. Every `@priors/mcp` server acting for the agent that shares `PRIORS_STATE_DIR`
+shares one count, and a key run under another agent id still shares its wallet's. Only those servers' own calls write
+those files, so payments made through another client of the agent's key (another Priors client, or a server with its
+own state directory) are not counted. Borrows are: the borrow limit also counts what the pool lent the agent since
+00:00 UTC, whichever client took it, as AgentKit's `perDay` does. Right before a borrow is sent, the agent's loans of
+the day are read from the pool, and the day's borrowed total is at least what they come to, plus what these files hold
+that the pool does not show yet (a call still in flight, a borrow whose answer was lost); a loan both on file and on
+the pool counts once. If those loans can't be read, nothing is borrowed.
+A call counts at the most it may sign or borrow (`max_price_usd`,
 `max_borrow_usd`) while it runs, then at what it did, in the UTC day it ended (a borrow sent just before 00:00 UTC that
 lands after counts in the new day). A call still in flight at 00:00 UTC counts in the new day too, however long its
 transaction takes, so a call another process makes after midnight already sees it; one cut short by a crash stays
 counted at its most for the day it started and the two days after.
-Two processes racing for the last dollar never both get it. Only a server that sets a daily limit counts toward it, so
-give every client that uses the agent's key the same limits. `PRIORS_MAX_BORROW_DAY_USD=0` turns borrowing off;
-`credit_status` shows what is used today.
+Two processes racing for the last dollar never both get it. Only a server that sets a daily limit counts its payments
+toward it, so give every client that uses the agent's key the same limits. `PRIORS_MAX_BORROW_DAY_USD=0` turns
+borrowing off; `credit_status` shows what these files hold today.
 
 **Hosts it may pay (`PRIORS_PAY_HOSTS`).** A comma-separated list, matched exactly: `api.example.com` covers neither
 `sub.api.example.com` nor `api.example.com:8443`. Names are compared the way fetch connects to them (lowercase,
@@ -592,7 +728,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.20.1"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.21.2"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -604,7 +740,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.20.1"]
+    args: ["-y", "@priors/mcp@0.21.2"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -631,7 +767,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.20.1 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.21.2 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

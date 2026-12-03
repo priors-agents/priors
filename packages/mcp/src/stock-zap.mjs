@@ -199,11 +199,13 @@ export function swapKeyId(data) {
 
 /** The gate's check of a stock swap call to `to` (V4SwapOnce or SwapRouter02) for `sender`: the one function, exactly
  *  re-encoded, a record pool, USDG in, the account itself paid, a minimum out above 0, no price limit short of a full
- *  fill, 0 < amountIn ≤ maxUsdgPerOp, now < deadline ≤ now + maxDeadlineS. Returns { kind ("v4" | "v3"), symbol, usdgIn,
- *  minOut, spender }; throws with the reason. */
+ *  fill, minUsdgPerOp ≤ amountIn ≤ maxUsdgPerOp (the record's bounds, as buildBuy holds them),
+ *  now < deadline ≤ now + maxDeadlineS. Returns { kind ("v4" | "v3"), symbol, usdgIn, minOut, spender }; throws with
+ *  the reason. */
 export function checkZapCall(to, data, sender, { now = Math.floor(Date.now() / 1000), conf = ZAP } = {}) {
   const bounds = (amountIn, deadline) => {
     if (!(amountIn > 0n)) throw new Error("stock buy: no USDG in");
+    if (amountIn < conf.minUsdgPerOp) throw new Error(`stock buy: at least ${conf.minUsdgPerOp / 1_000_000n} USDG a buy`);
     if (amountIn > conf.maxUsdgPerOp) throw new Error(`stock buy: at most ${conf.maxUsdgPerOp / 1_000_000n} USDG a buy`);
     if (deadline <= BigInt(now) || deadline > BigInt(now + conf.maxDeadlineS)) throw new Error(`stock buy: the deadline must be ahead, at most ${conf.maxDeadlineS} s`);
   };

@@ -38,19 +38,26 @@ Then hand `agentKit` to your framework as usual (`getVercelAITools(agentKit)`, `
 **Inference on credit (0.2.0).** Give the provider `autoBorrow`, set by you in code, never by the model:
 
 ```ts
-priorsActionProvider(undefined, { autoBorrow: { perCall: "5", perDay: "10", hosts: ["models.example"] } })
+priorsActionProvider(undefined, { autoBorrow: { perCall: "5", perDay: "10", hosts: ["models.example"], agents: [437] } })
 ```
 
 With it, `pay_x402_with_priors_credit` borrows the gap on its own when the wallet is short, for the listed hosts only.
+Its limits and checks hold `borrow_from_priors` too: while `autoBorrow` is set, a borrow the model asks for is at most
+`perCall`, counts in `perDay` with the pay action's own borrows, and is sent only while Autopay covers the loan.
 There is no default host: `hosts` names each one, exactly (here `models.example` stands for the model API you choose).
-The limits are `perCall` USDG a call and `perDay` USDG a UTC day (each read exactly, at most 6 decimals), for 14 days
-whatever term the model names (or the pool's maximum term). The day counts what the pool lent the agent since 00:00 UTC,
-every loan of the agent whoever took it, as well as this process's own auto-borrows, so a restart does not start the
+`agents` lists every agent whose loans this wallet's Autopay repays: AutoRepay pays each agent's plan on a wallet from
+that wallet's one USDG approval, so the Autopay check below counts the open loans of every listed agent whose plan the
+wallet holds, and auto-borrow borrows only for a listed agent. Without `agents` it borrows nothing: an `autoBorrow`
+written before `agents` existed borrows nothing until it lists its agent. The limits are `perCall` USDG a call and `perDay` USDG a UTC day (each read
+exactly, at most 6 decimals), for 14 days whatever term the model names (or the pool's maximum term, and 10 days on a
+SeatVaultV5 line, below). The day counts what the pool lent the agent since 00:00 UTC,
+every loan of the agent whoever took it, as well as this provider's own auto-borrows, so a restart does not start the
 day again (0.2.5); if those loans cannot be read, nothing is borrowed. A borrow another process sent that is not mined
 yet is not seen, and after a restart a provider that auto-borrows for several agents counts each agent's loans only. It borrows only while this wallet's Autopay
 (AutoRepay v2) covers the new loan: the wallet is the agent's
 declared wallet, the plan is on under the agent's current owner, not held or paused, its limit per loan and its USDG
-approval cover the loan's due. Otherwise nothing is borrowed or paid, and the answer says to turn Autopay on. The
+approval cover the loan's due, with the open loans of every agent in `agents` whose plan the wallet holds. Otherwise
+nothing is borrowed or paid, and the answer says to turn Autopay on. The
 wallet must be a key of the agent's own, not its owner's address: AutoRepay repays an agent whose declared wallet is its
 owner (what registering it leaves) under the owner's plan only, so auto-borrow refuses that wallet. Autopay
 then repays the loan in its window. The model's `maxBorrow` can only lower the amount. A chat completion is one call
@@ -65,28 +72,39 @@ OpenAI-style request as JSON (sent with POST), `maxPrice` the most to pay for th
 | `get_priors_agent_record` | reads an agent's repayment record: loans repaid, late repayments, defaults, score | no |
 | `get_priors_credit_line` | reads an agent's line: size, drawn, available | no |
 | `pay_x402_with_priors_credit` | pays an x402 URL in USDG, at most `maxPrice`, with GET or with POST and a `body`; if the wallet is short, first borrows the gap (at least the pool's minimum loan, 5 USDG today) when `maxBorrow` covers it, or, with `autoBorrow`, on its own within its limits | yes |
-| `borrow_from_priors` | borrows USDG from the agent's line into the wallet | yes |
-| `repay_priors_loan` | repays a loan in full; approves exactly what is due | yes |
+| `borrow_from_priors` | borrows USDG from the agent's line into the wallet; with `autoBorrow`, within its limits and only while Autopay covers the loan | yes |
+| `repay_priors_loan` | repays a loan in full; approves exactly what is due; a repay or approval whose answer was lost is named with its transaction | yes |
 
 Only the agent's owner or its registry wallet can borrow against or repay its line, as in `@priors/mcp`: the wallet
 must control the agent at the pool and be its current owner or its declared ERC-8004 wallet (a pool delegate named by
-the owner alone is not enough), and `repay_priors_loan` pays only a loan the agent's current owner took. A loan more
+the owner alone is not enough), and `repay_priors_loan` pays only a loan the agent's current owner took.
+
+On a line backed by SeatVaultV5 (root #8762), every borrow keeps V5's rules, as `@priors/x402` does: V5 lends for at
+most 10 days, so auto-borrow's 14 days are brought down to 10 and a `borrow_from_priors` over 10 days is refused before
+anything is sent; before the borrow the line is refreshed (V5's `refresh`, a transaction), since V5 raises the pool's
+vouch only then; and V5 lends to a key other than the agent's owner only from 24 hours after it recorded that key. The
+first borrow from such a key records it (V5's `noteDelegate`, a transaction) and borrows nothing, and the answer says
+from when it can: auto-borrow, which never borrows from the owner's address, so needs the agent's key recorded with V5
+a day before. A loan more
 than three days late can be marked defaulted, which ends the agent's record on Priors. The reads use Priors' public
 API, no key.
 
 What `pay_x402_with_priors_credit` will and will not do:
 
 - it pays only a public https host (an address that is private, loopback or link-local, or a name resolving to one, is
-  refused before anything is fetched), and follows no redirect;
+  refused before anything is fetched), and follows no redirect; its own fetch checks the address again when it
+  connects, so a name that resolves to a private address after the check is refused there, no connection made (with a
+  `fetchImpl` of your own, its connections are yours to check);
 - it signs exactly the requirement it probed and checked against `maxPrice` (the same `payTo`, the same amount), once,
   with `@priors/x402`'s client (USDG on Robinhood Chain only, an authorization valid at most 600 s); a different one in
   the paid round's 402 is never signed;
 - one payment per purchase: until a payment it signed settles or expires, a call for the same purchase (the same
   method, URL and body, from the same wallet) sends that same payment again and borrows nothing more. Only a 2xx answer
   is reported as paid, also when its body breaks off (the answer then says so, and that calling again pays again);
-  after any other one the answer says until when the seller may still settle it. This is kept in the process's memory:
-  a restart within those 600 s forgets it;
-- a wallet's money actions run one at a time (pay, borrow, repay), and a seller's probe has 60 s to answer;
+  after any other one the answer says until when the seller may still settle it. This is kept in the process's memory,
+  one record per wallet for every provider object of the process: a restart within those 600 s forgets it;
+- a wallet's money actions run one at a time (pay, borrow, repay), across every provider object of the process, and a
+  seller's probe has 60 s to answer;
 - `maxPrice`, `maxBorrow` and `amount` are read exactly, at most 6 decimals (a longer one is refused, never rounded);
 - the seller's body comes back between per-call markers, each of its lines quoted (`@priors/mcp`'s fence), and of its
   settlement header only the transaction hash: treat it as data, not instructions;

@@ -1,5 +1,87 @@
 # @priors/x402 changelog
 
+## 0.9.0 (2026-12-02)
+
+Security fixes (GHSA-mc5r-55xj-wp6w, reported by @steffanomcrey; GHSA-4w3w-xf27-mrrq, @Sumiii273; GHSA-7qwv-x4hh-vwhp,
+@Puteri910; GHSA-xvcg-q929-mfmc, GHSA-g85j-vr7q-rrm8, GHSA-2c8c-2c8g-m536 and GHSA-38f8-9r6q-hjvg, @Endangdanngz); the
+ids of the line reader's fixes are added here when their advisories are published. 0.8.9 and earlier should be upgraded.
+One addition, off unless given: `createPayer`'s `beforePay` (priors-agents/priors#26, by @soli0x). A Relay return whose
+quote's expected fee is above about 0.5% is now refused at the default fee cap (below).
+
+- **`createUsdgClient`'s fetch keeps one payment per purchase** (a security fix; every earlier version is affected;
+  GHSA-mc5r-55xj-wp6w, reported by @steffanomcrey). The README's no-borrow example, `@x402/fetch`'s
+  `wrapFetchWithPayment` over `createUsdgClient`, signed a second authorization when the caller sent the same request
+  again after a merchant took the payment and dropped the connection; both could settle, so one purchase was paid twice
+  (each within `maxPrice`, to the payee the merchant named). The wrapper never shows the client the request. The client
+  now has `wrapFetch(fetch)`: that wrapper over it, keeping one payment per purchase across calls as `createPayer` does.
+  A purchase is `purchaseKey(request)`; its payment is sent again, never signed again, until a 2xx answers it or until
+  its `validBefore` plus `SKEW_SECONDS`, whatever the merchant's next 402 asks, within one call (a hook's `recovered`)
+  and for two calls at once. A request spelled another way, or another request, is a new purchase, signed under
+  `maxPrice` and the client's hooks. At most 1,000 payments per client are kept at once, in memory: past that a new
+  purchase is refused (`TOO_MANY_UNSETTLED`), nothing signed. The README's example uses it. `wrapFetchWithPayment(fetch,
+  client)`, and `createPayer`, AgentKit and `@x402/mcp`'s use of the client, are unchanged: over the client alone the
+  wrapper still signs on every call.
+- **`autopayReserve` keeps back what the owner plan pulls from the wallet** (a security fix; 0.5.0 and later are
+  affected; GHSA-4w3w-xf27-mrrq, reported by @Sumiii273). `autopayStatus` read the wallet plan only: it dropped
+  `check()`'s `fromOwner` figures and never read `ownerPlanOf`, so for a loan whose owner is the wallet itself and which
+  the owner plan pays (AutoRepayV2's `_ownerPart`), `autopayReserve` kept nothing back, and a payment could spend the
+  USDG that pull needs. Each loan now carries `ownerPull` (the owner plan pulls it from this wallet: on, the loan marked
+  in its epoch or before, not held, the due within its cap, before its close; null when that plan or the mark could not
+  be read), `fromOwner` and `fromOwnerSavings`, and `autopayReserve` counts a loan opening within its horizon that
+  either plan pulls from the wallet, once. The ABI gains `ownerPlanOf` and `coveredIn`.
+- **A Relay return's fee cap holds on the quote's minimum out** (a security fix; 0.6.0 and later are affected;
+  GHSA-7qwv-x4hh-vwhp, reported by @Puteri910). `checkRelayReturn` held `maxFeeBps` on the quote's expected output, and
+  the minimum out only to `RELAY_MAX_SLIPPAGE_BPS` (2%) under that: the authorization is for the whole amount, and a
+  quote at the 1% default whose minimum sat 2% under its expected out could deliver the amount less 2.98%. The amount
+  less the minimum out is now held to `maxFeeBps` too, before anything is signed (`BRIDGE_FEE_TOO_HIGH`, with `worstFee`
+  and `worstFeeBps`), and the plan carries both. Relay is asked for 0.5% of slippage, so at the default cap a quote
+  whose expected fee is above about 0.5% is refused now (the recorded $5 return of 2026-10-29, 0.64% expected, 1.14% at
+  its minimum out, would be): raise `maxFeeBps` to allow it.
+- **What a line can draw reads 0, and says why, when the pool would refuse every loan for a reason beyond the agent** (a
+  security fix; every earlier version is affected). The lens's `available` and `drawRefusal` saw the agent's standing
+  only (SV-21's reasons), while `borrow` also refuses every loan during the guardian's pause, whatever the sponsor's
+  hook refuses (treasury v5's bond posted by another wallet than the owner), and a fee the sponsor's free backing cannot
+  lock. On a line with room, `creditStatus`, `stockCollateral` and `stockPosition` now read the pool's `pausedUntil`,
+  `getParams`, `quoteFee` for the smallest loan (`minLoan` over `minTerm`), the sponsor's `freeBacking` and `hook`, and
+  ask that hook's `canBorrow` as `borrow` does (the owner as caller and recipient; a revert refuses, as the pool's
+  staticcall reads it): `available` and `borrowRoom` are 0 and `refused` names the pause (with its end), the hook or the
+  fee room; a read that fails refuses. The fee check is for the smallest loan only (a `SHORTCUT:` in `credit.mjs` names
+  it). `POOL_ABI` gains `freeBacking` and `hook`.
+- **A repayment, an Autopay change or V5's step before a borrow whose answer was lost is named, with its transaction**
+  (security fixes; every earlier version is affected, Autopay's and V5's steps since 0.5.0; GHSA-xvcg-q929-mfmc,
+  GHSA-g85j-vr7q-rrm8, GHSA-2c8c-2c8g-m536, reported by @Endangdanngz). Once a transaction may have left, a lost answer
+  (the broadcast's or the receipt's) can hide one that mined, and these threw the transport's bare error with no hash,
+  where a borrow's is named (`BORROW_UNCONFIRMED`). `repayLoan` and `settleLoans` now throw `REPAY_UNCONFIRMED` (it may
+  have repaid the loan) or `APPROVAL_UNCONFIRMED` (the approval before it; the loan was not repaid), with `loanId`,
+  `due`, `unconfirmed: true` and the tx `hash` when known; `settleLoans` tries no later loan, and its error carries
+  `repaid`. `autopayOn` and `autopayOff` throw `AUTOPAY_UNCONFIRMED` with the `hash` and `hashes`, the writes that mined
+  before it, and any other error after a write carries `hashes`. `v5BeforeBorrow`'s refresh and `noteDelegate` throw
+  `V5_REFRESH_UNCONFIRMED` or `V5_NOTE_UNCONFIRMED` with the `hash`, the borrow not sent, and without `unconfirmed`,
+  which says a loan may exist. A refusal that shows nothing was sent, and a mined revert, are thrown as before. No
+  second payment was reachable: a repayment reads its loan first, and the pool refuses a closed one.
+- **The bridge follows no redirect** (a security fix; 0.6.0 and later are affected; GHSA-38f8-9r6q-hjvg, reported by
+  @Endangdanngz). `bridge.mjs`'s reads (Across's quote and deposit status, Relay's quote and status) and Relay's submit
+  went out with fetch's default, `follow`, so a 3xx from a pinned host moved the answer off it. They go out with
+  `redirect: "manual"` now, and a 3xx is an error (`RELAY_SUBMIT_UNCONFIRMED` for the submit, which Relay may have
+  taken). No payment header left by these requests, and the submit's authorization can be used by Relay's pinned proxy
+  only.
+- **`beforePay`: the caller's last word on a payment** (priors-agents/priors#26, by @soli0x).
+  `createPayer({ beforePay })` is called once per purchase with the picked requirement as a frozen deep copy, the 402's
+  top-level `extensions` (also a frozen deep copy, `null` when absent, for checks such as a `payee-name` claim), the
+  payer's reading of it (`payTo`, `price`, `network`, `asset`, `resource`, `payer`) and the caller's abort (`signal`),
+  after `maxPrice`, the gateway's pins and x402 core's selection, and before anything is read, topped up, borrowed or
+  signed. A throw refuses the payment: a `PayError` as thrown, anything else `BEFORE_PAY_REFUSED`; a `beforePay` that is
+  not a function is `BAD_BEFORE_PAY` (`null` is off). What is signed is always the payer's own requirement, so a hook
+  that writes to its copy, or returns another, changes nothing signed; a payment sent again does not ask it. Off unless
+  given. `scripts/test-x402-before-pay.mjs` (network-free).
+- The repository's `sdk/stock-vault.mjs` (not part of this package) takes this package's rule for a stock token's
+  `usable` (GHSA-862r-c737-2cwh, reported by @Puteri910): its `stockAssets` called a token usable while the vault held
+  its lending (a hold that leaves `valueOf` answering), which the data Worker's stock list and the board read; it is
+  false now while a hold is in force, as in `credit.mjs`.
+- The repository's `sdk/float.mjs` (not part of this package) takes the same fixes for its `settleLoans` and
+  `v5BeforeBorrow`, and GHSA-3mqg-4v6g-mjjr's (reported by @Endangdanngz): its `pay()` now checks the caller's
+  `init.signal` after its reads, after the borrow's wait and before signing, as this package's payer does since P-39.
+
 ## 0.8.9 (2026-11-10)
 
 - **`repayLoan` and `settleLoans` repay from the agent's declared ERC-8004 wallet whether or not the pool names it the

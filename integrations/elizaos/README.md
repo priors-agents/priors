@@ -47,8 +47,8 @@ Without a key, only `PRIORS_AGENT_RECORD` works.
 |---|---|---|
 | `PRIORS_AGENT_RECORD` | reads another agent's record on the hosted read-only Priors server: its line, repaid and late loans, defaults, score. The message names the agent, as `#1234` | no |
 | `PRIORS_CREDIT_STATUS` | reads this agent's own line: available, drawn, open loans and due dates | no |
-| `PRIORS_PAY_X402` | pays an x402 URL at most the price the message names, with GET, or with POST when the message gives a JSON body (a chat completion); if the wallet is short, borrows the gap when the message names the most to borrow (`borrow up to 5`; a loan is at least the pool's minimum, 5 USDG today), or, with `PRIORS_AUTO_BORROW_USD` set, on its own within it. "don't borrow" never borrows | yes |
-| `PRIORS_REPAY` | repays the loan the message names (`loan 50900`), principal and fee | yes |
+| `PRIORS_PAY_X402` | pays an x402 URL at most the price the message names, with GET, or with POST when the message gives a JSON body (a chat completion); if the wallet is short, borrows the gap when the message names the most to borrow (`borrow up to 5`; a loan is at least the pool's minimum, 5 USDG today), or, with `PRIORS_AUTO_BORROW_USD` set, on its own within it. "don't borrow" never borrows. Only a plain instruction pays (below) | yes |
+| `PRIORS_REPAY` | repays the loan the message names (`loan 50900`), principal and fee. Only a plain instruction repays (below) | yes |
 
 Example messages:
 
@@ -64,16 +64,59 @@ and reads records from the hosted read-only server at `https://mcp.priors.trade/
 allowlist and the signing are `@priors/mcp`'s own: a payment above `max_price_usd` or to a host outside
 `PRIORS_PAY_HOSTS` is refused before anything is signed, and the server's totals (`PRIORS_MAX_SPEND_USD` 5 and
 `PRIORS_MAX_BORROW_TOTAL_USD` 25 by default while it runs) bound what one process can spend or borrow. Amounts and
-URLs are read from the message of a sender listed in `PRIORS_OWNER_ENTITY_IDS`, never chosen by the model: the URL is
-taken out before the amounts are read, so nothing in a seller's path or query (`/pay1/borrow5.json`, `#123`) is ever
-read as a price, a borrow or an id, and a bare "pay 5" is a price only when no cap phrase ("at most", "max", "up to",
-"no more than") is named and it is an amount, not a count ("pay 5 items"); a cap phrase's number is an amount too, not
-a count ("up to 50 items"). The JSON body, and anything else the message writes in braces or a ``` block (a
-template's `{model}`, an example), is taken out the same way wherever it stands, so nothing in a prompt is read as a
-price or a borrow; a ``` block that is never closed, or a body cut short (a `{` opened by a quote that never closes),
-runs to the end of the message, and a `}` inside a quoted string, single or double, does not close its braces. A
-message must write exactly one JSON object for the body: with two (an example before the body), one that does not
-parse (a body cut short too), or one joined to the URL with no space, nothing is paid.
+URLs are read from the message of a sender listed in `PRIORS_OWNER_ENTITY_IDS`, never chosen by the model, and only
+from a message that is one plain instruction (below): the URL is taken out before the amounts are read, so nothing in
+a seller's path or query (`/pay1/borrow5.json`, `#123`) is ever read as a price, a borrow or an id, and the JSON body
+is taken out too, so nothing in a prompt is read as a price or a borrow. A message must write exactly one JSON object
+for the body: with two (an example before the body), one that does not parse (a body cut short), or one joined to the
+URL with no space, nothing is paid.
+
+## What the money actions accept
+
+`PRIORS_PAY_X402` and `PRIORS_REPAY` act only on a message from an entity in `PRIORS_OWNER_ENTITY_IDS` that is one
+plain instruction, read whole. Any other message is refused before anything is sent: the answer starts "Nothing was
+paid:" (or "Nothing was repaid:") and says what was not clear. Nothing in a message is masked or guessed, so some
+messages 0.3.3 paid are refused; writing the instruction plainly, as in the examples above, is always enough. The
+words are English, as in the examples.
+
+A payment message:
+
+- is plain text outside its JSON body: no backtick (inline code or a ``` block that is not the body), no `~~~`, no
+  line indented by four spaces or a tab, no line starting with `>` (a quote), no `<` opening an HTML tag, comment or
+  `<https://…>` link, no Markdown link (`[text](url)`), no invisible character (zero-width, bidi) or control character
+  but line breaks and tabs, no full-width character (U+FF00 to U+FFEF: full-width braces, quotes, digits, commas,
+  as a keyboard in full-width mode types them), no apostrophe or single quote next to a letter other than `'` and `’`
+  (`´`, `ʼ`, `‘`, `′` and the like refuse: "don´t borrow 5"), and no braces outside its URL (a template's `{model}`
+  refuses);
+- names exactly one URL outside the body, and it is https; anything inside the URL, braces included, is the URL's;
+- says to pay in its own words: pay, buy, call or fetch;
+- names the most to pay exactly once: "at most 0.10", "max 0.10", "maximum 0.10", "up to 0.10" or "no more than
+  0.10", the number after `$` or followed by USDG, the end, a line break, punctuation or a joining word
+  ("for", "per", "if", "and", ...); or, with none of those, "pay 0.10" ("pay $0.10 for", "pay 0.10 to"). A count is no
+  amount and is not read ("up to 20 items"). Two amounts for the price refuse, and every amount after one of those
+  phrases or after "pay" counts as one, whatever word follows it ("Pay 0.10 and <url>, at most 5" and "at most 0.10
+  today, pay 5" each name two); only a whole number followed by a plural noun is a count ("up to 20 items");
+- mentions borrowing at most once: an amount in USDG, its number (after an optional `$`) followed by USDG, the end,
+  a line break, punctuation or a joining word ("borrow up to 5", "borrow at most $5", "borrow 5 USDG
+  if short", "borrow no more than 5"), or "don't borrow", "do not borrow", "never borrow", "no borrowing" or
+  "without borrowing" with no number after it in its clause, which borrows nothing. Anything else refuses: "borrow 10
+  items", "borrow 5 ETH", "borrow if needed", an aside ("borrow 0.50 (up to 5)"). With no borrow named,
+  `@priors/mcp`'s own setting decides (never, or `PRIORS_AUTO_BORROW_USD`);
+- holds no other negation: "not", "no", "without", "none", "nothing", "nor", "neither", "cannot", any word starting
+  with "never" ("nevermore"), a word ending in n't, or "dont", "wont", "neednt" and the like written without it; nor a
+  word that refuses the act: "refuse", "decline", "avoid", "skip", "stop", "cease", "quit", "halt", "abstain",
+  "refrain", "forgo", "omit", "withhold", "reject", "deny", "forbid", "prohibit" and their forms ("don't pay …", "never
+  ever borrow up to 5", "do not under any circumstances borrow 5", "refuse to borrow 5", "avoid borrowing 5", "Refuse to
+  pay <url> at most 0.10" refuse);
+- names no loan, lending or repayment: one instruction per message;
+- does not say "USD" or "dollars": they are not plain USDG, so "at most 0.10 USD" or "borrow 5 dollars" refuses (`$`
+  and a bare amount are USDG);
+- may give one JSON object as the request body, sent with POST: a balanced `{...}` standing apart from the URL, or the
+  only content of one ``` block (```json too). Nothing inside it is read.
+
+A repayment message is plain text as above, with no braces and no URL; says "repay" or "pay back"; holds no negation
+or refusal ("Refuse to repay loan 50900" refuses);
+names no borrow and no price; and names exactly one loan, as "loan 50900" or "loan #50900", and no other number.
 
 ## Disclosure
 

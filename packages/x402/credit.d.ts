@@ -52,7 +52,9 @@ export interface StockCollateral {
    *  drawn (since 0.8.3). */
   borrowRoom: bigint;
   /** "", or why no loan can be drawn whatever the vault's figure: the agent defaulted or frozen, its owner unread, the
-   *  agent in other hands than the position's, or a default marked on its owner's account (not a custodian). 0.8.3. */
+   *  agent in other hands than the position's, or a default marked on its owner's account (not a custodian). 0.8.3.
+   *  From 0.9.0, on a line with room: the pool paused, the backer's hook refusing the smallest loan, or the backer's
+   *  free backing short of that loan's fee (or those reads failing). */
   refused: string;
   /** 0, or why new loans wait (STOCK_HOLDS). */
   hold: number; holdReason: string; status: string; closing: boolean;
@@ -83,6 +85,9 @@ export declare function quoteBorrow(c: CreditContracts, agentId: bigint | number
 /** Throws PayError BORROW_UNCONFIRMED (`borrowed`, `unconfirmed: true`, `hash`) when the borrow was sent and its answer
  *  was lost: it may have opened a loan. borrowGap does the same. */
 export declare function borrowLine(c: CreditContracts, signer: any, agentId: bigint | number | string, amount: bigint, termSeconds: bigint | number): Promise<{ hash: string; loanId: bigint | null; principal: bigint; fee: bigint; dueAt: number | null; v5Refreshed?: boolean; v5Noted?: string | null }>;
+/** Throws PayError REPAY_UNCONFIRMED (`loanId`, `due`, `approveHash`, `unconfirmed: true`, `hash`) when the repayment was
+ *  sent and its answer was lost: it may have repaid the loan; APPROVAL_UNCONFIRMED when the approval before it was, and
+ *  the loan was not repaid. settleLoans does the same, and its errors carry `repaid`. */
 export declare function repayLoan(c: CreditContracts, signer: any, loanId: bigint | number | string): Promise<{ hash: string; loanId: bigint; agentId: bigint; paid: bigint }>;
 export declare function balances(c: CreditContracts, provider: any, address: string): Promise<{ address: string; usdg: bigint; native: bigint }>;
 export declare function borrowGap(o: { signer: any; pool: any; agentId?: bigint | number | string; price: bigint; balance: bigint; maxBorrow: bigint; termSeconds?: bigint | number; maxFee?: bigint; me?: string; v5?: string | any | null; v5Root?: bigint | number | string | null; ownerOf?: (id: bigint) => Promise<string>; agentWalletOf?: (id: bigint) => Promise<string> }): Promise<{ borrowed: bigint; loanId: bigint | null; dueAt: bigint | null; fee: bigint; term: bigint }>;
@@ -90,5 +95,7 @@ export declare function borrowGap(o: { signer: any; pool: any; agentId?: bigint 
  *  (seconds) is required there: one over V5's 10 days is refused (PayError V5_TERM_TOO_LONG; V5_TERM_REQUIRED without
  *  one) before anything is sent. A key V5 has not recorded is recorded (noteDelegate), and it, or one recorded under
  *  24 h ago, gets PayError V5_DELEGATE_WAIT with when it can borrow (`readyAt`): V5 lends to no other caller than the
- *  owner before then. Nothing for any other line, or with no `v5`. `amount` was replaced by `term` in 0.8.3. */
+ *  owner before then. Nothing for any other line, or with no `v5`. `amount` was replaced by `term` in 0.8.3.
+ *  A refresh or noteDelegate sent whose answer was lost is PayError V5_REFRESH_UNCONFIRMED or V5_NOTE_UNCONFIRMED
+ *  (`hash`; `readyAt` for the second), the borrow not sent, and `unconfirmed` not set: no loan was asked for. */
 export declare function v5BeforeBorrow(o: { signer: any; pool: any; v5?: string | any | null; v5Root?: bigint | number | string | null; agentId: bigint | number | string; term: bigint | number; now?: () => number; ownerOf?: (id: bigint) => Promise<string> }): Promise<{ v5: boolean; refreshed: boolean; noted: null }>;

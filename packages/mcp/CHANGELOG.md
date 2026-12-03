@@ -1,5 +1,171 @@
 # @priors/mcp changelog
 
+## Unreleased
+
+- **`credit_status` says "No new loans" while the pool is paused, when the backer's hook refuses, or when the
+  backer's free backing can't hold the fee**, through `@priors/x402`'s `creditStatus`: `available` 0.00 and the reason,
+  and a stock line's "can be drawn now" 0.00 with it. Not in 0.21.1 or 0.21.2: this package pins `@priors/x402` 0.8.9, and the fix
+  reaches it with the next `@priors/x402` release and the pin's move. No code change in this package.
+
+## 0.21.2 (2026-12-02)
+
+Security fixes; the advisory ids are added here when the advisories are published.
+
+- **`PRIORS_MAX_BORROW_DAY_USD` counts the loans another client of the agent took today** (a security fix; 0.8.0 and
+  later are affected, with `PRIORS_MAX_BORROW_DAY_USD` set). The day's borrow limit counted only what the
+  `@priors/mcp` servers sharing `PRIORS_STATE_DIR` borrowed, so a borrow through another client of the agent (AgentKit,
+  or a server with its own state directory) was not counted: with a limit of 25 a day, AgentKit could borrow 25 in the
+  morning and this server lend 25 more in the afternoon. Right before a borrow is sent (`borrow`; `pay_url` and
+  `pay_gateway`, with `max_borrow_usd` or auto-borrow; `fund_base`'s `max_borrow_usd`; `line_key_spend`), the agent's
+  loans issued since 00:00 UTC are now read from the pool (`loansOf`, then `getLoan` from the newest back, as AgentKit's
+  `perDay` reads them), and the day's borrowed total is at least what the pool lent the agent that day, whichever
+  client took it, plus what the day's files hold that the pool does not show yet (a call still in flight, a borrow
+  whose answer was lost); a loan both on file and on the pool counts once (the call that took it files its id beside
+  its entry). Over the limit nothing is borrowed, and the answer gives the pool's figure; when those loans can't be
+  read, nothing is borrowed and the answer says why, never counting them as none. Payments made through another client
+  are still not counted: the pool keeps no record of them. Four cases in `scripts/test-mcp-080.mjs`, and one each in
+  `scripts/test-mcp-auto-borrow.mjs`, `scripts/test-x402-base.mjs`, `scripts/test-mcp-line-key.mjs` and
+  `scripts/test-x402-send-retried.mjs` (the server's own read of the pool, over a stand-in node).
+
+## 0.21.1 (2026-12-01)
+
+Security fixes (GHSA-mxh3-fjgw-99w8, reported by @Caspianvanc; GHSA-qp2f-2mgh-6x8h, @Sumiii273; GHSA-jxfw-mxc5-g4rq's
+residual, @Franzbrauws; and the gas gate's GHSA-5x83-25cw-f9pq, @scarlettpierce74, also GHSA-pxfr-xjxc-95cv,
+@Septianirinjani).
+
+- **`src/stock-zap.mjs`'s `checkZapCall` holds the record's minimum too** (a security fix; GHSA-5x83-25cw-f9pq, reported
+  by @scarlettpierce74; also GHSA-pxfr-xjxc-95cv, @Septianirinjani). The gas gate's check of a stock buy refused a buy
+  over `maxUsdgPerOp` but took any amount above 0; it now refuses one under `minUsdgPerOp` (1 USDG), as `buildBuy` does.
+  No tool here calls it (the planner builds with `buildBuy`, which already held both ends); the file stays the
+  repository's `sdk/stock-zap.mjs` byte for byte.
+- **A bid whose transaction was replaced is settled from the market's events, not signed again** (a security fix;
+  0.13.0 and later are affected, with `PRIORS_MARKET=on` and AgentMarketV2's record; GHSA-mxh3-fjgw-99w8, reported by
+  @Caspianvanc). When the answer of a `market_bid` or `market_bid_any` was lost (`TX_UNCONFIRMED`) and its transaction
+  was then replaced outside the server (the same call signed again with the wallet's key and a higher fee) and mined,
+  the node no longer knew the first hash and the nonce was used, so the step was taken for dropped: the retry that
+  `TX_UNCONFIRMED` asks for planned again, signed a second bid on the same terms and raised the bids' approval to fund
+  both. Every market cap counted both bids, and `market_cancel_bid` could cancel the first. Such a step is now looked
+  for in the market's own events before anything is planned again: this wallet's `BidMade` (`BidAnyMade`) on the step's
+  terms since it was sent settles it, and the retry answers from the market record with nothing signed; while those
+  events can't be read the answer stays `TX_UNCONFIRMED`; a nonce taken by a transaction that made no bid is dropped as
+  before. A bid on the same terms that Priors' hub shows open, made in the last 10 minutes (read from its end), is
+  refused with its id, as one the record made is. Six cases in `scripts/test-mcp-market.mjs`.
+- **`stock_assets` counts a token as taking new lines only when `stock_line_request` would open one** (a security fix;
+  0.2.0 and later are affected; GHSA-qp2f-2mgh-6x8h, reported by @Sumiii273). It counted a token from its price and hold
+  alone and never read the token's line cap, so a token at cap 0 was counted and listed as lending (CleanSpark on the
+  vault's list of 2026-12-01: 25 counted where `line_options` counts 24), while `stock_line_request` refuses it before
+  anything is signed and the vault refuses such a line on chain. It now reads each priced, unheld token's line cap and
+  open lines from the vault, as `stock_line_request` does, and counts only a token with a loan-to-value above 0 and room
+  under its cap; such a token's row says "no new lines (its cap is 0)", "(its cap is reached)" or "(its loan-to-value is
+  0)", as a held token's says its hold. A cap that can't be read leaves the token counted by its price and hold, as
+  before. Two cases in `scripts/test-packages.mjs`.
+- **Sessions paying on Base at the same moment no longer sign past the float** (a security fix; 0.8.0 and later are
+  affected, with Base on and more than one session of the wallet on one `PRIORS_STATE_DIR`; the residual of
+  GHSA-jxfw-mxc5-g4rq, reported by @Franzbrauws). 0.21.0 keeps a paid Base payment's hold on file for every session, but
+  the float check still ran before a payment was recorded, so sessions whose checks ran in the same instant each found
+  the float free and each signed (three in parallel signed 12 × 1 USDC against a 10 USDC float), and a merchant's
+  settlement then fails. The payments' record now gives each payment its order under the payments' lock, and a Base
+  payment is checked again once it is on file, before it leaves, against the Base payments recorded before it, those
+  paid and settling, and a return in flight: one the float no longer covers is taken off the file and not sent, and
+  `pay_url` says so, with nothing paid (as it does when the float can't be read again). In a burst at the float's edge a
+  payment the float could have held may be refused; the call can be made again. Two cases in
+  `scripts/test-x402-base.mjs`.
+
+## 0.21.0 (2026-12-01)
+
+Security fixes (GHSA-m4p9-2cg3-q2rh, reported by @fatima328t, also GHSA-wcmv-33v3-538h, @Fdxyz; GHSA-q294-26vp-2j9f,
+@startebessa12000-blip; GHSA-fv96-mphx-w3gj, @ech3lonn; GHSA-hmcr-95mv-f8wr, @baubaup, also GHSA-jxfw-mxc5-g4rq,
+@Franzbrauws; GHSA-4fh9-p7m3-ppmh, @haikaljim9; and the words of GHSA-3gq8-mhm4-9fqv, @denyafr14, and of
+GHSA-7qwv-x4hh-vwhp, @Puteri910); the id of the daily limits' words is added here when its advisory is published. Two
+new settings, both off by default: `PRIORS_TREASURY` and `PRIORS_AUTO_BASE_USD`.
+
+- **`line_take` signs a consent only for an offer within the agent owner's own request** (a security fix; 0.19.0 and
+  later are affected, with `PRIORS_LINE_BOARD=on`; GHSA-m4p9-2cg3-q2rh, reported by @fatima328t; also
+  GHSA-wcmv-33v3-538h, @Fdxyz). The pool's consent it signs carries the offer's premium as its cap, and the offer is the
+  line board's answer: a board that answered wrong could have it sign a cap above the request's own (25 bps asked, 200
+  signed), up to which the root may set the premium on the line's loans (`setPremium`). Before anything is signed it now
+  refuses an offer whose premium is above the request's cap or whose amount is above its line, and one whose LineOffer
+  signature is not its root owner's (the key's, or the owner's `isValidSignature`, ERC-1271).
+- **`line_send` sends a taken offer once, and only within its own terms of use** (a security fix; 0.20.0 and later are
+  affected, with `PRIORS_LINE_BOARD=on`; GHSA-q294-26vp-2j9f, reported by @startebessa12000-blip). The pool's consent
+  names no offer, so `line_send` held a signed offer neither to its end nor to one use: a line board that answered wrong
+  could pair an offer this wallet signed, and its signature, with a new consent of the agent's owner, weeks after the
+  offer ended, or again after its line was sent, and the dry run passed; a second send added the offer's amount to the
+  line again, backing the root's owner never offered. `line_send` now refuses a consent that ends later than any take of
+  the offer allows (the earlier of the offer's and the request's ends, plus the 7 days a consent may run), and keeps
+  each request whose line it sends in `PRIORS_STATE_DIR` (`line-sent-<wallet>.json`, under the payments' lock) before
+  the transaction is signed, refusing a request kept there, in every session and after a restart; a send the chain shows
+  moved nothing is taken out again. The taken offers named when a session starts leave out both. With `PRIORS_STATE_DIR`
+  off the record is this process's alone.
+- **`save` keeps back what Autopay pulls in the next 24 hours** (a security fix; with Autopay on; GHSA-fv96-mphx-w3gj,
+  reported by @ech3lonn). `save` kept back the USDG of signed, unsettled payments only, not what loans whose window
+  opens in the next 24 hours will pull, which `pay_url` and `fund_base` keep back: with savings off in the plan, a save
+  could leave the wallet short of a loan's due. It now keeps that back too (`PRIORS_AUTOPAY_RESERVE`, on by default)
+  and, refusing, names both amounts.
+- **A paid Base payment's hold is kept on file** (a security fix; with Base on; GHSA-hmcr-95mv-f8wr, reported by
+  @baubaup; also GHSA-jxfw-mxc5-g4rq, @Franzbrauws). Until USDC shows a paid Base payment's settlement, its USDC is held
+  from the float (since 0.14.0), but that hold was in the paying process's memory only, as its own `SHORTCUT:` said, so
+  another session of the wallet, or the server restarted in the settlement's window, could spend the USDC the merchant's
+  settlement still needed: `return_to_robinhood("all")` pulling it, or a second Base payment that could not settle. The
+  hold is now kept in `PRIORS_STATE_DIR` (`base-settling-<wallet>.json`, owner-only, under the payments' lock), written
+  before the payment leaves the payments' file, read by every session and after a restart, and dropped once USDC shows
+  the nonce used or the authorization expired. With `PRIORS_STATE_DIR` off it stays in this process's memory, as before.
+- **Words.** The README and `src/daily.mjs` said every key and every client acting for the agent shares one count of the
+  daily limits; the count is kept in `PRIORS_STATE_DIR`'s files, which only this package's own calls write, so it is the
+  servers sharing that directory: borrows and payments made through another Priors client of the agent's key, or a
+  server with its own state directory, are not counted. They say so now. `line_send`'s dry run and the session's start
+  said the agent's owner "took" an offer on the line board's word alone: they say "the line board says" now.
+  (GHSA-3gq8-mhm4-9fqv, reported by @denyafr14) The README states beside `PRIORS_MAX_BRIDGE_FEE_BPS` that a Relay
+  return's minimum out may be up to 2% under its expected output (`RELAY_MAX_SLIPPAGE_BPS`), so at the default cap a
+  return delivers at least the amount less 2.98%. (GHSA-7qwv-x4hh-vwhp, reported by @Puteri910)
+- **The agent's treasury: `PRIORS_TREASURY`** (off by default; off, the tool list, the answers and the instructions are
+  0.20.0's, and none of its settings is read). With the stock tools on (`PRIORS_STOCKS=on`, `PRIORS_STOCKS_ELIGIBLE=yes`),
+  `treasury_status`, `treasury_set` and `treasury_tick` run the agent's treasury from its own key: the USDG the wallet
+  keeps (its buffer), and above it SGOV, the short-term treasury fund token on Robinhood Chain. `treasury_set` keeps the
+  rule (buffer, most a trade, most in all) in `PRIORS_STATE_DIR`. `treasury_tick` does one thing at most: it sells just
+  enough SGOV, the gap and 1% more, when a loan comes due within `PRIORS_TREASURY_DUE_H` (24 by default) and the
+  wallet's USDG, less what pending payments need, is short of what the open loans owe; otherwise it buys SGOV with the
+  USDG above the buffer (or above what the open loans owe, when that is more). Paying a seller never sells: `pay_url`
+  borrows the gap on the line as before. Each trade goes through `stock_buy`'s or `stock_sell`'s own path and limits,
+  with SGOV's price held to the stock vault's freshness rule (26 hours, or a Friday or Saturday price until Tuesday 06:00
+  UTC, never older than 4 days) in place of 4 hours: the trade's optional `fresh` rule in `sdk/stock-trade.mjs`, unset
+  everywhere else. Caps: `PRIORS_TREASURY_MAX_TRADE_USD` (50, or `PRIORS_MAX_STOCK_USD` when less) and
+  `PRIORS_TREASURY_MAX_TOTAL_USD` (200). `src/books.mjs` is the repository's `sdk/books.mjs` byte for byte (an agent's
+  books and the freshness rule). Every branch and seven changes to the rule in `scripts/test-treasury-rule.mjs`.
+  After the audit of 2026-11-26 (`docs/handoff/2026-11-26-treasury-audit-fixes.md`): a sale for a loan is sized
+  against the pinned pools' quote, sells at least 1.013 USDG and takes no less than the gap; a kept rule is held to
+  the caps as they are now and refused when out of shape; `PRIORS_TREASURY_MAX_TOTAL_USD` also caps what the treasury
+  moves in a UTC month, which no `treasury_set` starts again; `treasury_set` is marked destructive and not
+  idempotent, joins the instructions' go-ahead list, runs in `serial()` after the state directory's check; a trade is
+  charged before it is signed and stays charged when its swap was sent and its receipt never came. `stock-tools.mjs`'s
+  trade takes the treasury's charge (`a.tally`, from this server's own callers only).
+- **Base in one call: `PRIORS_AUTO_BASE_USD`** (off by default; off, the tool list, the answers and the instructions are
+  0.20.0's). With Base on through Across, a `pay_url` call whose seller takes USDC on Base only and finds the Base float
+  short of its price moves `PRIORS_AUTO_BASE_USD` (less when `PRIORS_MAX_BASE_FLOAT_USD` leaves less room, in whole
+  cents, never under 0.50) from Robinhood Chain to the float through Across, by `fund_base`'s checked path, waits for it
+  to land, and pays in the same call, USDC on Base alone and with no loan: nothing was signed the first time, so nothing
+  can be paid twice, and a seller whose next 402 asks for anything else is refused. Its rules are `fund_base`'s: no move
+  while another transfer is in flight; `PRIORS_MAX_BRIDGE_TOTAL_USD` checked and counted with no await between; what
+  Autopay pulls in the next 24 hours and the USDG of payments signed on Robinhood Chain kept back; the route quoted
+  first; the transfer's record written before the money can leave. It never borrows for the move: it moves the
+  wallet's own USDG, and a wallet short of it is pointed to `fund_base`, which borrows only with `max_borrow_usd`. USDC
+  held for signed Base payments, or for a return in flight, is never topped up over (the refusal is 0.20.0's). A move
+  that has not landed within the call's time signs nothing and says to call `pay_url` again, which then pays from the
+  float without moving more. Every answer after a move says it, that nothing was borrowed for it and that its USDC stays
+  in the float, never "Nothing was signed or paid". At start it needs Base on with `PRIORS_BRIDGE=across`, at least
+  0.50, and no more than `PRIORS_MAX_BRIDGE_USD`, `PRIORS_MAX_BASE_FLOAT_USD` and `PRIORS_MAX_BRIDGE_TOTAL_USD`; its
+  value is never echoed. Fifteen cases in `scripts/test-x402-base.mjs`. (The audit of 2026-11-26, B2, B3 and C3: until
+  then the payment after the move went through the same payer, which could borrow a second time on a seller's changed
+  402; a second "float short" answer left the move and its loan unsaid; and the move could be borrowed for, a loan that
+  a bridge failing before its deposit, or a seller failing after it landed, left with no purchase.)
+- **A payment is sent only once its record is written under the state file's lock** (a security fix; 0.2.3 and later
+  are affected; GHSA-4fh9-p7m3-ppmh, reported by @haikaljim9). A writer stopped waiting for the lock after 2 s and wrote
+  without it, so behind a lock another live process of the wallet held that long, every session paying the same
+  purchase at once could record and send its own payment: one extra payment per further session, where P-15's residual
+  named one. A payment's record before it leaves is now written under the lock or not at all; the payment is then not
+  sent, and `pay_url` (or `pay_gateway`) answers, as for a record the directory refuses (P-26's `NOT_RECORDED`), that
+  it was not sent and nothing can be settled, and to call again. The other writes wait for the lock as before.
+
 ## 0.20.1 (2026-11-18)
 
 A security fix (GHSA-98wp-7ghc-6f3w, reported by @mr-hrydarie; GHSA-c4v7-m538-m7ff, @hey-research-lab). Run with

@@ -31,6 +31,10 @@ export const POOL_ABI = [
   "function ownerDefaults(address owner) view returns (uint256)",
   "function custodian(address who) view returns (bool)",
   "function pausedUntil() view returns (uint64)",
+  // what borrow checks beyond the agent (drawRefusal): the fee it locks in the
+  // sponsor's free backing, and the sponsor's hook, which it asks before every loan
+  "function freeBacking(uint256 rootId) view returns (uint256)",
+  "function hook(uint256 rootId) view returns (address)",
   "event Borrowed(uint256 indexed loanId, uint256 indexed agentId, uint256 indexed sponsorId, uint256 principal, uint256 fee, uint64 dueAt, address to)",
   "error Paused()", "error ZeroAmount()", "error NotOwnerOf(uint256 id, address caller)", "error NotController(uint256 id, address caller)",
   "error InvalidAgent(uint256 id)", "error IsRoot(uint256 id)", "error AgentDefaulted(uint256 id)", "error V1Busy(uint256 id)",
@@ -167,17 +171,48 @@ export async function refusedUnsent(e, runner) {
  * with that hash (GHSA-rh27-m4c4-p2c7).
  */
 async function sendBorrow(poolC, args, amount, prefix) {
+  return sendOnce(() => poolC.borrow(...args), poolC.runner, (hash, e) => new PayError("BORROW_UNCONFIRMED", lostText(`${prefix}a borrow of ${amount}`, hash, e, "opened a loan"),
+    { borrowed: amount, loanId: null, dueAt: null, unconfirmed: true, hash, cause: e }));
+}
+
+/**
+ * Send one write (`send()` gives its transaction) and wait for its receipt, under the borrow's rule (C-13): once the
+ * transaction may have left, a lost answer (the broadcast's or the receipt's) may hide one that mined, so it throws
+ * `lost(hash, e)`, the error naming it (`hash`: the tx hash when known, else null). Only a refusal that shows nothing was
+ * done is rethrown as is: a mined revert (CALL_EXCEPTION with its receipt), and before a hash came back what
+ * refusedUnsent says was not sent (asked through `runner`). sendBorrow's, and since 0.9.0 a repayment's,
+ * its approval's and V5's step before a borrow.
+ */
+async function sendOnce(send, runner, lost) {
   let tx;
   try {
-    tx = await poolC.borrow(...args);
+    tx = await send();
     return { tx, rc: await tx.wait() };
   } catch (e) {
-    if (tx ? e?.code === "CALL_EXCEPTION" && e.receipt : await refusedUnsent(e, poolC.runner)) throw e;
-    const hash = typeof tx?.hash === "string" ? tx.hash : refusedTxHash(e);
-    throw new PayError("BORROW_UNCONFIRMED", `${prefix}a borrow of ${amount} was sent${hash ? ` (tx ${hash})` : ""} and its answer was lost (${e?.shortMessage || e?.message || String(e)}): it may have opened a loan`,
-      { borrowed: amount, loanId: null, dueAt: null, unconfirmed: true, hash, cause: e });
+    if (tx ? e?.code === "CALL_EXCEPTION" && e.receipt : await refusedUnsent(e, runner)) throw e;
+    throw lost(typeof tx?.hash === "string" ? tx.hash : refusedTxHash(e), e);
   }
 }
+/** "<what> was sent (tx <hash>) and its answer was lost (<why>): it may have <may>". */
+const lostText = (what, hash, e, may) => `${what} was sent${hash ? ` (tx ${hash})` : ""} and its answer was lost (${e?.shortMessage || e?.message || String(e)}): it may have ${may}`;
+
+/** The exact approval to the pool before loan `loanId`'s repayment, under sendOnce's rule: a lost answer is
+ *  APPROVAL_UNCONFIRMED (the loan was not repaid), `done` saying what came before it. Returns its hash. */
+async function approveForRepay(send, runner, loanId, due, done = "") {
+  const { tx } = await sendOnce(send, runner, (hash, e) => new PayError("APPROVAL_UNCONFIRMED",
+    lostText(`the approval of ${due} atomic USDG to the pool for loan #${loanId}`, hash, e, `set the allowance; loan #${loanId} was not repaid${done}`),
+    { loanId: BigInt(loanId), due, unconfirmed: true, hash, cause: e }));
+  return tx.hash ?? null;
+}
+/** Loan `loanId`'s repayment of `due`, under sendOnce's rule: a lost answer is REPAY_UNCONFIRMED (it may have repaid the
+ *  loan; a closed loan is refused a second repayment), `done` saying what came before it, with `extra`. */
+function repayOnce(send, runner, loanId, due, done = "", extra = {}) {
+  return sendOnce(send, runner, (hash, e) => new PayError("REPAY_UNCONFIRMED",
+    lostText(`the repayment of loan #${loanId} (${due} atomic USDG)`, hash, e, `repaid the loan${done}; check it before repaying again`),
+    { loanId: BigInt(loanId), due, ...extra, unconfirmed: true, hash, cause: e }));
+}
+/** What a repayment's error says came before it: the loans `repaid` already in this run. */
+const repaidBefore = (repaid) => (repaid.length ? ` (repaid before it: loan${repaid.length > 1 ? "s" : ""} #${repaid.join(", #")})` : "");
 
 const utc = (s) => new Date(Number(s) * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
 const dayText = (s) => { const d = Number(s) / 86_400; return `${Number.isInteger(d) ? d : d.toFixed(2)} day${d === 1 ? "" : "s"}`; };
@@ -235,6 +270,10 @@ async function needRepayer(controls, agentWallet, me, refusal) {
  * or sent (GHSA-xccq-5ghg-w7mq); a key V5 has not recorded yet is recorded now (`noteDelegate`) and, like one recorded
  * under 24 h ago, stops with when it can borrow (V5_DELEGATE_WAIT). Any other line, or no V5 known (`v5` null):
  * nothing. Returns { v5: bool, refreshed: bool, noted: null }.
+ * The refresh and the noteDelegate are sent under the borrow's rule (sendOnce): one whose answer
+ * was lost may have mined, and is V5_REFRESH_UNCONFIRMED or V5_NOTE_UNCONFIRMED (`readyAt`) with its `hash` when known,
+ * the borrow not sent. Neither sets `unconfirmed`: a caller of borrowGap or borrowLine counts a loan on that flag, and
+ * none was asked for.
  */
 export async function v5BeforeBorrow({ signer, pool, v5, v5Root, agentId, term, now = () => Math.floor(Date.now() / 1000), ownerOf }) {
   const out = { v5: false, refreshed: false, noted: null };
@@ -254,7 +293,7 @@ export async function v5BeforeBorrow({ signer, pool, v5, v5Root, agentId, term, 
   const owner = ethers.getAddress(ownerOf ? await ownerOf(id) : await new ethers.Contract(await poolC.registry(), REGISTRY_ABI, signer).ownerOf(id));
   const refresh = async () => {
     try { await v5C.refresh.staticCall(id); } catch (e) { throw new PayError("V5_REFRESH_WOULD_REVERT", `agent #${id}'s line is on SeatVaultV5 and its refresh would revert (${explainRevert(e, v5C.interface)}): the line can't be raised now`); }
-    await (await v5C.refresh(id)).wait();
+    await sendOnce(() => v5C.refresh(id), signer, (hash, e) => new PayError("V5_REFRESH_UNCONFIRMED", lostText(`agent #${id}'s line is on SeatVaultV5: its refresh`, hash, e, "raised the line; nothing was borrowed"), { hash, cause: e }));
     out.refreshed = true;
   };
   if (owner === me) { await refresh(); return out; }
@@ -265,8 +304,9 @@ export async function v5BeforeBorrow({ signer, pool, v5, v5Root, agentId, term, 
   // not (yet) a key V5 lends to: never refresh (a refresh it may not raise can lower the vouch), and no borrow
   if (!recorded) {
     if (!(await poolC.isController(id, me))) throw new PayError("NOT_CONTROLLER", `agent #${id} is not controlled by ${me} (neither its owner nor its pool delegate)`);
-    const tx = await v5C.noteDelegate(id);
-    await tx.wait();
+    const readyAt = now() + V5_DELEGATE_WAIT_S;
+    const { tx } = await sendOnce(() => v5C.noteDelegate(id), signer, (hash, e) => new PayError("V5_NOTE_UNCONFIRMED",
+      lostText(`agent #${id}'s line is on SeatVaultV5: V5's record of this key (noteDelegate)`, hash, e, `recorded it, and then this key can borrow from ${utc(readyAt)}; nothing was borrowed`), { hash, readyAt, cause: e }));
     out.noted = tx.hash;
   }
   const when = recorded ? ready : now() + V5_DELEGATE_WAIT_S;
@@ -331,6 +371,9 @@ export async function borrowGap({ signer, pool, agentId, price, balance, maxBorr
  * week + 2 h), or that are past due; the others are left in `open` and `waiting` (with when their window opens).
  * Only loans the agent's owner now took are repaid: one opened while someone else held the agent (its `Loan.owner` is
  * another address) stays in `open` and is listed in `others` with who opened it (GHSA-mmp8).
+ * A repayment, or its approval, whose answer was lost may have mined: it throws REPAY_UNCONFIRMED (or
+ * APPROVAL_UNCONFIRMED) with the `loanId`, its `due`, `unconfirmed: true` and the tx `hash` when known, and no later loan
+ * is tried. Any error thrown once the loans are read carries `repaid` (and `savings`).
  * @returns {Promise<{ repaid: bigint[], open: bigint[], others: Array<{ loanId: bigint, openedBy: string }>, waiting?: Array<{ loanId: bigint, opens: number }>, savings?: object }>}
  */
 export async function settleLoans({ signer, pool, agentId, topUp, onlyInWindow = false, now = () => Math.floor(Date.now() / 1000), ownerOf, agentWalletOf }) {
@@ -371,8 +414,9 @@ export async function settleLoans({ signer, pool, agentId, topUp, onlyInWindow =
     for (const { id, l } of loans) {
       const due = l.principal + l.fee;
       if (balance < due) { open.push(id); continue; }
-      if ((await usdg.allowance(me, target)) < due) await (await usdg.approve(target, due)).wait();
-      await (await poolC.repay(id, agentId, due)).wait();
+      // a lost answer names the loan, its hash and the loans repaid before it; nothing after it is tried
+      if ((await usdg.allowance(me, target)) < due) await approveForRepay(() => usdg.approve(target, due), signer, id, due, repaidBefore(repaid));
+      await repayOnce(() => poolC.repay(id, agentId, due), signer, id, due, repaidBefore(repaid));
       balance -= due;
       repaid.push(id);
     }
@@ -418,13 +462,56 @@ async function ownerMarked(pool, owner) {
  * or frozen agent (AgentDefaulted, IsFrozen) and every agent of an owner marked by a default who is not a custodian
  * (OwnerDefaulted); on a stock line (`position`) the vault lends only to the owner who opened it (its canBorrow). `a`
  * is the pool's getAgent, `owner` the registry's ownerOf (null when it could not be read: refused, never "no mark").
+ * Then, on a line with room, what borrow refuses beyond the agent (borrowGate: the pool's pause, the sponsor's fee room,
+ * the sponsor's hook).
  */
-async function drawRefusal(c, a, owner, position = null) {
+async function drawRefusal(c, a, owner, position = null, id = null) {
   if (a.defaulted) return "the agent defaulted";
   if (a.frozen) return "the line is frozen";
   if (!owner) return "its owner couldn't be read just now";
   if (position && String(owner).toLowerCase() !== String(position.owner).toLowerCase()) return "the agent changed hands since its stock position opened, and the vault lends only to the owner who opened it";
   if (await ownerMarked(c.pool, owner)) return "a default is marked on its owner's account, and the pool lends to none of that owner's agents";
+  return id === null ? "" : borrowGate(c, id, a, owner);
+}
+
+/** CreditPoolV2's IBackerHook.canBorrow (src/CreditPoolV2.sol:1089-1099), which the pool asks before every loan. */
+const HOOK_ABI = ["function canBorrow(uint256 rootId, uint256 agentId, uint256 amount, uint64 term, uint256 fee, address caller, address owner, address to) view returns (bool)"];
+const GATE_UNREAD = "the pool's checks for a new loan couldn't be read just now";
+
+/**
+ * Why CreditPoolV2's borrow refuses every loan on agent `id`'s line beyond the agent's own standing, or "": the lens's
+ * `available` asks none of these. The guardian's pause (whenNotPaused: Paused, up to 14 days; repayments go on);
+ * the sponsor's hook refusing the smallest loan (BorrowBlockedByBacker, e.g. treasury v5's bond
+ * posted by another wallet than the owner), asked as `borrow` asks it (_askBacker): canBorrow(
+ * sponsor, agent, minLoan, minTerm, its fee, caller, owner, to) with the owner as caller and recipient, a revert or an
+ * answer other than true refusing (PoolV2Lib.canBorrow); and that loan's fee (the pool's quoteFee for this agent) past
+ * what the sponsor's free backing can lock (InsufficientBacking). Read only for a line with room;
+ * a read that fails refuses, never "nothing stops it".
+ * SHORTCUT: the smallest loan only. A sponsor whose free backing holds that loan's fee but not a larger one's still
+ * shows the line's whole room (borrow then refuses the larger amount); upgrade to the largest amount whose fee fits if a
+ * reader ever has to quote room it can lend in one loan.
+ */
+async function borrowGate(c, id, a, owner) {
+  if (BigInt(a.sponsor) === 0n || BigInt(a.delegatedIn) <= BigInt(a.principalOut)) return "";
+  let p, free, hookAt, fee;
+  try {
+    let until;
+    [p, until, free, hookAt] = await Promise.all([c.pool.getParams(), c.pool.pausedUntil(), c.pool.freeBacking(BigInt(a.sponsor)), c.pool.hook(BigInt(a.sponsor))]);
+    if (BigInt(until) > BigInt(Math.floor(Date.now() / 1000))) return `the pool is paused until ${utc(until)} and lends nothing until then (repayments go on)`;
+    [fee] = await c.pool.quoteFee(BigInt(id), p.minLoan, p.minTerm);
+  } catch (_) { return GATE_UNREAD; }
+  if (BigInt(hookAt) !== 0n) {
+    let allows;
+    try {
+      allows = (await new ethers.Contract(hookAt, HOOK_ABI, c.pool.runner).canBorrow(BigInt(a.sponsor), BigInt(id), p.minLoan, p.minTerm, fee, owner, owner, owner)) === true;
+    } catch (e) {
+      // a revert, or an answer that is not a bool (no code there): the pool's staticcall reads false
+      if (!e || (e.code !== "CALL_EXCEPTION" && e.code !== "BAD_DATA")) return GATE_UNREAD;
+      allows = false;
+    }
+    if (!allows) return "its backer refuses new loans on this line for now (the pool asks the backer before every loan)";
+  }
+  if (BigInt(fee) > BigInt(free)) return "its backer's free backing can't hold the fee the pool locks for even the smallest loan";
   return "";
 }
 
@@ -449,7 +536,7 @@ export async function stockCollateral(c, id, sponsor, known = null) {
     c.stockVault.ltvOf(BigInt(id), p.token).then(BigInt).catch(async () => BigInt((await c.stockVault.params()).ltvBps)),
     known ? [known.agent, known.owner] : agentAndOwner(c, BigInt(id)),
   ]);
-  const refused = await drawRefusal(c, agent, owner, p);
+  const refused = await drawRefusal(c, agent, owner, p, BigInt(id));
   return {
     token: p.token, amount: p.amount, ...(payout < BigInt(p.amount) ? { payout } : {}), value: ok ? value : null, ltvBps, borrowRoom: refused ? 0n : BigInt(borrowRoom), refused, hold, holdReason: STOCK_HOLDS[hold] || (hold ? `hold ${hold}` : ""),
     status: POSITION_STATUS[Number(p.status)] || `status ${p.status}`, closing: p.closing,
@@ -470,7 +557,7 @@ export async function creditStatus(c, agentId) {
   const blocked = a.defaulted || a.frozen || a.sponsor === 0n;
   const collateral = await stockCollateral(c, id, a.sponsor, { agent: a, owner });
   // no line, or a stock line (its collateral read the same reason): nothing more to read
-  const refused = a.sponsor === 0n ? "" : collateral ? collateral.refused : await drawRefusal(c, a, owner);
+  const refused = a.sponsor === 0n ? "" : collateral ? collateral.refused : await drawRefusal(c, a, owner, null, id);
   const pooled = blocked || refused ? 0n : a.delegatedIn > a.principalOut ? a.delegatedIn - a.principalOut : 0n;
   return {
     agentId: id, owner, enrolled: a.enrolledAt !== 0n, isRoot: a.isRoot, defaulted: a.defaulted, frozen: a.frozen,
@@ -501,7 +588,7 @@ export async function stockPosition(c, id, assets = []) {
     c.stockVault.ltvOf(BigInt(id), p.token).then(BigInt).catch(async () => BigInt((await c.stockVault.params()).ltvBps)),
     agentAndOwner(c, BigInt(id)),
   ]);
-  const refused = await drawRefusal(c, agent, owner, p);
+  const refused = await drawRefusal(c, agent, owner, p, BigInt(id));
   const a = assets.find((x) => String(x.token).toLowerCase() === String(p.token).toLowerCase()) || null;
   return {
     agentId: BigInt(id), token: p.token, symbol: a ? a.symbol : null, decimals: a ? a.decimals : null, amount: p.amount, ...(payout < BigInt(p.amount) ? { payout } : {}), value: ok ? value : null, ltvBps,
@@ -562,6 +649,9 @@ export async function borrowLine(c, signer, agentId, amount, termSeconds) {
   return { hash: tx.hash, loanId: ev ? ev.args.loanId : null, principal: amount, fee: ev ? ev.args.fee : q.fee, dueAt: ev ? Number(ev.args.dueAt) : null, ...(v5.v5 ? { v5Refreshed: v5.refreshed, v5Noted: v5.noted } : {}) };
 }
 
+// A repayment whose answer was lost throws REPAY_UNCONFIRMED (`loanId`, `due`, `approveHash`, `unconfirmed: true`, the tx
+// `hash` when known): it may have repaid the loan. One for the approval before it is APPROVAL_UNCONFIRMED, the loan not
+// repaid.
 /** Repay one loan in full from the signer's USDG; approves exactly what is due. */
 export async function repayLoan(c, signer, loanId) {
   const pool = c.pool.connect(signer);
@@ -583,10 +673,10 @@ export async function repayLoan(c, signer, loanId) {
   const bal = await usdg.balanceOf(me);
   if (bal < due) throw new PayError("INSUFFICIENT_USDG", `repaying loan #${loanId} needs ${due} atomic USDG but the wallet holds ${bal}`, { due, balance: bal });
   const target = await pool.getAddress();
-  if ((await usdg.allowance(me, target)) < due) await (await usdg.approve(target, due)).wait();
+  // the approval and the repayment under the borrow's rule: a lost answer names the loan and its hash
+  const approveHash = (await usdg.allowance(me, target)) < due ? await approveForRepay(() => usdg.approve(target, due), signer, loanId, due) : null;
   try { await pool.repay.staticCall(BigInt(loanId), l.agentId, due); } catch (e) { throw new PayError("REPAY_WOULD_REVERT", `repay would revert: ${explainRevert(e, pool.interface)}`); }
-  const tx = await pool.repay(BigInt(loanId), l.agentId, due);
-  await tx.wait();
+  const { tx } = await repayOnce(() => pool.repay(BigInt(loanId), l.agentId, due), signer, loanId, due, approveHash ? ` (the approval before it mined, tx ${approveHash})` : "", { approveHash });
   return { hash: tx.hash, loanId: BigInt(loanId), agentId: l.agentId, paid: due };
 }
 

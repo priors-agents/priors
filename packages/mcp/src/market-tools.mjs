@@ -41,6 +41,9 @@
 // minutes of its settling answers from the record instead of bidding or buying again (the last 20 settled calls, so a
 // call in between doesn't hide one), and a bid on the same terms as one the record made in those 10 minutes, still
 // open, is refused.
+// A bid whose hash the node no longer knows while its nonce is used is looked for in the market's own events before
+// anything is planned again (a replacement of its transaction made it), and a bid on the same terms that the hub shows
+// open, made in those 10 minutes by its end, is refused too.
 import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -260,6 +263,8 @@ export function registerMarketTools(ctx) {
   // minutes from then; `op.by`: the server that sent it (SESSION, one per server); `bids[].at`: when a bid was seen made
   const recFile = wallet ? join(stateDir, `market-${wallet.address.toLowerCase()}.json`) : null;
   const STATES = ["sent", "mined", "reverted", "dropped"];
+  // a bid step keeps its calldata (`data`), so a replacement of its transaction can be told by its terms (bidLanded)
+  const BID_STAGES = new Set(["bid", "bidAny"]), CALLDATA = /^0x[0-9a-fA-F]{8,2048}$/;
   const DONE_MAX = 20, REPLAY_MS = 600_000, SESSION = randomBytes(8).toString("hex");
   const nowS = () => Math.floor(Date.now() / 1000);
   function recFrom(v) {
@@ -320,6 +325,49 @@ export function registerMarketTools(ctx) {
   }
   const bidMadeIn = (rc, k, me) => eventsOf(rc, k).filter((e) => (e.name === "BidMade" || e.name === "BidAnyMade") && same(e.args.maker, me)).map((e) => String(e.args.bidId));
 
+  /** A bid event's terms against the bid call's own (`want`, the step's calldata parsed): the agent or the list, the
+   *  price, the end, the pins, and for a bid on a list its count. */
+  function sameTerms(ev, want) {
+    const a = ev.args, w = want.args;
+    if (ev.name === "BidMade") return want.name === "bid" && BigInt(a.agentId) === BigInt(w.id) && BigInt(a.price) === BigInt(w.price) && BigInt(a.expiry) === BigInt(w.expiry) && lc(a.uriHash) === lc(w.uriHash) && BigInt(a.minRepaid) === BigInt(w.minRepaid) && BigInt(a.minLine) === BigInt(w.minLine);
+    return want.name === "bidAny" && lc(a.root) === lc(w.root) && BigInt(a.count) === BigInt(w.count) && BigInt(a.price) === BigInt(w.price) && BigInt(a.expiry) === BigInt(w.expiry) && BigInt(a.minRepaid) === BigInt(w.minRepaid) && BigInt(a.minLine) === BigInt(w.minLine);
+  }
+  // SHORTCUT: a step kept without its block (the node didn't answer the block number when it was sent: sentBlock 0) is
+  // looked for in the last LOG_SPAN blocks only, one getLogs range. Ceiling: a replacement mined before them is not
+  // found, and the step settles as dropped (a retry's bid is then still refused while the hub shows the replacement's,
+  // hubBid). Upgrade trigger: a retry refused that way (dupBid) after a step with sentBlock 0.
+  const LOG_SPAN = 50_000;
+  /**
+   * A bid step the node no longer knows while its nonce is used may have been replaced (the same call signed again
+   * outside this server with a higher fee, or a load-balanced endpoint's node that hasn't seen it): the transaction that
+   * took the nonce then made its bid. The market's BidMade (BidAnyMade) from this wallet since the step was sent, on the
+   * step's own terms (its calldata; a step kept without them: the op's agent, for a bid on one): { hash, rc } (the
+   * receipt of the transaction that made it), false when the logs show none, null when they or that receipt could not
+   * be read.
+   */
+  async function bidLanded(s, opId, T) {
+    const name = s.stage === "bid" ? "BidMade" : "BidAnyMade";
+    let want = null;
+    if (s.data !== undefined && CALLDATA.test(String(s.data))) { try { want = MARKET_V2_IFACE.parseTransaction({ data: String(s.data) }); } catch (_) { want = null; } }
+    try {
+      const latest = Number(await withinTime(provider.getBlockNumber(), T.left()));
+      const topics = [MARKET_V2_IFACE.getEvent(name).topicHash, null, null, ethers.zeroPadValue(wallet.address, 32)];
+      for (let b = s.sentBlock > 0 ? s.sentBlock : Math.max(0, latest - LOG_SPAN + 1); b <= latest; b += LOG_SPAN) {
+        const logs = await withinTime(provider.send("eth_getLogs", [{ address: s.to, topics, fromBlock: ethers.toQuantity(b), toBlock: ethers.toQuantity(Math.min(latest, b + LOG_SPAN - 1)) }]), T.left());
+        for (const l of Array.isArray(logs) ? logs : []) {
+          if (!l || l.removed === true || !same(l.address, s.to) || !HEX32.test(String(l.transactionHash))) continue;
+          let ev = null;
+          try { ev = MARKET_V2_IFACE.parseLog({ topics: l.topics, data: l.data }); } catch (_) { ev = null; }
+          if (!ev || ev.name !== name || !same(ev.args.maker, wallet.address)) continue;
+          if (want ? !sameTerms(ev, want) : name === "BidMade" && opId != null && String(ev.args.agentId) !== String(opId)) continue;
+          const seen = await lookupTx(String(l.transactionHash), T.end);
+          return seen && seen.state === "mined" ? { hash: lc(l.transactionHash), rc: seen.rc } : null;
+        }
+      }
+      return false;
+    } catch (_) { return null; }
+  }
+
   /**
    * 2. At each market call: settle the step an earlier call sent (8.7). Pending, or not known to the node while its
    * nonce is unused: TX_UNCONFIRMED, nothing new is sent. Mined: marked; once every step of it is settled it joins
@@ -327,6 +375,9 @@ export function registerMarketTools(ctx) {
    * step but the claim on the lease after it is mined (that claim mined or not, the answer says which). Another
    * server's call still between its steps: OTHER_SESSION. This server's own (it ended: one call of a server runs at a
    * time), and one that sent nothing, hold nothing.
+   * A bid not known to the node while its nonce is used is looked for in the market's logs first (bidLanded): found,
+   * it is the step mined, from the transaction that made it; logs that can't be read: TX_UNCONFIRMED; none: dropped,
+   * as any other step whose nonce is used.
    */
   async function settleRecord(T) {
     let r = readRec();
@@ -341,6 +392,12 @@ export function registerMarketTools(ctx) {
       if (seen && seen.state === "unknown") {
         let used = null;
         try { used = Number(await withinTime(provider.getTransactionCount(wallet.address, "latest"), T.left())) > s.nonce; } catch (_) { used = null; }
+        // a bid: the market's logs first (bidLanded); none there, it is dropped below as any other step
+        if (used && BID_STAGES.has(s.stage)) {
+          const landed = await bidLanded(s, op.id ?? null, T);
+          if (landed) { Object.assign(s, { hash: landed.hash, state: "mined" }); rcs.set(landed.hash, landed.rc); continue; }
+          if (landed === null) throw fail(`TX_UNCONFIRMED: an earlier ${op.tool} sent ${stageWords(s.stage, op.id)} (tx ${s.hash}), and it is not known to the node while its nonce is used: whether its bid landed from another transaction could not be read just now. It may still land. ${NOTHING} Call again in a minute: it answers from that transaction (${onExplorer(s.hash)}).`);
+        }
         if (used) { s.state = "dropped"; continue; }
       }
       const state = !seen ? "could not be looked up just now" : seen.state === "pending" ? "is pending: not mined yet" : "is not known to the node yet";
@@ -380,6 +437,16 @@ export function registerMarketTools(ctx) {
     const b = (rec ? rec.bids : []).filter((x) => x.at != null && Date.now() - x.at * 1000 <= REPLAY_MS).map((x) => [x.id, c.bids.get(x.id)])
       .find(([, x]) => x && isAddr(x.maker) && same(x.maker, wallet.address) && Number(x.expiry) > now && match(x));
     return b ? b[0] : null;
+  }
+  /** A bid of this wallet's that the snapshot read open on chain (`c.bids`) and the record doesn't hold (the hub's
+   *  ?maker=, such as a bid a replacement of this server's transaction made), on plan `p`'s terms (market_bid's and
+   *  market_bid_any's checks: the agent or the list, the price, the pins), made in the last 10 minutes as its end tells
+   *  (at most 10 minutes before `p`'s own: the same days): its id, or null. */
+  function hubBid(rec, c, now, p) {
+    const known = new Set((rec ? rec.bids : []).map((x) => x.id)), one = p.root == null;
+    const terms = (x) => !!x.any === !one && lc(x.target) === lc(one ? ethers.toBeHex(p.pins.id, 32) : p.root) && BigInt(x.price) === p.price && BigInt(x.minRepaid) === p.minRepaid && BigInt(x.minLine) === p.minLine && (!one || lc(x.uriHash) === lc(p.uriHash));
+    for (const [id, x] of c.bids) if (!known.has(String(id)) && x && isAddr(x.maker) && same(x.maker, wallet.address) && Number(x.expiry) > now && Number(x.expiry) <= p.expiry && Number(x.expiry) >= p.expiry - REPLAY_MS / 1000 && terms(x)) return String(id);
+    return null;
   }
 
   /* ---- the words of a step ---- */
@@ -497,6 +564,7 @@ export function registerMarketTools(ctx) {
     let block = 0;
     try { block = await withinTime(provider.getBlockNumber(), T.left()); } catch (_) { block = 0; }
     const entry = { stage: step, to: lc(call.to), hash, nonce, sentBlock: block, state: "sent" };
+    if (BID_STAGES.has(step)) entry.data = call.data; // the bid's terms, for a replacement of its transaction (bidLanded)
     let r;
     try { r = await writeRec({ ...rec, op: { ...opBase, at: opBase.at, steps: [...(rec.op ? rec.op.steps : []), entry] } }, rec.rev); } catch (e) {
       if (e?.code === "OTHER_SESSION") throw stop("Another session of this wallet changed its market record meanwhile.", NOTHING_SENT);
@@ -942,6 +1010,8 @@ export function registerMarketTools(ctx) {
       check: (p, s, rec) => {
         const dup = recentBid(rec, s.c, s.now, (x) => !x.any && lc(x.target) === lc(ethers.toBeHex(id, 32)) && BigInt(x.price) === p.price && BigInt(x.minRepaid) === p.minRepaid && BigInt(x.minLine) === p.minLine && lc(x.uriHash) === lc(p.uriHash));
         if (dup) throw refuse("dupBid", { bidId: BigInt(dup) }, "bid");
+        const open = hubBid(rec, s.c, s.now, p);
+        if (open) throw refuse("dupBid", { bidId: BigInt(open) }, "bid");
       },
       changed: (p, f) => (p.pins.uriHash !== f.pins.uriHash ? M.planWords("fileMoved", { id }) : "Its terms changed since the first read."),
       keep: (p) => p.reserve, day: (p) => p.price, counted: (step, p) => (step === "bid" ? p.price : 0n),
@@ -991,6 +1061,8 @@ export function registerMarketTools(ctx) {
       check: (p, s, rec) => {
         const dup = recentBid(rec, s.c, s.now, (x) => x.any && lc(x.target) === lc(p.root) && BigInt(x.price) === p.price && BigInt(x.minRepaid) === p.minRepaid && BigInt(x.minLine) === p.minLine);
         if (dup) throw refuse("dupBid", { bidId: BigInt(dup) }, "bid");
+        const open = hubBid(rec, s.c, s.now, p);
+        if (open) throw refuse("dupBid", { bidId: BigInt(open) }, "bid");
       },
       keep: (p) => p.reserve, day: (p) => p.total, counted: (step, p) => (step === "bidAny" ? p.total : 0n),
       facts: (p) => [`Bids on any of ${listWords}: ${amt(p.price)} USDG each, up to ${count}. Fee ${amt(p.fee)}. An owner gets ${amt(p.net)}, less any builder share on its agent. Until ${M.dayText(p.expiry)}.${recordWords}`, `${reserveLine(p.reserve)}${hubDown ? downLine : ""}`],

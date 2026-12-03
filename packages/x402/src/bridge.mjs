@@ -84,8 +84,16 @@ const b32Addr = (b) => ethers.getAddress(ethers.dataSlice(b, 12));
 /** An API answer as JSON: at most 256 KB read, a timeout, and no answer text quoted in an error (it would reach a model). */
 async function getJson(fetchImpl, url, init, timeoutMs, code, what) {
   let r;
-  try { r = await fetchImpl(url, { ...(init || {}), headers: { accept: "application/json", ...(init?.headers || {}) }, signal: AbortSignal.timeout(timeoutMs) }); } catch (e) {
+  // No redirect is followed (P-3's rule): every request here, the reads and Relay's submit, goes out
+  // with redirect "manual", and a 3xx is `code`, its Location never asked: what the module trusts comes from the pinned
+  // host itself.
+  try { r = await fetchImpl(url, { ...(init || {}), headers: { accept: "application/json", ...(init?.headers || {}) }, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) }); } catch (e) {
     throw new PayError(code, `${what}: could not reach it (${e?.name === "TimeoutError" ? "timed out" : e?.code || e?.name || "network error"})`);
+  }
+  // under "manual", fetch hands back the 3xx itself (in a browser, an opaque redirect with status 0)
+  if (r.type === "opaqueredirect" || (r.status >= 300 && r.status < 400)) {
+    await r.body?.cancel().catch(() => {});
+    throw new PayError(code, `${what}: the host answered with a redirect (HTTP ${r.status}), which is not followed`, { status: r.status });
   }
   let body = null;
   try { const { text, cut } = await readCapped(r, 256 * 1024); if (!cut && text) body = JSON.parse(text); } catch (_) { body = null; }
@@ -294,7 +302,9 @@ export async function relayQuote({ me, amount, fetchImpl = globalThis.fetch, tim
  * @param {{ me: string, amount: bigint, now?: number, maxFeeBps?: number }} o
  * @returns {{ requestId: string, domain: object, types: object, primaryType: "ReceiveWithAuthorization", message: object,
  *   submit: { endpoint: "/execute/permits", body: { kind: "eip3009", requestId: string, api: "swap" } },
- *   amount: bigint, expectedOut: bigint, minimumOut: bigint, fee: bigint, feeBps: number, nonce: string, validBefore: number }}
+ *   amount: bigint, expectedOut: bigint, minimumOut: bigint, fee: bigint, feeBps: number, worstFee: bigint, worstFeeBps: number,
+ *   nonce: string, validBefore: number }}  fee: the amount less the expected out; worstFee: the amount less the minimum
+ *   out, the most the return may cost, held to maxFeeBps
  */
 export function checkRelayReturn(quote, { me, amount, now = nowS(), maxFeeBps = DEFAULT_MAX_FEE_BPS }) {
   const no = (m) => new PayError("RELAY_QUOTE_REFUSED", `Relay quote refused: ${m}; nothing was signed`);
@@ -343,6 +353,15 @@ export function checkRelayReturn(quote, { me, amount, now = nowS(), maxFeeBps = 
   const fee = expectedOut >= amount ? 0n : amount - expectedOut;
   const feeBps = Number((fee * 10_000n) / amount);
   if (fee * 10_000n > amount * BigInt(maxFeeBps)) throw new PayError("BRIDGE_FEE_TOO_HIGH", `Relay quote refused: the fee is ${formatUsdg(fee)} USDC (${feeBps / 100}%), above the ${maxFeeBps / 100}% allowed; nothing was signed`, { fee, feeBps, maxFeeBps });
+  // The cap holds on what the return may cost, not only on what it is expected to: the authorization is for the whole
+  // amount, and Relay may deliver as little as the minimum out (a quote at the 1% cap whose minimum sat 2%
+  // under its expected out delivered the amount less 2.98%). Rounded up, so a cost just past the cap never reads as at it.
+  const worstFee = minimumOut >= amount ? 0n : amount - minimumOut;
+  const worstFeeBps = Number((worstFee * 10_000n + amount - 1n) / amount);
+  if (worstFee * 10_000n > amount * BigInt(maxFeeBps)) {
+    throw new PayError("BRIDGE_FEE_TOO_HIGH", `Relay quote refused: at its minimum out the fee is ${formatUsdg(worstFee)} USDC (${worstFeeBps / 100}%; the quote's expected fee is ${feeBps / 100}%), above the ${maxFeeBps / 100}% allowed; nothing was signed`,
+      { fee, feeBps, worstFee, worstFeeBps, maxFeeBps, minimumOut });
+  }
   return {
     requestId,
     domain: { name: BASE_USDC.eip712.name, version: BASE_USDC.eip712.version, chainId: BASE_USDC.chainId, verifyingContract: BASE_USDC.asset },
@@ -350,7 +369,7 @@ export function checkRelayReturn(quote, { me, amount, now = nowS(), maxFeeBps = 
     primaryType: "ReceiveWithAuthorization",
     message: { from: me, to: RELAY.receiver, value: amount, validAfter, validBefore, nonce: v.nonce.toLowerCase() },
     submit: { endpoint: "/execute/permits", body: { kind: "eip3009", requestId, api: "swap" } },
-    amount, expectedOut, minimumOut, fee, feeBps, nonce: v.nonce.toLowerCase(), validBefore: Number(validBefore),
+    amount, expectedOut, minimumOut, fee, feeBps, worstFee, worstFeeBps, nonce: v.nonce.toLowerCase(), validBefore: Number(validBefore),
   };
 }
 
