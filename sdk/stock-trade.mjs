@@ -228,7 +228,10 @@ export async function stockTradePlan(client, o = {}, conf = ZAP) {
   if (!(answer > 0n) || priceAt === null) no(side, "STALE_PRICE", `Chainlink's price of ${t.symbol} can't be read just now`);
   if (r.oraclePaused === true) no(side, "STALE_PRICE", `Chainlink's price of ${t.symbol} is paused by its issuer (a corporate action)`);
   const age = b.at - priceAt;
-  if (age > PRICE_MAX_AGE_S) no(side, "STALE_PRICE", `Chainlink's price of ${t.symbol} is ${Math.round(age / 60)} minutes old, over ${PRICE_MAX_AGE_S / 3600} hours (the US market may be closed)`);
+  // `o.fresh(priceAt, at)`: the caller's own rule for a feed that updates once a day (the treasury's SGOV: the stock
+  // vault's, sdk/books.mjs freshPrice); without one, at most PRICE_MAX_AGE_S, as before
+  if (typeof o.fresh === "function") { if (!o.fresh(priceAt, b.at)) no(side, "STALE_PRICE", `Chainlink's price of ${t.symbol} is ${Math.round(age / 3600)} hours old, past the stock vault's rule for it (26 hours, or a Friday or Saturday price until Tuesday 06:00 UTC)`); }
+  else if (age > PRICE_MAX_AGE_S) no(side, "STALE_PRICE", `Chainlink's price of ${t.symbol} is ${Math.round(age / 60)} minutes old, over ${PRICE_MAX_AGE_S / 3600} hours (the US market may be closed)`);
 
   // each pinned pool's quote (or the one asked), at the same block
   const pools = forced ? [forced] : t.pools;
