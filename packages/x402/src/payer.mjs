@@ -17,7 +17,8 @@
 //      network @x402/evm's v1 scheme knows; they go to the v1 signer ported from sdk/float.mjs instead.
 // `createUsdgClient()` still gives a plain x402Client for @x402/fetch's wrapper or @x402/mcp's client, with the
 // same USDG allowance, price cap and 600 s authorization cap, for callers that never borrow.
-// Its `wrapFetch(fetch)` is that wrapper with point 2's rule across calls: one payment per purchase.
+// Its `wrapFetch(fetch)` and `wrapMCPClient(mcpClient)` are those wrappers with point 2's rule across calls: one
+// payment per purchase.
 //
 // Base (eip155:8453, networks.mjs): a payer signs a Base USDC requirement only when `networks` names Base, and pays it
 // from the USDC the wallet already holds there (its Base float, read through `baseProvider`). Nothing on the Robinhood
@@ -127,14 +128,19 @@ export class CappedExactEvmScheme {
  * An `x402Client` that pays USDG on eip155:4663 only (and USDC on Base when `networks` names it): capped signing
  * window, and a spend control that allows only each enabled network's own token (networks.mjs; `asset` overrides USDG
  * for a fork or test token) and refuses any requirement above `maxPrice` (atomic units of the 6-decimal dollar token,
- * or "$0.10"; default 0.10). Use it with @x402/fetch's `wrapFetchWithPayment` or @x402/mcp's
- * `wrapMCPClientWithPayment` when no borrowing is wanted.
+ * or "$0.10"; default 0.10), for callers that never borrow.
  * Its `wrapFetch(fetch)` is @x402/fetch's wrapper over it that keeps one payment per purchase across calls, as
  * createPayer does: a request sent again, after a merchant took the payment and dropped its answer, resends the payment
- * signed for it and signs none (keepOnePayment, below). `wrapFetchWithPayment(fetch, client)`
- * never shows the client the request, so over the client alone it still signs a new payment on every call, retries
- * included, each within `maxPrice` to the payee the merchant named. For borrowing, a pending loop or the signed headers,
- * use createPayer().pay().
+ * signed for it and signs none; and, as createPayer's pay(), it follows no redirect unless the caller's `init.redirect`
+ * says so (keepOnePayment, below). Its `await wrapMCPClient(mcpClient, options, { server })` is @x402/mcp's client
+ * over it under the same rule: a tool call sent again (the same server, tool and arguments), after the server took the
+ * payment and the answer was lost, resends it, and so does @x402/mcp's own retry within a call (keepOneMcpPayment).
+ * `wrapFetchWithPayment(fetch, client)` and `wrapMCPClientWithPayment(mcpClient, client)` never show the client the
+ * request or the call, so over the client alone they still sign a new payment on every call, retries included, each
+ * within `maxPrice`; and `wrapFetchWithPayment` follows redirects as fetch does unless its init says
+ * `redirect: "manual"`: it pays a 402 at a redirect's target, to the payee that 402 names, and a redirect answering the
+ * paid request carries the signed header on. For borrowing, a pending loop or the signed headers, use
+ * createPayer().pay().
  * @param {{ signer: any, maxPrice?: bigint|number|string, maxValiditySeconds?: number, asset?: string, networks?: string[] }} o
  */
 export function createUsdgClient({ signer, maxPrice = DEFAULT_MAX_PRICE, maxValiditySeconds = MAX_VALIDITY_SECONDS, asset = robinhood.usdg, x402Signer, networks = DEFAULT_PAY_NETWORKS } = {}) {
@@ -147,25 +153,26 @@ export function createUsdgClient({ signer, maxPrice = DEFAULT_MAX_PRICE, maxVali
     client.register(id, scheme);
     allowedAssets.push({ network: id, asset: id === robinhood.network ? asset : networkOf(id).asset, maxAmountPerPayment: cap.toString() });
   }
-  client.wrapFetch = keepOnePayment(client); // the client's own fetch, one payment per purchase
+  const payments = keptPayments(client);
+  client.wrapFetch = keepOnePayment(client, payments); // the client's own fetch, one payment per purchase
+  client.wrapMCPClient = keepOneMcpPayment(client, payments); // and its own MCP client, under the same rules
   return client.setSpendControls({ allowedAssets });
 }
 
-/** The payments one client's `wrapFetch` keeps at once: signed, and not known to be settled. */
+/** The payments one client keeps at once, for its fetch and its MCP clients together: signed, and not known to be
+ *  settled. */
 const MAX_KEPT_PAYMENTS = 1000;
 
 /**
- * createUsdgClient's `wrapFetch(fetchImpl = globalThis.fetch)`: @x402/fetch's `wrapFetchWithPayment` over the client,
- * keeping one payment per purchase across calls as createPayer keeps it. The wrapper alone never
- * shows the client the request, so it signed a new payment on every call, a retry after a merchant took the payment
- * and dropped its answer included: two authorizations for one purchase, both cashable.
- *   - A purchase is purchaseKey(request), the request as the merchant reads it (P-24): the same request again, or one
- *     purchaseKey merges, is the same purchase; any other (another URL, method or body, or a spelling purchaseKey keeps
- *     apart) is a new one, signed under the client's spend controls (`maxPrice`) and run through its hooks like any.
- *   - The payment signed for a purchase is sent again, never signed again, for every call of that purchase until a 2xx
- *     answers the request that carried it (settled: the next call is a new purchase), or until its validBefore plus
- *     SKEW_SECONDS (it can no longer settle). Whatever the merchant's next 402 asks; within one call too (a response
- *     hook's `recovered`); and for two calls at once (the second waits for the first's signature).
+ * The payments one createUsdgClient client keeps, by purchase, for its `wrapFetch` and its `wrapMCPClient` alike: the
+ * rule createPayer keeps for its own.
+ *   - `take(purchase, paymentRequired)` gives the payment kept for that purchase, or signs one through the client (its
+ *     spend controls, `maxPrice`, and its hooks, like any) and keeps it. A kept payment is sent again, never signed
+ *     again, whatever the next 402 asks; it is kept before its signature is awaited, so a second call for the same
+ *     purchase waits for the first's. A signature that fails keeps nothing.
+ *   - `served(purchase, kept)` ends a purchase once the call that carried its payment was answered (a 2xx, or an MCP
+ *     result that is not an error): the next call is a new purchase. A payment is also dropped at its validBefore
+ *     plus SKEW_SECONDS, when it can no longer settle.
  *   - At most MAX_KEPT_PAYMENTS at once: past that a new purchase is refused, TOO_MANY_UNSETTLED, before anything is
  *     signed. None is evicted: a payment forgotten is one signed again.
  * SHORTCUT: kept in this process's memory, at a fixed count. A restart forgets them (P-15's class, as createPayer
@@ -173,40 +180,137 @@ const MAX_KEPT_PAYMENTS = 1000;
  * expires (at most 660 s). Upgrade trigger: a caller that needs either: an onSigned record as createPayer's, or a cap
  * of its own.
  */
-function keepOnePayment(client) {
-  const kept = new Map(); // keccak256(purchaseKey) -> { payload: Promise<PaymentPayload>, validBefore }
+function keptPayments(client) {
+  const kept = new Map(); // keccak256(purchase) -> { payload: Promise<PaymentPayload>, validBefore }
+  return {
+    async take(purchase, paymentRequired) {
+      const nowS = Math.floor(Date.now() / 1000);
+      for (const [k, v] of kept) if (v.validBefore + SKEW_SECONDS <= nowS) kept.delete(k);
+      let out = kept.get(purchase);
+      if (out) return out;
+      if (kept.size >= MAX_KEPT_PAYMENTS) throw new PayError("TOO_MANY_UNSETTLED", `createUsdgClient: ${MAX_KEPT_PAYMENTS} payments of this client may still settle; nothing is signed for a new purchase until one settles or expires`);
+      // kept before its signature is awaited: a second call for the same purchase waits for this one
+      out = { payload: client.createPaymentPayload(paymentRequired), validBefore: Infinity };
+      kept.set(purchase, out);
+      try {
+        const validBefore = Number((await out.payload)?.payload?.authorization?.validBefore);
+        out.validBefore = Number.isSafeInteger(validBefore) ? validBefore : nowS + MAX_VALIDITY_SECONDS;
+      } catch (e) {
+        if (kept.get(purchase) === out) kept.delete(purchase); // nothing was signed
+        throw e;
+      }
+      return out;
+    },
+    served(purchase, out) {
+      if (kept.get(purchase) === out) kept.delete(purchase);
+    },
+  };
+}
+
+/**
+ * createUsdgClient's `wrapFetch(fetchImpl = globalThis.fetch)`: @x402/fetch's `wrapFetchWithPayment` over the client,
+ * keeping one payment per purchase across calls (keptPayments). The wrapper alone never shows the client the request,
+ * so it signed a new payment on every call, a retry after a merchant took the payment and dropped its answer included:
+ * two authorizations for one purchase, both cashable (GHSA-mc5r-55xj-wp6w).
+ *   - A purchase is purchaseKey(request), the request as the merchant reads it (P-24): the same request again, or one
+ *     purchaseKey merges, is the same purchase; any other (another URL, method or body, or a spelling purchaseKey keeps
+ *     apart) is a new one, signed under the client's spend controls (`maxPrice`) and run through its hooks like any.
+ *   - The payment signed for a purchase is sent again, never signed again, for every call of that purchase until a 2xx
+ *     answers the request that carried it (settled: the next call is a new purchase), or until its validBefore plus
+ *     SKEW_SECONDS (it can no longer settle). Whatever the merchant's next 402 asks; within one call too (a response
+ *     hook's `recovered`); and for two calls at once (the second waits for the first's signature).
+ *   - No redirect is followed unless the caller's `init.redirect` says so (asRequest, pay()'s rule): a 3xx is the
+ *     answer, so a redirect never leads to a payment, and a signed header never travels to a host the caller did not
+ *     name. fetch's own default, `follow`, paid a 302 to another host's 402 and forwarded PAYMENT-SIGNATURE on a 307.
+ */
+function keepOnePayment(client, payments) {
   return (fetchImpl = globalThis.fetch) => {
     if (typeof fetchImpl !== "function") throw new PayError("NO_FETCH", "createUsdgClient: wrapFetch needs a fetch implementation");
     return async (input, init) => {
-      const request = new Request(input, init);
+      // no redirect followed unless the caller's `init.redirect` names one, as pay(): a 3xx is the answer, so a payment
+      // is never made to, nor a signed header sent to, a host the caller did not name (P-3's rule)
+      const request = asRequest(input, init);
       const purchase = ethers.id(await purchaseKey(request));
       let used = null, refusal = null;
       // the client as the wrapper sees it in this call: all of it the client's own, but the payload is this purchase's
       const forThisCall = Object.create(client, { createPaymentPayload: { value: async (paymentRequired) => {
-        const nowS = Math.floor(Date.now() / 1000);
-        for (const [k, v] of kept) if (v.validBefore + SKEW_SECONDS <= nowS) kept.delete(k);
-        let out = kept.get(purchase);
-        if (!out) {
-          if (kept.size >= MAX_KEPT_PAYMENTS) throw (refusal = new PayError("TOO_MANY_UNSETTLED", `createUsdgClient: ${MAX_KEPT_PAYMENTS} payments of this client may still settle; nothing is signed for a new purchase until one settles or expires`));
-          // kept before its signature is awaited: a second call for the same purchase waits for this one
-          out = { payload: client.createPaymentPayload(paymentRequired), validBefore: Infinity };
-          kept.set(purchase, out);
-          try {
-            const validBefore = Number((await out.payload)?.payload?.authorization?.validBefore);
-            out.validBefore = Number.isSafeInteger(validBefore) ? validBefore : nowS + MAX_VALIDITY_SECONDS;
-          } catch (e) {
-            if (kept.get(purchase) === out) kept.delete(purchase); // nothing was signed
-            throw e;
-          }
+        try { used = await payments.take(purchase, paymentRequired); } catch (e) {
+          if (e instanceof PayError && e.code === "TOO_MANY_UNSETTLED") refusal = e; // the wrapper would hide its code
+          throw e;
         }
-        used = out;
-        return out.payload;
+        return used.payload;
       } } });
       let response;
       try { response = await wrapFetchWithPayment(fetchImpl, forThisCall)(request); } catch (e) { throw refusal ?? e; }
-      if (used && response.ok && kept.get(purchase) === used) kept.delete(purchase);
+      if (used && response.ok) payments.served(purchase, used);
       return response;
     };
+  };
+}
+
+/** Per MCP client object, the server it stands for in a purchase when its caller names none (wrapMCPClient). */
+const mcpServerIds = new WeakMap();
+let mcpServerCount = 0;
+
+/**
+ * A tool call as a purchase, hashed as purchaseKey's are: the server, the tool's name and its arguments by their JSON
+ * value (canonicalJson: key order, whitespace and how a number is written do not count). "mcp:" is no HTTP method, so
+ * no request's purchaseKey can be one. Arguments JSON cannot write (a BigInt, a cycle) throw, and nothing is signed:
+ * the MCP SDK could not send them either.
+ */
+function mcpPurchase(server, tool, args) {
+  return ethers.id(`mcp: ${JSON.stringify(server)} ${JSON.stringify(String(tool))} ${canonicalJson(JSON.stringify(args ?? {}))}`);
+}
+
+/**
+ * createUsdgClient's `wrapMCPClient(mcpClient, options, { server })`: @x402/mcp's `wrapMCPClientWithPayment(mcpClient,
+ * client, options)` keeping one payment per purchase across calls (keptPayments), as `wrapFetch` keeps it. @x402/mcp
+ * asks the client for a new payment on every callTool, and again on its own retry within a call (a response hook's
+ * `recovered`), and never shows it the call: over the client alone, a tool call sent again after the server took the
+ * payment and the answer was lost was paid twice (GHSA-mc5r-55xj-wp6w's class).
+ *   - A purchase is a tool call (mcpPurchase): the server, the tool and its arguments by their JSON value. The server
+ *     is `server` when the caller names one (the same name for every MCP client to that server, so a payment is kept
+ *     across a reconnect), otherwise the MCP client object (another MCP client is another server).
+ *   - Its payment is sent again, never signed again, until a result that is not an error answers the call that
+ *     carried it (served: the next call is a new purchase) or until its validBefore plus SKEW_SECONDS; whatever the
+ *     server's next 402 asks; within one call; for two calls at once.
+ *   - @x402/mcp shows each call to its `onPaymentRequired` hooks with the very 402 it then asks the client to pay. The
+ *     first hook, this wrapper's (registered before the caller can add any), ties that 402 to its call's purchase and
+ *     returns nothing, so the call goes on as @x402/mcp runs it (its approval, `onPaymentRequested`, and the caller's
+ *     hooks). A 402 not tied to a call is refused, MCP_CALL_UNKEYED, before anything is signed: no payment this
+ *     wrapper cannot keep is made through it. Its `onAfterPayment` hook ends a served purchase.
+ * Async: @x402/mcp is an optional peer dependency, loaded on the first call (NO_X402_MCP when it is not installed).
+ */
+function keepOneMcpPayment(client, payments) {
+  return async (mcpClient, options, { server } = {}) => {
+    if (!mcpClient || typeof mcpClient.callTool !== "function") throw new PayError("NO_MCP_CLIENT", "createUsdgClient: wrapMCPClient needs an MCP client (@modelcontextprotocol/sdk's Client)");
+    if (server !== undefined && (typeof server !== "string" || server === "")) throw new PayError("BAD_MCP_SERVER", "createUsdgClient: wrapMCPClient's `server` names the MCP server for every client to it (its URL, say): a non-empty string");
+    let wrapMCPClientWithPayment;
+    try { ({ wrapMCPClientWithPayment } = await import("@x402/mcp")); } catch (e) {
+      throw new PayError("NO_X402_MCP", "createUsdgClient: wrapMCPClient needs @x402/mcp, an optional peer dependency (npm install @x402/mcp)", { cause: e });
+    }
+    if (server === undefined && !mcpServerIds.has(mcpClient)) mcpServerIds.set(mcpClient, ++mcpServerCount);
+    const serverId = server !== undefined ? `named ${server}` : `client ${mcpServerIds.get(mcpClient)}`;
+    const purchases = new WeakMap(); // a 402 @x402/mcp is about to have paid -> the purchase of the call it answered
+    const sent = new WeakMap(); // a payment handed to @x402/mcp -> { purchase, kept }
+    // the client as @x402/mcp sees it: all of it the client's own, but the payload is the call's purchase's
+    const forMcp = Object.create(client, { createPaymentPayload: { value: async (paymentRequired) => {
+      const purchase = paymentRequired && typeof paymentRequired === "object" ? purchases.get(paymentRequired) : undefined;
+      if (purchase === undefined) throw new PayError("MCP_CALL_UNKEYED", "createUsdgClient: wrapMCPClient was asked to pay a 402 it cannot tie to a tool call; nothing was signed");
+      const kept = await payments.take(purchase, paymentRequired);
+      const payload = await kept.payload;
+      sent.set(payload, { purchase, kept });
+      return payload;
+    } } });
+    const paid = wrapMCPClientWithPayment(mcpClient, forMcp, options);
+    paid.onPaymentRequired(({ toolName, arguments: args, paymentRequired }) => {
+      purchases.set(paymentRequired, mcpPurchase(serverId, toolName, args));
+    });
+    paid.onAfterPayment(({ paymentPayload, result }) => {
+      const s = sent.get(paymentPayload);
+      if (s && result && !result.isError) payments.served(s.purchase, s.kept);
+    });
+    return paid;
   };
 }
 

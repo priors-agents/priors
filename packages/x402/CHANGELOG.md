@@ -1,5 +1,35 @@
 # @priors/x402 changelog
 
+## 0.9.1 (2026-12-03)
+
+Security fixes (GHSA-wwv9-376m-j8vj, reported by @apeirs; GHSA-mwxx-qggf-wq7r, @animus3d). 0.9.0 and earlier should be
+upgraded. One addition: `createUsdgClient`'s `wrapMCPClient` (below), the client's own MCP client.
+
+- **`createUsdgClient`'s MCP client keeps one payment per purchase** (a security fix; every earlier version is
+  affected; GHSA-wwv9-376m-j8vj, reported by @apeirs). It completes GHSA-mc5r-55xj-wp6w's fix, which reached the
+  client's fetch only. The README's paid MCP tool line, `@x402/mcp`'s `wrapMCPClientWithPayment` over
+  `createUsdgClient`, signed a new authorization on every `callTool` and on `@x402/mcp`'s own retry within a call, so a
+  tool call sent again after the server took the payment and the answer was lost was paid twice (each within
+  `maxPrice`, to the payee the server named). `@x402/mcp` never shows the client the call. The client now has
+  `wrapMCPClient(mcpClient, options, { server })`: that wrapper over it, keeping one payment per purchase under
+  `wrapFetch`'s rules. A purchase is the server (the MCP client, or the `server` its caller names, which keeps a payment
+  across a reconnect), the tool and its arguments by their JSON value. Its payment is sent again, never signed again,
+  until a result that is not an error answers it or until its `validBefore` plus `SKEW_SECONDS`, whatever the server's
+  next 402 asks, within one call and for two calls at once. The 1,000 payments a client keeps are counted across its
+  fetch and its MCP clients. It is async: `@x402/mcp` stays an optional peer dependency (`NO_X402_MCP` without it). The
+  README's line uses it. `wrapMCPClientWithPayment(mcpClient, client)` over the client alone, and `createPayer` and
+  AgentKit's use of the client, are unchanged.
+- **`createUsdgClient`'s fetch follows no redirect** (a security fix; 0.9.0 is affected, and the README's earlier
+  example, `wrapFetchWithPayment(fetch, createUsdgClient())`, follows them the same way; GHSA-mwxx-qggf-wq7r, reported
+  by @animus3d). `wrapFetch(fetch)` built its request with fetch's default redirect mode, `follow`, which the wrapper
+  kept: a 302 to another host's 402 was paid there (within `maxPrice`, to the payee that 402 named), and a 307
+  answering the paid request carried `PAYMENT-SIGNATURE` on to the host it named. It now sends every request as
+  `createPayer`'s `pay()` does: with `redirect: "manual"` unless the caller's `init` names another `redirect`
+  (`redirect: undefined` counts as none), and a 3xx comes back as the answer, so a redirect never leads to a payment
+  and a signed payment never travels to a host the caller did not name. A payment a 3xx answered stays kept and is
+  sent again with the same request. `wrapFetchWithPayment(fetch, client)` over the client alone still follows fetch's
+  default; the README says so.
+
 ## 0.9.0 (2026-12-02)
 
 Security fixes (GHSA-mc5r-55xj-wp6w, reported by @steffanomcrey; GHSA-4w3w-xf27-mrrq, @Sumiii273; GHSA-7qwv-x4hh-vwhp,

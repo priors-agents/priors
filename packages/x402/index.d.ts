@@ -276,21 +276,61 @@ export interface BeforePayInput {
 export declare function createPayer(opts: CreatePayerOptions): Payer;
 
 /** An x402Client for USDG on eip155:4663 with a price cap and a ≤600 s signing window (for @x402/fetch, @x402/mcp).
- *  Its `wrapFetch(fetch)` keeps one payment per purchase across calls. `wrapFetchWithPayment(fetch,
- *  client)` never shows the client the request: over the client alone it signs a new payment on every call, retries
- *  included. For borrowing, a pending loop or the signed headers, use `createPayer().pay()`. */
+ *  Its `wrapFetch(fetch)` and `wrapMCPClient(mcpClient)` keep one payment per purchase across calls, and `wrapFetch`
+ *  follows no redirect unless `init.redirect` says so. `wrapFetchWithPayment(fetch, client)` and
+ *  `wrapMCPClientWithPayment(mcpClient, client)` never show the client the request or the tool call: over the client
+ *  alone they sign a new payment on every call, retries included, and `wrapFetchWithPayment` follows redirects as
+ *  `fetch` does unless its `init` says `redirect: "manual"` (it pays a 402 at a redirect's target, and a redirect
+ *  answering the paid request carries the signed header on). For borrowing, a pending loop or the signed headers, use
+ *  `createPayer().pay()`. */
 export declare function createUsdgClient(opts: { signer: any; maxPrice?: UsdgAmount; maxValiditySeconds?: number; asset?: string; x402Signer?: any; networks?: string[] }): UsdgClient;
 
-/** createUsdgClient's x402Client, with the fetch that keeps one payment per purchase. */
+/** createUsdgClient's x402Client, with the fetch and the MCP client that keep one payment per purchase. */
 export interface UsdgClient extends x402Client {
   /** `@x402/fetch`'s `wrapFetchWithPayment(fetchImpl, client)`, keeping one payment per purchase across calls, as
    *  `createPayer` does. A purchase is `purchaseKey(request)`: the method, the URL as the merchant
    *  reads it and the body. The payment signed for it is sent again, never signed again, until a 2xx answers it or until
    *  its `validBefore` plus `SKEW_SECONDS`; a request spelled another way, or another request, is a new purchase, signed
-   *  under `maxPrice` and the client's hooks. Kept in this process's memory, at most 1,000 per client at once: past that
-   *  a new purchase rejects with a `PayError` `TOO_MANY_UNSETTLED`, nothing signed. Fetch's errors are thrown as fetch
-   *  throws them; the payment they may have left is kept for the next call. */
+   *  under `maxPrice` and the client's hooks. Kept in this process's memory, at most 1,000 per client at once (its fetch
+   *  and its MCP clients together): past that a new purchase rejects with a `PayError` `TOO_MANY_UNSETTLED`, nothing
+   *  signed. Fetch's errors are thrown as fetch throws them; the payment they may have left is kept for the next call.
+   *  No redirect is followed (0.9.1), as `createPayer().pay()`: a request goes out with `redirect: "manual"` unless
+   *  `init.redirect` names another (`undefined` counts as none), and a 3xx comes back as the answer, so a redirect never
+   *  leads to a payment nor carries a signed header to another host. */
   wrapFetch(fetchImpl?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>): (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  /** (0.9.1) `@x402/mcp`'s `wrapMCPClientWithPayment(mcpClient, client, options)`, keeping one payment per purchase
+   *  across calls under `wrapFetch`'s rules. A purchase is a tool call: the server, the tool and its arguments by their
+   *  JSON value (key order does not count). The server is `keep.server` when given (name it the same for every MCP
+   *  client to that server, its URL say, and a payment is kept across a reconnect), otherwise the MCP client object.
+   *  The payment signed for a call is sent again, never signed again, on every call of that purchase and on
+   *  `@x402/mcp`'s own retry within a call, until a result that is not an error answers it or until its `validBefore`
+   *  plus `SKEW_SECONDS`; another tool, other arguments or another server is a new purchase, signed under `maxPrice` and
+   *  the client's hooks. `options` are `@x402/mcp`'s own (`autoPayment`, `onPaymentRequested`, `maxRequestTimeoutSeconds`). Kept in this process's
+   *  memory, counted with the fetch's 1,000. The MCP client's errors are thrown as it throws them; the payment they may
+   *  have left is kept for the next call. Rejects with a `PayError`: `NO_MCP_CLIENT`, `BAD_MCP_SERVER`, `NO_X402_MCP`
+   *  (`@x402/mcp`, an optional peer dependency, is not installed); a call rejects `TOO_MANY_UNSETTLED`, or
+   *  `MCP_CALL_UNKEYED` for a 402 it cannot tie to a call (nothing signed). Resolves to `@x402/mcp`'s `x402MCPClient`
+   *  (typed here by the part this package names, so that these types need no `@x402/mcp`). */
+  wrapMCPClient(mcpClient: unknown, options?: UsdgMCPClientOptions, keep?: { server?: string }): Promise<UsdgMCPClient>;
+}
+
+/** `@x402/mcp`'s client options, passed to it as given. */
+export interface UsdgMCPClientOptions {
+  autoPayment?: boolean;
+  onPaymentRequested?: (context: { toolName: string; arguments: Record<string, unknown>; paymentRequired: unknown }) => boolean | Promise<boolean>;
+  maxRequestTimeoutSeconds?: number;
+  [option: string]: unknown;
+}
+
+/** What `wrapMCPClient` resolves to: `@x402/mcp`'s `x402MCPClient`, of which these are the parts used here. */
+export interface UsdgMCPClient {
+  connect(transport: unknown): Promise<void>;
+  close(): Promise<void>;
+  callTool(name: string, args?: Record<string, unknown>, options?: { timeout?: number; signal?: AbortSignal; resetTimeoutOnProgress?: boolean }): Promise<{ content: unknown[]; isError?: boolean; paymentResponse?: SettleResponse; paymentMade: boolean }>;
+  onPaymentRequired(hook: (context: { toolName: string; arguments: Record<string, unknown>; paymentRequired: unknown }) => unknown): this;
+  onBeforePayment(hook: (context: { toolName: string; arguments: Record<string, unknown>; paymentRequired: unknown }) => unknown): this;
+  onAfterPayment(hook: (context: { toolName: string; paymentPayload: unknown; result: { content: unknown[]; isError?: boolean }; settleResponse?: SettleResponse }) => unknown): this;
+  readonly paymentClient: x402Client;
 }
 
 export declare function resend(input: RequestInfo | URL, paymentHeaders: Record<string, string>, opts?: { init?: RequestInit; fetchImpl?: typeof fetch; retries?: number; sleep?: (ms: number) => Promise<void>; maxSleepMs?: number; timeoutMs?: number; signal?: AbortSignal }): Promise<{ response: Response; pending: boolean; timedOut?: boolean; transportError?: boolean; error?: unknown; paymentHeaders?: Record<string, string> }>;

@@ -193,10 +193,13 @@ ones:
   deposit's Chainlink value, at most $500, out of its own stake. Every new loan asks the vault again: a fresh price,
   no lending hold, the owner who opened the position, and the drawn principal within the loan-to-value of the
   collateral's value now. A default seizes to the Safe tokens worth what is owed plus a 20% buffer at the last valid
-  price (all of them when the price can't be used; while the token's price tape is behind, the seizure waits and
-  `settle` takes what is owed plus 20% once the tape is recorded), gives the rest back to the depositor, and burns the
-  vault's stake, never lenders'. Drawing past that, seizing more than that, or moving a depositor's tokens without a default, is a
-  finding.
+  price, gives the rest back to the depositor, and burns the vault's stake, never lenders'. It seizes all of them when
+  the price can't be used at that moment, as SV-11 lists: a stale price (older than 26 hours, or, for the week's last
+  price, a Friday or Saturday print, past Tuesday 06:00 UTC), the token's oracle paused, or any lending hold (a price
+  move, a multiplier change under a day old, the token paused, or this vault or `seizeTo` blocked); and when the deposit
+  is worth less than what is owed plus 20%. While the token's price tape is behind, the seizure waits and `settle` takes
+  what is owed plus 20% once the tape is recorded. Drawing past that, seizing more than that, or moving a depositor's
+  tokens without a default, is a finding.
 - **Bounded, known losses.** The self-seat loop (X-3), the invite-to-raise path (T10) and self-service invites
   (AI-1) can cost a backer money within the per-epoch caps stated in SECURITY-v2.md (what one week of the seat vaults
   can lose is X-5), and holding stake only while

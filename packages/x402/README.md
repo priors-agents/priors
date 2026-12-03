@@ -93,8 +93,30 @@ mcp.tool("quote", "A price quote. Costs 0.01 USDG.", {}, paid(async () => ({ con
 await mcp.connect(new StdioServerTransport());
 ```
 
-An agent pays it with `@x402/mcp`'s client and this package's USDG client:
-`wrapMCPClientWithPayment(mcpClient, createUsdgClient({ signer, maxPrice: "$0.05" }), { autoPayment: true })`.
+An agent pays it with `@x402/mcp`'s client over this package's USDG client, through the client's own
+`wrapMCPClient` (0.9.1):
+
+```js
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { createUsdgClient } from "@priors/x402";
+
+const usdg = createUsdgClient({ signer, maxPrice: "$0.05" });
+const mcp = await usdg.wrapMCPClient(new Client({ name: "my-agent", version: "1.0.0" }), { autoPayment: true });
+await mcp.connect(transport);
+const { content } = await mcp.callTool("quote", {});
+```
+
+`wrapMCPClient(mcpClient, options)` is `@x402/mcp`'s `wrapMCPClientWithPayment(mcpClient, client, options)` (the
+options are its own), keeping one payment per purchase as `wrapFetch` does (below): if the server takes the payment
+and the answer is lost, `callTool` throws as the MCP client throws, and the same call again sends the payment it
+signed again and signs none, whatever the server's next 402 asks; so does `@x402/mcp`'s own retry within a call. A
+purchase is the server, the tool and its arguments by their JSON value (key order does not count). The server is the
+MCP client, or the name passed as a third argument, `{ server: "https://tools.example/mcp" }`: give every client to
+that server the same name and a payment is kept across a reconnect. The payment is kept until a result that is not an
+error answers the call that carried it (the next call is a new purchase) or until its `validBefore` plus
+`SKEW_SECONDS`, in this process's memory, counted with the fetch's 1,000. `@x402/mcp` is an optional peer dependency
+(`NO_X402_MCP` without it). `wrapMCPClientWithPayment(mcpClient, createUsdgClient(…))` itself never shows the client
+the call, so over the client alone it still signs a new payment on every call, its retries included.
 
 ## Refuse a bad payer in one line
 
@@ -317,9 +339,14 @@ one) or until its `validBefore` plus `SKEW_SECONDS`. A request spelled another w
 slash apart, for one) or another request is a new purchase, signed under `maxPrice` and through the client's hooks
 (`onBeforePaymentCreation`, `onAfterPaymentCreation`) like any other; a payment sent again runs neither. The client
 keeps them in this process's memory, at most 1,000 at once: past that a new purchase rejects with `TOO_MANY_UNSETTLED`
-and nothing is signed until one settles or expires; a restart forgets them. `wrapFetchWithPayment(fetch, client)`
-itself never shows the client the request, so over the client alone it still signs a new payment on every call,
-retries included, each within `maxPrice` to the payee the merchant named. For borrowing, a pending loop or the signed
+and nothing is signed until one settles or expires; a restart forgets them. Like `pay()`, `wrapFetch` follows no
+redirect (0.9.1): a request goes out with `redirect: "manual"` unless you pass another `redirect` in `init` (`redirect:
+undefined` counts as none), and a 3xx comes back as the answer, so a redirect never leads to a payment and a signed
+payment never travels to a host you did not name. `wrapFetchWithPayment(fetch, client)` itself never shows the client
+the request, so over the client alone it still signs a new payment on every call, retries included, each within
+`maxPrice`. It also follows redirects as `fetch` does unless its `init` says `redirect: "manual"`: a 402 at a
+redirect's target is paid, to the payee that 402 names on whatever host the redirect led to, and a redirect answering
+the paid request carries the signed header on to the host it names. For borrowing, a pending loop or the signed
 headers, use `createPayer().pay()`.
 
 ### Check a payment before paying (`beforePay`)
