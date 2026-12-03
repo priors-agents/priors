@@ -48,7 +48,13 @@ export const STOCK_VAULT_ABI = [
 ];
 // the pool's and the registry's reads drawRefusal takes (CreditPoolV2 getAgent, ownerDefaults, custodian; ownerOf)
 const AGENT_T = "tuple(bool enrolled,bool isRoot,bool defaulted,bool frozen,bool importedFromV1,uint64 enrolledAt,uint64 lastBorrowAt,uint64 lastRepayAt,uint256 sponsor,uint256 delegatedIn,uint256 delegatedOut,uint256 principalOut,uint256 activeLoans,uint256 premiumBps,uint256 premiumCap,uint256 loansRepaid,uint256 volumeRepaid,uint256 feesPaid,uint256 recourseHonored,uint256 childrenDefaulted,uint256 qualifiedRepaid,uint256 dollarSecondsRepaid)";
-const POOL_READ_ABI = [`function getAgent(uint256) view returns (${AGENT_T})`, "function ownerDefaults(address) view returns (uint256)", "function custodian(address) view returns (bool)"];
+const POOL_READ_ABI = [`function getAgent(uint256) view returns (${AGENT_T})`, "function ownerDefaults(address) view returns (uint256)", "function custodian(address) view returns (bool)",
+  // and borrowGateOf's: the pause, the smallest loan and its fee, the sponsor's free backing and hook
+  "function pausedUntil() view returns (uint64)", "function getParams() view returns (tuple(uint256 minLoan,uint256 maxLoan,uint64 minTerm,uint64 maxTerm,uint64 grace,uint64 minScoreTerm,uint256 feeBps,uint256 sponsorFeeBps,uint256 protocolFeeBps,uint256 minStake,uint256 maxUtilizationBps,uint256 keeperBounty))",
+  "function quoteFee(uint256 agentId, uint256 principal, uint64 term) view returns (uint256 fee, uint256 sponsorCut, uint256 reserveCut, uint256 premium)",
+  "function freeBacking(uint256 rootId) view returns (uint256)", "function hook(uint256 rootId) view returns (address)"];
+/** CreditPoolV2's IBackerHook.canBorrow (src/CreditPoolV2.sol:1089-1099), which the pool asks before every loan. */
+const HOOK_ABI = ["function canBorrow(uint256 rootId, uint256 agentId, uint256 amount, uint64 term, uint256 fee, address caller, address owner, address to) view returns (bool)"];
 const REGISTRY_READ_ABI = ["function ownerOf(uint256) view returns (address)"];
 const FEED_ABI = ["function latestRoundData() view returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound)"];
 const MULTICALL_ABI = ["function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)"];
@@ -95,14 +101,63 @@ async function payoutRead(vault, p) {
  * `ownerDefaults` and `custodian` (the pool's, for that owner), and on a stock line `position` (the vault's
  * getPosition). The pool refuses a defaulted or frozen agent (AgentDefaulted, IsFrozen) and every agent of an owner
  * marked by a default who is not a custodian (OwnerDefaulted); the vault lends only to the owner who opened the position.
+ * `gate` (borrowGateOf's reads; none given, none checked): what borrow refuses beyond the agent (gateRefusal).
  */
-export function drawRefusal({ agent, owner, ownerDefaults = 0n, custodian = false, position = null }) {
+export function drawRefusal({ agent, owner, ownerDefaults = 0n, custodian = false, position = null, gate = null }) {
   if (agent.defaulted) return "the agent defaulted";
   if (agent.frozen) return "the line is frozen";
   if (!owner) return "its owner couldn't be read just now";
   if (position && lc(owner) !== lc(position.owner)) return "the agent changed hands since its stock position opened, and the vault lends only to the owner who opened it";
   if (BigInt(ownerDefaults) !== 0n && !custodian) return "a default is marked on its owner's account, and the pool lends to none of that owner's agents";
+  return gate ? gateRefusal(gate) : "";
+}
+
+const utcText = (s) => new Date(Number(s) * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+
+/**
+ * Why CreditPoolV2's borrow refuses every loan on a line beyond the agent's own standing, or "", from borrowGateOf's
+ * reads (`{ pausedUntil, now, fee, freeBacking, backerAllows }`, or `{ unread: true }`): the lens's `available` asks
+ * none of these. The guardian's pause (Paused, up to 14 days; repayments go on; GHSA-cg2f-284q-443c); the sponsor's hook
+ * refusing the smallest loan (BorrowBlockedByBacker, e.g. treasury v5's bond posted by another wallet than the owner;
+ * GHSA-2x53-v9c7-8jwv); that loan's fee past what the sponsor's free backing can lock (InsufficientBacking;
+ * GHSA-84fv-5c73-j59f). A read that failed refuses, never "nothing stops it".
+ */
+export function gateRefusal(g) {
+  if (!g) return "";
+  if (g.unread) return "the pool's checks for a new loan couldn't be read just now";
+  if (BigInt(g.pausedUntil) > BigInt(g.now)) return `the pool is paused until ${utcText(g.pausedUntil)} and lends nothing until then (repayments go on)`;
+  if (g.backerAllows === false) return "its backer refuses new loans on this line for now (the pool asks the backer before every loan)";
+  if (BigInt(g.fee) > BigInt(g.freeBacking)) return "its backer's free backing can't hold the fee the pool locks for even the smallest loan";
   return "";
+}
+
+/**
+ * The reads gateRefusal takes for agent `agentId` (`agent`: the pool's getAgent; `owner`: the registry's ownerOf) from
+ * `pool` (a contract with POOL_READ_ABI's functions), or null for a line with no room, an agent the pool refuses anyway
+ * (defaulted, frozen) or an owner not read (drawRefusal refuses those first). The hook is asked as `borrow` asks it
+ * (_askBacker, src/CreditPoolV2.sol:771-777) for the smallest loan: canBorrow(sponsor, agent, minLoan, minTerm, its fee
+ * (the pool's quoteFee), caller, owner, to), with the owner as caller and recipient; a revert or an answer that is not
+ * true is a refusal, as the pool's staticcall reads it (PoolV2Lib.canBorrow). Two rounds of reads, three with a hook.
+ * SHORTCUT: the smallest loan only. A sponsor whose free backing holds that loan's fee but not a larger one's still
+ * shows the line's whole room (borrow then refuses the larger amount); upgrade to the largest amount whose fee fits if a
+ * reader ever has to quote room it can lend in one loan.
+ */
+export async function borrowGateOf(pool, agentId, agent, owner, { now = Math.floor(Date.now() / 1000) } = {}) {
+  if (!owner || agent.defaulted || agent.frozen || BigInt(agent.sponsor) === 0n || BigInt(agent.delegatedIn) <= BigInt(agent.principalOut)) return null;
+  const sponsor = BigInt(agent.sponsor), id = BigInt(agentId);
+  let p, pausedUntil, freeBacking, hookAt, fee;
+  try {
+    [p, pausedUntil, freeBacking, hookAt] = await Promise.all([pool.getParams(), pool.pausedUntil(), pool.freeBacking(sponsor), pool.hook(sponsor)]);
+    [fee] = await pool.quoteFee(id, p.minLoan, p.minTerm);
+  } catch (_) { return { unread: true }; }
+  let backerAllows = true;
+  if (BigInt(hookAt) !== 0n) {
+    try { backerAllows = (await new ethers.Contract(hookAt, HOOK_ABI, pool.runner).canBorrow(sponsor, id, p.minLoan, p.minTerm, fee, owner, owner, owner)) === true; } catch (e) {
+      if (!e || (e.code !== "CALL_EXCEPTION" && e.code !== "BAD_DATA")) return { unread: true };
+      backerAllows = false;
+    }
+  }
+  return { pausedUntil: BigInt(pausedUntil), now: BigInt(now), fee: BigInt(fee), freeBacking: BigInt(freeBacking), backerAllows };
 }
 
 /** The pool's mark on `owner` for drawRefusal: { ownerDefaults, custodian } (nothing read for a null owner). */
@@ -161,8 +216,8 @@ export const ltvOfResult = (data) => BigInt(vaultIface.decodeFunctionResult("ltv
  * `value`, `line` and `borrowRoom` in USDG base units (6 decimals). `value` is null while the vault will not price the
  * token for new credit (a stale price, a paused oracle or a lending hold: `hold`). After an issuer burn from the vault
  * the position carries `payout`, what the vault would pay it now (less than `amount`), and `value` prices that.
- * `borrowRoom` is the vault's figure, or 0 when `refused` names why no loan can be drawn (drawRefusal), read from
- * `pool` and `registry` (contracts; default: the vault's own).
+ * `borrowRoom` is the vault's figure, or 0 when `refused` names why no loan can be drawn (drawRefusal, with
+ * borrowGateOf's reads), read from `pool` and `registry` (contracts; default: the vault's own).
  */
 export async function stockPosition(vault, agentId, { assets = STOCK_ASSETS, pool, registry } = {}) {
   const p = await vault.getPosition(BigInt(agentId));
@@ -177,7 +232,8 @@ export async function stockPosition(vault, agentId, { assets = STOCK_ASSETS, poo
     vaultValueOf(vault, token, payout), vault.borrowRoom(BigInt(agentId)), vault.lendStatus(token).then(Number).catch(() => 0), ltvOf(vault, token, agentId),
     poolC.getAgent(BigInt(agentId)), regC.ownerOf(BigInt(agentId)).catch(() => null),
   ]);
-  const refused = drawRefusal({ agent, owner, ...(await ownerMarkOf(poolC, owner)), position: p });
+  const [mark, gate] = await Promise.all([ownerMarkOf(poolC, owner), borrowGateOf(poolC, agentId, agent, owner)]);
+  const refused = drawRefusal({ agent, owner, ...mark, position: p, gate });
   return {
     agentId: BigInt(agentId), depositor: p.depositor, owner: p.owner, token, symbol: asset ? asset.symbol : null,
     decimals: asset ? asset.decimals : null, amount: p.amount, ...(payout < BigInt(p.amount) ? { payout } : {}), value: ok ? value : null, ltvBps,

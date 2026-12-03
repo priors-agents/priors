@@ -3,10 +3,10 @@
 ## 0.9.0 (2026-12-02)
 
 Security fixes (GHSA-mc5r-55xj-wp6w, reported by @steffanomcrey; GHSA-4w3w-xf27-mrrq, @Sumiii273; GHSA-7qwv-x4hh-vwhp,
-@Puteri910; GHSA-xvcg-q929-mfmc, GHSA-g85j-vr7q-rrm8, GHSA-2c8c-2c8g-m536 and GHSA-38f8-9r6q-hjvg, @Endangdanngz); the
-ids of the line reader's fixes are added here when their advisories are published. 0.8.9 and earlier should be upgraded.
-One addition, off unless given: `createPayer`'s `beforePay` (priors-agents/priors#26, by @soli0x). A Relay return whose
-quote's expected fee is above about 0.5% is now refused at the default fee cap (below).
+@Puteri910; GHSA-xvcg-q929-mfmc, GHSA-g85j-vr7q-rrm8, GHSA-2c8c-2c8g-m536 and GHSA-38f8-9r6q-hjvg, @Endangdanngz;
+GHSA-cg2f-284q-443c and GHSA-2x53-v9c7-8jwv, @Puteri910; GHSA-84fv-5c73-j59f, @Sumiii273). 0.8.9 and earlier should be
+upgraded. One addition, off unless given: `createPayer`'s `beforePay` (priors-agents/priors#26, by @soli0x). A Relay
+return whose quote's expected fee is above about 0.5% is now refused at the default fee cap (below).
 
 - **`createUsdgClient`'s fetch keeps one payment per purchase** (a security fix; every earlier version is affected;
   GHSA-mc5r-55xj-wp6w, reported by @steffanomcrey). The README's no-borrow example, `@x402/fetch`'s
@@ -38,15 +38,16 @@ quote's expected fee is above about 0.5% is now refused at the default fee cap (
   whose expected fee is above about 0.5% is refused now (the recorded $5 return of 2026-10-29, 0.64% expected, 1.14% at
   its minimum out, would be): raise `maxFeeBps` to allow it.
 - **What a line can draw reads 0, and says why, when the pool would refuse every loan for a reason beyond the agent** (a
-  security fix; every earlier version is affected). The lens's `available` and `drawRefusal` saw the agent's standing
-  only (SV-21's reasons), while `borrow` also refuses every loan during the guardian's pause, whatever the sponsor's
-  hook refuses (treasury v5's bond posted by another wallet than the owner), and a fee the sponsor's free backing cannot
-  lock. On a line with room, `creditStatus`, `stockCollateral` and `stockPosition` now read the pool's `pausedUntil`,
-  `getParams`, `quoteFee` for the smallest loan (`minLoan` over `minTerm`), the sponsor's `freeBacking` and `hook`, and
-  ask that hook's `canBorrow` as `borrow` does (the owner as caller and recipient; a revert refuses, as the pool's
-  staticcall reads it): `available` and `borrowRoom` are 0 and `refused` names the pause (with its end), the hook or the
-  fee room; a read that fails refuses. The fee check is for the smallest loan only (a `SHORTCUT:` in `credit.mjs` names
-  it). `POOL_ABI` gains `freeBacking` and `hook`.
+  security fix; every earlier version is affected; GHSA-cg2f-284q-443c and GHSA-2x53-v9c7-8jwv, reported by @Puteri910;
+  GHSA-84fv-5c73-j59f, @Sumiii273). The lens's `available` and `drawRefusal` saw the agent's standing only (SV-21's
+  reasons), while `borrow` also refuses every loan during the guardian's pause, whatever the sponsor's hook refuses
+  (treasury v5's bond posted by another wallet than the owner), and a fee the sponsor's free backing cannot lock. On a
+  line with room, `creditStatus`, `stockCollateral` and `stockPosition` now read the pool's `pausedUntil`, `getParams`,
+  `quoteFee` for the smallest loan (`minLoan` over `minTerm`), the sponsor's `freeBacking` and `hook`, and ask that
+  hook's `canBorrow` as `borrow` does (the owner as caller and recipient; a revert refuses, as the pool's staticcall
+  reads it): `available` and `borrowRoom` are 0 and `refused` names the pause (with its end), the hook or the fee room;
+  a read that fails refuses. The fee check is for the smallest loan only (a `SHORTCUT:` in `credit.mjs` names it).
+  `POOL_ABI` gains `freeBacking` and `hook`.
 - **A repayment, an Autopay change or V5's step before a borrow whose answer was lost is named, with its transaction**
   (security fixes; every earlier version is affected, Autopay's and V5's steps since 0.5.0; GHSA-xvcg-q929-mfmc,
   GHSA-g85j-vr7q-rrm8, GHSA-2c8c-2c8g-m536, reported by @Endangdanngz). Once a transaction may have left, a lost answer

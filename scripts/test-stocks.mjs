@@ -77,7 +77,9 @@ const COL = { token: SPY.token, symbol: "SPY", decimals: 18, amount: 5n * 10n **
   // @priors/x402 creditStatus
   const agent = (sponsor) => ({ enrolledAt: 1n, isRoot: false, defaulted: false, frozen: false, sponsor, premiumBps: 0n, delegatedIn: 25_000_000n, principalOut: 0n, loansRepaid: 0n, qualifiedRepaid: 0n, volumeRepaid: 0n, feesPaid: 0n });
   const vault = { agentId: async () => 9000n, getPosition: async () => ({ token: SPY.token, amount: 5n * 10n ** 16n, status: 1n, closing: false, line: 19_280_316n, depositor: "0x1", owner: "0x1", openedAt: 1n }), valueOf: async () => [true, 38_560_633n], borrowRoom: async () => 19_280_316n, lendStatus: async () => 0n, ltvOf: async () => { throw new Error("no ltvOf yet"); }, params: async () => ({ ltvBps: 5000n }) };
-  const c = (sponsor, sv = vault) => ({ pool: { getAgent: async () => agent(sponsor), loansOf: async () => [], ownerDefaults: async () => 0n, custodian: async () => false }, lens: { score: async () => 0n }, registry: { ownerOf: async () => "0x1" }, stockVault: sv });
+  // the pool's reads beyond the agent (drawRefusal's gate, GHSA-cg2f, GHSA-84fv, GHSA-2x53): not paused, room for the fee, no hook
+  const gate = { pausedUntil: async () => 0n, getParams: async () => ({ minLoan: 5_000_000n, minTerm: 86_400n }), quoteFee: async () => [1_666n, 0n, 0n, 0n], freeBacking: async () => 10n ** 12n, hook: async () => ethers.ZeroAddress };
+  const c = (sponsor, sv = vault) => ({ pool: { getAgent: async () => agent(sponsor), loansOf: async () => [], ownerDefaults: async () => 0n, custodian: async () => false, ...gate }, lens: { score: async () => 0n }, registry: { ownerOf: async () => "0x1" }, stockVault: sv });
   const st = await credit.creditStatus(c(9000n), 100);
   assert.equal(st.available, 19_280_316n);
   assert.deepEqual({ ...st.collateral }, { token: SPY.token, amount: 5n * 10n ** 16n, value: 38_560_633n, ltvBps: 5000n, borrowRoom: 19_280_316n, refused: "", hold: 0, holdReason: "", status: "open", closing: false });
@@ -101,7 +103,7 @@ const COL = { token: SPY.token, symbol: "SPY", decimals: 18, amount: 5n * 10n **
   });
   const { stockPosition: sdkPosition, stockPositions: sdkPositions } = await import("../sdk/stock-vault.mjs");
   // the pool's and the registry's reads (drawRefusal): an agent in good standing, its owner the position's
-  const reads = { pool: { getAgent: async () => agent(9000n), ownerDefaults: async () => 0n, custodian: async () => false }, registry: { ownerOf: async () => pos.owner } };
+  const reads = { pool: { getAgent: async () => agent(9000n), ownerDefaults: async () => 0n, custodian: async () => false, ...gate }, registry: { ownerOf: async () => pos.owner } };
   const short = await sdkPosition(fakeVault(BAL), 100, reads);
   assert.equal(short.amount, DEP, "amount stays what was deposited");
   assert.equal(short.payout, PAID, "payout: what the vault would pay it now");
@@ -151,7 +153,8 @@ const COL = { token: SPY.token, symbol: "SPY", decimals: 18, amount: 5n * 10n **
   const world = ({ holder = OWNER, agent = {}, marks = 0n, custodian = false, sponsor = 9000n } = {}) => {
     const pos = { depositor: OWNER, owner: OWNER, token: SPY.token, openedAt: 1n, closing: false, status: 1n, line: ROOM, amount: 10n ** 18n };
     const stockVault = { agentId: async () => 9000n, getPosition: async () => pos, valueOf: async () => [true, 2n * ROOM], borrowRoom: async () => ROOM, lendStatus: async () => 0n, ltvOf: async () => 5000n, params: async () => ({ ltvBps: 5000n }), held: async () => 0n };
-    const pool = { getAgent: async () => agentOf({ sponsor, ...agent }), loansOf: async () => [], ownerDefaults: async (o) => (o === holder ? marks : 0n), custodian: async (o) => o === holder && custodian };
+    const pool = { getAgent: async () => agentOf({ sponsor, ...agent }), loansOf: async () => [], ownerDefaults: async (o) => (o === holder ? marks : 0n), custodian: async (o) => o === holder && custodian,
+      pausedUntil: async () => 0n, getParams: async () => ({ minLoan: 5_000_000n, minTerm: 86_400n }), quoteFee: async () => [1_666n, 0n, 0n, 0n], freeBacking: async () => 10n ** 12n, hook: async () => ethers.ZeroAddress };
     const registry = { ownerOf: async () => holder };
     return { c: { pool, lens: { score: async () => 0n }, registry, stockVault }, stockVault, pool, registry };
   };

@@ -95,7 +95,8 @@ Real shape, built from the live snapshot of block 80,894,837 (addresses and hash
   show: `limit` = capacity, `drawn` = principalOut, `available` = the pool's available, capped by the stock vault's
   borrowRoom for a stock line, and 0 when the pool or the vault refuses every loan whatever those figures say: a
   default marked on the owner's account (a custodian's skipped), or a stock line whose agent changed hands since its
-  position opened (GHSA-qcrq-x8xg-25vg).
+  position opened (GHSA-qcrq-x8xg-25vg); and the pool paused, the backer's hook refusing the smallest loan, or the
+  backer's free backing short of that loan's fee (GHSA-cg2f-284q-443c, GHSA-2x53-v9c7-8jwv, GHSA-84fv-5c73-j59f).
 - `repaid`: loans repaid on time, every repayment that is not `late` (v1 era included), and their principal; `last`
   cites the latest five by loan id and repayment transaction (a v1 loan carries `"era": "v1"` and the file names
   `v1Pool`). `late`: repaid more than 24 hours after the due time from weights 2.0.3 (2026-11-02), after the due time

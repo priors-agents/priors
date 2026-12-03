@@ -43,7 +43,7 @@ import { ethers } from "ethers";
 import { parseInvite, explainRevert } from "./priors.mjs";
 import { pay as floatPay, resend as floatResend, settleLoans as floatSettleLoans, v5BeforeBorrow, SEAT_VAULT_V5_ABI } from "./float.mjs";
 import { PT_USDG, ptQuote, ptBuy, ptSell, ptRedeem, ptPosition, ptListing } from "./pt-usdg.mjs";
-import { STOCK_VAULT_ABI, stockAssets as readStockAssets, stockPosition as readStockPosition, collateralOf, borrowable, drawRefusal, ownerMarkOf } from "./stock-vault.mjs";
+import { STOCK_VAULT_ABI, stockAssets as readStockAssets, stockPosition as readStockPosition, collateralOf, borrowable, drawRefusal, ownerMarkOf, borrowGateOf } from "./stock-vault.mjs";
 
 export { parseInvite, explainRevert, SEAT_VAULT_V5_ABI };
 
@@ -102,6 +102,7 @@ export const POOL_V2_ABI = [
   "function ownerDefaults(address) view returns (uint256)",
   "function custodian(address) view returns (bool)",
   "function pausedUntil() view returns (uint64)",
+  "function hook(uint256 rootId) view returns (address)", // the sponsor's hook, which borrow asks (stock-vault.mjs borrowGateOf)
   "function usdg() view returns (address)",
   "function registry() view returns (address)",
   "event Borrowed(uint256 indexed loanId, uint256 indexed agentId, uint256 indexed sponsorId, uint256 principal, uint256 fee, uint64 dueAt, address to)",
@@ -1360,7 +1361,9 @@ export class PriorsV2 {
   /** Where an agent stands: identity, sponsor (which kind), line, loans, seat, stock collateral, and the owner's USDG.
    *  For a stock line `available` is capped by the vault's borrowRoom (collateralOf). `available` is 0, and `refused`
    *  says why, when no loan can be drawn whatever the line's room (stock-vault.mjs drawRefusal: the agent defaulted or
-   *  frozen, its owner marked by a default on any line, a stock position opened by another owner; GHSA-qcrq-x8xg-25vg). */
+   *  frozen, its owner marked by a default on any line, a stock position opened by another owner; GHSA-qcrq-x8xg-25vg;
+   *  and on a line with room the pool's pause, its sponsor's hook and the sponsor's free backing for the smallest loan's
+   *  fee, borrowGateOf: GHSA-cg2f-284q-443c, GHSA-2x53-v9c7-8jwv, GHSA-84fv-5c73-j59f). */
   async status(agentId) {
     const reg = await this._registry();
     const owner = await reg.ownerOf(agentId).catch(() => null);
@@ -1375,7 +1378,7 @@ export class PriorsV2 {
     const seatVault = vs.length ? (onSeat ? vs[vRoots.indexOf(sponsor)] : await this._seatVaultOf(agentId)) : null;
     const collateral = onStock ? collateralOf(await readStockPosition(this.stockVault, agentId, { pool: this.pool, registry: reg })) : null;
     // no line, or a stock line (its position read the same reason): nothing more to read
-    const refused = sponsor === 0n ? "" : collateral ? collateral.refused : drawRefusal({ agent: a, owner, ...(await ownerMarkOf(this.pool, owner)) });
+    const refused = sponsor === 0n ? "" : collateral ? collateral.refused : drawRefusal({ agent: a, owner, ...(await ownerMarkOf(this.pool, owner)), gate: await borrowGateOf(this.pool, agentId, a, owner) });
     const available = refused ? 0n : borrowable(a.delegatedIn > a.principalOut ? a.delegatedIn - a.principalOut : 0n, collateral);
     const seat = seatVault ? this._seat(await seatVault.getSeat(agentId)) : null;
     const usdg = await this._usdg();
