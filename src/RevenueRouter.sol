@@ -18,6 +18,8 @@ import {IRevenueRouter} from "./interfaces/IRevenueRouter.sol";
 ///         A share whose transfer fails (a USDG freeze of that engine) stays earmarked for it and is tried again at
 ///         the next `distribute()`. It is never split again: every arrival is split once, at the `buyBps` of its day,
 ///         and a frozen engine neither stops the other nor loses its share to it.
+///         That retry needs a `distribute()` to run: its 20 USDG minimum counts the shares owed too, so shares left
+///         owed under 20 USDG wait for the revenue that brings the balance to it (GHSA-37q5-8fxx-hf33).
 ///
 ///         Each transfer runs with a fixed gas budget, and `distribute()` reverts `TransferStarved` unless the caller
 ///         left that budget, so a caller cannot starve a transfer to make it fail and burn the day's call. Nothing else

@@ -90,6 +90,12 @@ library V5Lens {
 
     /// @notice `usdgPathOpen(usdgIn)` (2A.1): whether a user swap of `usdgIn` can run now, and if not why: 1 stale or
     ///         unset cache, 2 no readable cap or snapshot, 3 over the cap, 4 spot guard, 5 depth guard.
+    ///         It answers for the buy side, a swap paying with USDG (`openWithUsdg`, `backWithUsdg`), not for a
+    ///         `release` paid in USDG: that sale runs under the spot guard, within the live cap only (no `maxSwapUsdg`),
+    ///         and refuses under the depth guard (spec V5-GUARDS), so this view can read closed while such a release
+    ///         goes through. Its reasons are not `UsdgPathClosed(reason)`'s codes, where 1 is a stale cache, 2 no
+    ///         readable cap (or depth or fee), 3 a failed `isFrozen` read, 4 the depth guard and 5 a swap that failed
+    ///         or stopped short (GHSA-xr44-x7pm-3gp3).
     function usdgPathOpen(uint256 usdgIn) external view returns (bool, uint8) {
         Env memory e = K.env();
         S.Layout storage l = S.layout();
