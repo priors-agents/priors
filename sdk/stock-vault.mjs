@@ -228,7 +228,8 @@ export async function stockAssets(provider, vaultAddress, { assets = STOCK_ASSET
     return {
       symbol: a.symbol, name: a.name, token: a.token, decimals: a.decimals, feed: a.feed, feedDecimals: a.feedDecimals,
       answer, price: answer === null ? null : Number(answer) / 10 ** a.feedDecimals, updatedAt: feed.ok ? Number(feed.value.updatedAt) : null,
-      usable: !!(val.ok && val.value[0]), hold: h, holdReason: h ? HOLD_REASONS[h] || `hold ${h}` : "",
+      // usable: the vault values it and lends on it, no hold in force, as @priors/x402's stockAssets (GHSA-862r-c737-2cwh)
+      usable: !!(val.ok && val.value[0]) && !h, hold: h, holdReason: h ? HOLD_REASONS[h] || `hold ${h}` : "",
       ltvBps: ltv.ok ? BigInt(ltv.value) : defaultLtv, openLines: lines.ok ? BigInt(lines.value) : null,
       lineCap: asset.ok ? BigInt(asset.value.lineCap) : null, seizeBufferBps: buffer.ok ? BigInt(buffer.value) : null,
     };

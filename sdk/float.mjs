@@ -101,7 +101,10 @@ function revertText(err, iface) {
  * @priors/x402's `v5BeforeBorrow`.
  * Refusals (FloatError): V5_TERM_REQUIRED and V5_TERM_TOO_LONG (`term`, `maxTerm`), V5_REFRESH_WOULD_REVERT (all three
  * before anything is sent), NOT_CONTROLLER (a key that does not control the agent; nothing sent), V5_DELEGATE_WAIT
- * (`readyAt`, `noted`: the noteDelegate tx when one was sent).
+ * (`readyAt`, `noted`: the noteDelegate tx when one was sent). The refresh and the noteDelegate are sent under the
+ * borrow's rule (sendOnce; GHSA-2c8c-2c8g-m536): one whose answer was lost may have mined, and is V5_REFRESH_UNCONFIRMED
+ * or V5_NOTE_UNCONFIRMED (`readyAt`) with its `hash` when known, the borrow not sent. Neither sets `unconfirmed`: that
+ * flag says a borrow may have opened a loan, and none was sent.
  * @param {{ signer: ethers.Signer, pool: string|ethers.Contract, v5?: string|ethers.Contract|null, v5Root?: bigint|number|string|null,
  *   agentId: bigint|number|string, term: bigint|number, now?: () => number, ownerOf?: (id: bigint) => Promise<string> }} o
  * @returns {Promise<{ v5: boolean, refreshed: boolean, noted: null }>}
@@ -124,7 +127,7 @@ export async function v5BeforeBorrow({ signer, pool, v5, v5Root, agentId, term, 
   const owner = ethers.getAddress(ownerOf ? await ownerOf(id) : await new ethers.Contract(await poolC.registry(), REGISTRY_OWNER_ABI, signer).ownerOf(id));
   const refresh = async () => {
     try { await v5C.refresh.staticCall(id); } catch (e) { throw new FloatError("V5_REFRESH_WOULD_REVERT", `agent #${id}'s line is on SeatVaultV5 and its refresh would revert (${revertText(e, v5C.interface)}): the line can't be raised now`); }
-    await (await v5C.refresh(id)).wait();
+    await sendOnce(() => v5C.refresh(id), signer, (hash, e) => new FloatError("V5_REFRESH_UNCONFIRMED", lostText(`agent #${id}'s line is on SeatVaultV5: its refresh`, hash, e, "raised the line; nothing was borrowed"), { hash, cause: e }));
     out.refreshed = true;
   };
   if (owner === me) { await refresh(); return out; }
@@ -135,8 +138,9 @@ export async function v5BeforeBorrow({ signer, pool, v5, v5Root, agentId, term, 
   // not (yet) a key V5 lends to: never refresh (a refresh it may not raise can lower the vouch), and no borrow
   if (!recorded) {
     if (!(await poolC.isController(id, me))) throw new FloatError("NOT_CONTROLLER", `agent #${id} is not controlled by ${me} (neither its owner nor its pool delegate)`);
-    const tx = await v5C.noteDelegate(id);
-    await tx.wait();
+    const readyAt = now() + V5_DELEGATE_WAIT_S;
+    const { tx } = await sendOnce(() => v5C.noteDelegate(id), signer, (hash, e) => new FloatError("V5_NOTE_UNCONFIRMED",
+      lostText(`agent #${id}'s line is on SeatVaultV5: V5's record of this key (noteDelegate)`, hash, e, `recorded it, and then this key can borrow from ${utc(readyAt)}; nothing was borrowed`), { hash, readyAt, cause: e }));
     out.noted = tx.hash;
   }
   const when = recorded ? ready : now() + V5_DELEGATE_WAIT_S;
@@ -176,6 +180,27 @@ async function refusedUnsent(e, runner) {
     clearTimeout(timer);
   }
 }
+
+/**
+ * Send one write (`send()` gives its transaction) and wait for its receipt, under the borrow's rule (GHSA-v9xj): once
+ * the transaction may have left, a lost answer (the broadcast's or the receipt's) may hide one that mined, so it throws
+ * `lost(hash, e)`, the error naming it (`hash`: the tx hash when known, else null). Only a refusal that shows nothing was
+ * done is rethrown as is: a mined revert (CALL_EXCEPTION with its receipt), and before a hash came back what
+ * refusedUnsent says was not sent (GHSA-rh27-m4c4-p2c7). The borrow's, and since GHSA-xvcg-q929-mfmc and
+ * GHSA-2c8c-2c8g-m536 a repayment's, its approval's and V5's step before a borrow; @priors/x402's sendOnce, rule for rule.
+ */
+async function sendOnce(send, runner, lost) {
+  let tx;
+  try {
+    tx = await send();
+    return { tx, rc: await tx.wait() };
+  } catch (e) {
+    if (tx ? e?.code === "CALL_EXCEPTION" && e.receipt : await refusedUnsent(e, runner)) throw e;
+    throw lost(typeof tx?.hash === "string" ? tx.hash : refusedTxHash(e), e);
+  }
+}
+/** "<what> was sent (tx <hash>) and its answer was lost (<why>): it may have <may>". */
+const lostText = (what, hash, e, may) => `${what} was sent${hash ? ` (tx ${hash})` : ""} and its answer was lost (${e?.shortMessage || e?.message || String(e)}): it may have ${may}`;
 
 /** Pick the first "exact" USDG-on-Robinhood requirement from a 402 body. */
 export function pickRequirement(body, asset = USDG_MAINNET) {
@@ -225,7 +250,9 @@ export async function signPayment(signer, req, { now = Math.floor(Date.now() / 1
  * @param {string|ethers.Contract} [o.v5]  SeatVaultV5 (the deployment record's `seatVaultV5`), with `o.v5Root` (its
  *   `seatVaultV5AgentId`): a borrow on a line V5 sponsors takes `v5BeforeBorrow`'s step first
  * @param {bigint|number|string} [o.v5Root]
- * @param {RequestInit} [o.init]  passed to every fetch (a redirect is not followed unless `init.redirect` says so)
+ * @param {RequestInit} [o.init]  passed to every fetch (a redirect is not followed unless `init.redirect` says so); once
+ *   `init.signal` has fired, nothing more is read, borrowed or signed and pay() rejects with the abort (a loan sent
+ *   before it is carried), until the payment is out
  * @param {number} [o.pendingRetries]  resends of the SAME payment while the merchant answers "pending" (default 6)
  * @param {number} [o.timeoutMs]  per-request timeout (default 60 s; 0 = none)
  * @returns {Promise<{response: Response, paid: bigint, borrowed: bigint, loanId: bigint|null, dueAt: bigint|null, requirement?: object,
@@ -253,6 +280,12 @@ const payQueues = new Map();
 async function payOne(url, { signer, pool, agentId, maxBorrow = 0n, maxPrice = DEFAULT_MAX_PRICE, maxValiditySeconds = DEFAULT_MAX_VALIDITY_SECONDS, fetchImpl = fetch, termSeconds, maxFee, init = {}, asset, pendingRetries = 6, sleep = defaultSleep, timeoutMs = DEFAULT_TIMEOUT_MS, v5, v5Root } = {}) {
   const first = await fetchImpl(url, requestInit(init, timeoutMs)); // a timeout here throws: nothing is signed yet
   if (first.status !== 402) return { response: first, paid: 0n, borrowed: 0n, loanId: null, dueAt: null };
+  // The caller's cancellation (`init.signal`): once it has fired, nothing more is read, borrowed or signed, and pay()
+  // rejects with the abort (P-39, @priors/x402's and @priors/mcp's rule; GHSA-3mqg-4v6g-mjjr: it was checked by the
+  // requests only, so an abort during the reads or the borrow's wait still borrowed and signed). Once the payment may be
+  // out, an abort is pending with its header, never thrown (resend).
+  const stopIfAborted = () => init.signal?.throwIfAborted?.();
+  stopIfAborted();
 
   const poolC = pool ? poolContract(pool, signer) : null;
   const usdgAddr = asset || (poolC ? await poolC.usdg() : USDG_MAINNET);
@@ -289,21 +322,18 @@ async function payOne(url, { signer, pool, agentId, maxBorrow = 0n, maxPrice = D
     if (maxFee !== undefined && fee > BigInt(maxFee)) throw new FloatError("FEE_TOO_HIGH", `pay: loan fee ${fee} is above maxFee ${maxFee}`);
     // the repayment rule, before anything is sent (GHSA-9pw7): no borrow this client would then refuse to repay
     await needOwnerOrAgentWallet(poolC, signer, agentId, me, "borrowed");
+    stopIfAborted(); // after the reads, before V5's step and the borrow
     // A SeatVaultV5 line: its refresh (or the key's noteDelegate) first, as @priors/x402's borrowGap does.
     await v5BeforeBorrow({ signer, pool: poolC, v5, v5Root, agentId, term });
+    stopIfAborted();
     // to = the agent itself: EIP-3009 needs the payer to hold the funds, so the draw lands in the agent's wallet and
     // is spent by the signed authorization below. (A borrow-and-pay router would send it straight to payTo.)
     // A lost answer (the broadcast's or the receipt's) may hide a loan that mined: BORROW_UNCONFIRMED carries the amount
     // (GHSA-v9xj). Only a mined revert (CALL_EXCEPTION with its receipt), and before a hash came back what refusedUnsent
     // says was not sent, borrowed nothing: the node's "insufficient funds" for a borrow it knows answers a copy ethers
     // sent again after the first was taken (GHSA-rh27-m4c4-p2c7).
-    let tx, rc;
-    try { tx = await poolC.borrow(agentId, amount, term, me, fee); rc = await tx.wait(); } catch (e) {
-      if (tx ? e?.code === "CALL_EXCEPTION" && e.receipt : await refusedUnsent(e, poolC.runner)) throw e;
-      const hash = typeof tx?.hash === "string" ? tx.hash : refusedTxHash(e);
-      throw new FloatError("BORROW_UNCONFIRMED", `pay: a borrow of ${amount} was sent${hash ? ` (tx ${hash})` : ""} and its answer was lost (${e?.shortMessage || e?.message || String(e)}): it may have opened a loan`,
-        { borrowed: amount, loanId: null, dueAt: null, unconfirmed: true, hash, cause: e });
-    }
+    const { rc } = await sendOnce(() => poolC.borrow(agentId, amount, term, me, fee), poolC.runner, (hash, e) => new FloatError("BORROW_UNCONFIRMED", lostText(`pay: a borrow of ${amount}`, hash, e, "opened a loan"),
+      { borrowed: amount, loanId: null, dueAt: null, unconfirmed: true, hash, cause: e }));
     const ev = rc.logs.map((l) => { try { return poolC.interface.parseLog(l); } catch (_) { return null; } }).find((e) => e && e.name === "Borrowed");
     loanId = ev ? ev.args.loanId : null;
     dueAt = ev ? ev.args.dueAt : null; // when to have settleLoans() run by, so the line is never defaulted
@@ -313,6 +343,7 @@ async function payOne(url, { signer, pool, agentId, maxBorrow = 0n, maxPrice = D
   // Exactly one signature for this purchase. An error from here carries the loan (and, once signed, the header).
   let header, validBefore;
   try {
+    stopIfAborted(); // after the borrow's wait, before signing; inside the try: a loan taken before the abort is carried
     header = await signPayment(signer, req, { maxValiditySeconds });
     validBefore = Number(decodePaymentHeader(header).payload.authorization.validBefore);
     const r = await resend(url, header, { init, fetchImpl, retries: pendingRetries, sleep, timeoutMs });
@@ -399,6 +430,9 @@ export async function resend(url, paymentHeader, { init = {}, fetchImpl = fetch,
  * Repay the agent's open loans, earliest due first, while its USDG balance covers principal + fee. Only loans the
  * agent's owner now took: one opened while someone else held the agent stays in `open` and is listed in `others`
  * with who opened it (GHSA-mmp8). `ownerOf(agentId)` is for tests; by default the pool's registry is asked.
+ * A repayment, or its approval, whose answer was lost may have mined: it throws REPAY_UNCONFIRMED (or
+ * APPROVAL_UNCONFIRMED) with the `loanId`, its `due`, `unconfirmed: true` and the tx `hash` when known, and no later loan
+ * is tried; any error thrown in the repayments carries `repaid`, the loans repaid before it (GHSA-xvcg-q929-mfmc).
  * @returns {Promise<{repaid: bigint[], open: bigint[], others: Array<{loanId: bigint, openedBy: string}>}>}
  */
 export async function settleLoans({ signer, pool, agentId, ownerOf, agentWalletOf }) {
@@ -417,14 +451,26 @@ export async function settleLoans({ signer, pool, agentId, ownerOf, agentWalletO
   const repaid = [], open = [], others = [];
   let balance = await usdg.balanceOf(me);
   const target = await poolC.getAddress();
-  for (const { id, l } of loans) {
-    if (String(l.owner).toLowerCase() !== holder) { open.push(id); others.push({ loanId: id, openedBy: l.owner }); continue; }
-    const due = l.principal + l.fee;
-    if (balance < due) { open.push(id); continue; }
-    if ((await usdg.allowance(me, target)) < due) await (await usdg.approve(target, due)).wait();
-    await (await poolC.repay(id, agentId, due)).wait();
-    balance -= due;
-    repaid.push(id);
+  try {
+    for (const { id, l } of loans) {
+      if (String(l.owner).toLowerCase() !== holder) { open.push(id); others.push({ loanId: id, openedBy: l.owner }); continue; }
+      const due = l.principal + l.fee;
+      if (balance < due) { open.push(id); continue; }
+      // a lost answer names the loan, its hash and the loans repaid before it; nothing after it is tried
+      const before = repaid.length ? ` (repaid before it: loan${repaid.length > 1 ? "s" : ""} #${repaid.join(", #")})` : "";
+      if ((await usdg.allowance(me, target)) < due) {
+        await sendOnce(() => usdg.approve(target, due), signer, (hash, e) => new FloatError("APPROVAL_UNCONFIRMED",
+          lostText(`the approval of ${due} atomic USDG to the pool for loan #${id}`, hash, e, `set the allowance; loan #${id} was not repaid${before}`), { loanId: BigInt(id), due, unconfirmed: true, hash, cause: e }));
+      }
+      await sendOnce(() => poolC.repay(id, agentId, due), signer, (hash, e) => new FloatError("REPAY_UNCONFIRMED",
+        lostText(`the repayment of loan #${id} (${due} atomic USDG)`, hash, e, `repaid the loan${before}; check it before repaying again`), { loanId: BigInt(id), due, unconfirmed: true, hash, cause: e }));
+      balance -= due;
+      repaid.push(id);
+    }
+  } catch (e) {
+    // what was done is not lost with the error: the loans already repaid (@priors/x402's settleLoans)
+    if (e && typeof e === "object") Object.assign(e, { repaid });
+    throw e;
   }
   return { repaid, open, others };
 }
