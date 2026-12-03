@@ -99,6 +99,7 @@ async function node({ send = "retried", lookup = "ok", throttleFirstRead = false
       const a = poolI.parseTransaction({ data: t.data }).args;
       const loanId = BigInt(st.taken.filter((y) => y.kind === "borrow").length + 1);
       x.logs.push({ ...poolI.encodeEventLog("Borrowed", [loanId, a[0], 6228n, a[1], 50_000n, BigInt(NOW() + 7 * 86_400), a[3]]), address: POOL });
+      Object.assign(x, { loanId, agentId: a[0], principal: a[1], issuedAt: BigInt(NOW()) }); // the pool's record of it (loansOf, getLoan)
     }
     st.taken.push(x);
     byHash.set(x.hash, x);
@@ -123,6 +124,13 @@ async function node({ send = "retried", lookup = "ok", throttleFirstRead = false
     if (f.name === "quoteFee") return poolI.encodeFunctionResult("quoteFee", [50_000n, 0n, 0n, 0n]);
     if (f.name === "isController") return poolI.encodeFunctionResult("isController", [true]);
     if (f.name === "borrow") return poolI.encodeFunctionResult("borrow", [BigInt(st.taken.length + 1)]);
+    // the loans the node took, oldest first, as CreditPoolV2 appends them; each issued when it was taken
+    if (f.name === "loansOf") return poolI.encodeFunctionResult("loansOf", [st.loans().filter((y) => y.agentId === BigInt(f.args[0])).map((y) => y.loanId)]);
+    if (f.name === "getLoan") {
+      const y = st.loans().find((l) => l.loanId === BigInt(f.args[0]));
+      if (!y) throw new Error(`node: no loan #${f.args[0]}`);
+      return poolI.encodeFunctionResult("getLoan", [[y.agentId, 6228n, y.principal, 50_000n, 0n, 0n, 0n, OWNER, y.issuedAt, y.issuedAt + WEEK, y.issuedAt + WEEK + 3n * 86_400n, WEEK, 0n, 1]]);
+    }
     if (f.name === "getAgent") { // a treasury line (root #6228), not SeatVaultV5's
       const a = poolI.getFunction("getAgent").outputs[0].components.map((c) => (c.type === "bool" ? c.name === "enrolled" : c.name === "sponsor" ? 6228n : c.name === "delegatedIn" ? 100_000000n : 0n));
       return poolI.encodeFunctionResult("getAgent", [a]);
@@ -376,6 +384,21 @@ await check("11. @priors/mcp's own provider (PRIORS_RPC) sends the signed borrow
     const again = await call("borrow", { amount_usd: 25, days: 7 });
     assert.equal(n.loans().length, 1, `the node holds ${n.loans().length} loans (answer: ${again.text})`);
     assert.ok(again.error && /PRIORS_MAX_BORROW_TOTAL_USD/.test(again.text), again.text);
+  } finally { await n.close(); }
+});
+
+// GHSA-wgj8-49x9-3g4v: the server's own chain reader (credit.loansSince over CreditPoolV2's loansOf and getLoan, through
+// real ethers and ABI coding) gives the day's borrow limit the pool's record of the agent's loans since 00:00 UTC.
+await check("12. @priors/mcp borrow with PRIORS_MAX_BORROW_DAY_USD (25) on a fresh PRIORS_STATE_DIR: a loan of 25 another client took today (the SDK's borrowGap on the same node) is read from the pool, so the MCP borrows nothing more", async () => {
+  const n = await node({ send: "taken" });
+  try {
+    const loan = await gap(new ethers.Wallet(KEY, n.provider)); // another client of agent #7: 25 borrowed through the SDK
+    assert.equal(loan.borrowed, LOAN);
+    assert.equal(n.loans().length, 1);
+    const call = await mcp({ PRIORS_STATE_DIR: stateDir(), PRIORS_MAX_BORROW_DAY_USD: "25" }, { provider: n.provider });
+    const r = await call("borrow", { amount_usd: 1, days: 7 });
+    assert.ok(r.error && /PRIORS_MAX_BORROW_DAY_USD/.test(r.text) && /the pool lent agent #7 25\.00 USDG since 00:00 UTC/.test(r.text) && /Nothing was borrowed\./.test(r.text), r.text);
+    assert.equal(n.loans().length, 1, "the node holds the other client's loan only");
   } finally { await n.close(); }
 });
 

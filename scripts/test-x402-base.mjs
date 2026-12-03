@@ -194,10 +194,12 @@ function acrossApi({ mutate, status = "filled", now } = {}) {
 }
 
 const RECEIVE_TYPES = [["from", "address"], ["to", "address"], ["value", "uint256"], ["validAfter", "uint256"], ["validBefore", "uint256"], ["nonce", "bytes32"]].map(([name, type]) => ({ name, type }));
-/** A live-shaped Relay /quote answer (Base USDC -> Robinhood Chain USDG, gasless, exact input). */
+/** A live-shaped Relay /quote answer (Base USDC -> Robinhood Chain USDG, gasless, exact input). Its fee is 0.40%, and its
+ *  minimum out 0.5% under its expected out (the slippage asked): the amount less 0.90% at worst, within the default 1%
+ *  cap (GHSA-7qwv's check holds the cap on the minimum out; the recorded $5 quote of 2026-10-29 is 1.14% at worst). */
 function relayQuoteBody(me, amount, now = NOW(), mutate = (q) => q) {
   const requestId = "0x1791492819b74c3577ac5d0fdd9e022128b60039086bceb70c5fe4fbd0e07bca";
-  const out = BigInt(amount) - (BigInt(amount) * 58n) / 10_000n;
+  const out = BigInt(amount) - (BigInt(amount) * 40n) / 10_000n;
   return mutate({
     requestId,
     steps: [{ id: "authorize1", action: "Sign authorization", description: "Sign to approve swap of USDC for USDG", kind: "signature", requestId,
@@ -622,7 +624,7 @@ export async function runX402BaseTests({ test, fork = false }) {
     assert.deepEqual(Object.keys(plan.message), ["from", "to", "value", "validAfter", "validBefore", "nonce"]);
     assert.equal(plan.message.from, me); assert.equal(plan.message.to, X.RELAY.receiver); assert.equal(plan.message.value, amount);
     assert.deepEqual(plan.submit, { endpoint: "/execute/permits", body: { kind: "eip3009", requestId: q.requestId, api: "swap" } });
-    assert.equal(plan.expectedOut, amount - 29_000n); assert.equal(plan.fee, 29_000n);
+    assert.equal(plan.expectedOut, amount - 20_000n); assert.equal(plan.fee, 20_000n);
     // the quote changed afterwards changes nothing that is signed
     q.steps[0].items[0].data.sign.value.to = MERCHANT; q.steps[0].items[0].data.sign.domain.verifyingContract = MERCHANT;
     assert.equal(plan.message.to, X.RELAY.receiver); assert.equal(plan.domain.verifyingContract, USDC);
@@ -703,6 +705,10 @@ export async function runX402BaseTests({ test, fork = false }) {
     const evil = relayApi({ mutate: (q) => { q.steps[0].items[0].data.sign.value.to = MERCHANT; return q; } });
     await rejects(B.returnToRobinhood({ signer, amount: 5_000_000n, baseProvider: base, fetchImpl: evil.fetchImpl }), "RELAY_QUOTE_REFUSED");
     assert.equal(signer.signs, 0, "a quote paying anyone else is never signed");
+    // GHSA-7qwv: an expected fee within the cap, a minimum out under it (0.4% expected, 1.5% at the minimum)
+    const wide = relayApi({ mutate: (q) => { q.details.currencyOut.minimumAmount = String(BigInt(q.details.currencyIn.amount) * 985n / 1000n); return q; } });
+    const ew = await rejects(B.returnToRobinhood({ signer, amount: 5_000_000n, baseProvider: base, fetchImpl: wide.fetchImpl }), "BRIDGE_FEE_TOO_HIGH");
+    assert.equal(ew.worstFeeBps, 150); assert.equal(signer.signs, 0, "nothing signed"); assert.equal(wide.submits.length, 0);
     const nr = relayApi();
     const e2 = await rejects(B.returnToRobinhood({ signer, amount: 5_000_000n, baseProvider: base, fetchImpl: nr.fetchImpl, onSigned: () => { throw new Error("disk full"); } }), "NOT_RECORDED");
     assert.equal(e2.moved, false); assert.equal(nr.submits.length, 0, "the signature never left");
