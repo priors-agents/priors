@@ -147,9 +147,13 @@ GET https://priors.trade/api/agent-record?agent=<id>
 
 Every owner of the agent, from the ERC-8004 registry's `Transfer` logs: `owners` (`owner`, `from`, `to`, `kind`:
 `registered` or `changed hands`, `tx`), `ownerSince`, `changes`, and its loans told for all owners (`all`) and since the
-current owner took it (`withOwner`: `repaid`, `onTime`, `late`, `usdgRepaid`, `defaulted`). Shown, never scored: Priors
-Score v2 already counts an agent's record from its current owner's first loan. 503 until the index is built, 404 for an
-agent the pool does not know.
+current owner took it (`withOwner`: `repaid`, `onTime`, `late`, `usdgRepaid`, `defaulted`). Both count the loans on
+file, those of pools v1 and v2. `poolRepaid` is the pool's own count of repaid loans, and `carried` what it holds beyond
+`all.repaid`: a record an earlier pool carried over as a count, with no loans behind it (pool v1 carried 13 agents'
+records from the pool before it, 15 loans in all), 0 for every other agent. `loansRepaidByOwner` is the pool's count for
+an agent that never changed hands, else `withOwner.repaid`. Shown, never scored: Priors Score v2 already counts an
+agent's record from its current owner's first loan. 503 until the index is built, 404 for an agent the pool does not
+know.
 
 ## A badge for your page or README
 
