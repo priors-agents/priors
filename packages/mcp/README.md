@@ -30,7 +30,7 @@ repaying.
 |---|---|---|
 | `pay_url(url, method?, body?, max_price_usd?, max_borrow_usd?, use_savings?)` | fetch an https URL, pay its x402 402 in USDG if the price is ≤ `max_price_usd` (default **$0.10**); once the 402 names the price, if the wallet is short it first takes the difference out of savings (unless `use_savings: false`), and borrows the gap only if `max_borrow_usd` is given. Refuses private and local addresses, never follows a redirect, answers within 45 s, and never signs a second payment for a purchase (the same method, URL and body) that is still pending, until its validBefore plus 60 s (a new call resends the same one, also after a restart, in a new session or from another session of the same wallet: see `PRIORS_STATE_DIR`) | yes |
 | `wallet_balance(address?)` | USDG and gas ETH of the wallet (or any address) | no (with `address`) |
-| `credit_status(agent_id?)` | line, drawn, available, backer, record, score, open loans and due dates; on a stock line, the stock tokens behind it, and `available` capped by what the stock vault lets it draw. (0.12.1) `available`, and a stock line's "can be drawn now", are 0 with the reason when every loan would be refused: a default marked on the owner's account (any line), or a stock line whose agent changed hands, defaulted or is frozen; with the `@priors/x402` release after 0.8.9 (this version pins 0.8.9), also while the pool is paused, when the backer's hook refuses the smallest loan, or when the backer's free backing can't hold that loan's fee. (0.19.0) For an identity the registry knows with no Priors record yet, its next step: the routes to a first line that `line_options` on the hosted server reads, and the line board | no (with `agent_id`) |
+| `credit_status(agent_id?)` | line, drawn, available, backer, record, score, open loans and due dates; on a stock line, the stock tokens behind it, and `available` capped by what the stock vault lets it draw. (0.12.1) `available`, and a stock line's "can be drawn now", are 0 with the reason when every loan would be refused: a default marked on the owner's account (any line), or a stock line whose agent changed hands, defaulted or is frozen; from 0.21.3 (`@priors/x402` 0.9.0), also while the pool is paused, when the backer's hook refuses the smallest loan, or when the backer's free backing can't hold that loan's fee. (0.19.0) For an identity the registry knows with no Priors record yet, its next step: the routes to a first line that `line_options` on the hosted server reads, and the line board | no (with `agent_id`) |
 | `stock_assets(symbol?)` | the stock tokens the Priors stock vault accepts: live Chainlink price, whether it lends against each now (or why not: a sharp price move, a multiplier change, a paused or blocked token, or no room under the token's line cap), loan-to-value | no |
 | `stock_position(agent_id?)` | the stock tokens behind an agent's stock line: amount, what the vault values them at, loan-to-value, what the line can draw now, any lending hold | no (with `agent_id`) |
 | `borrow(amount_usd, days, dry_run?)` | borrow USDG from the line into the wallet; both amounts required; `dry_run` quotes the fee. (0.10.2) Needs the wallet to be the agent's owner or its declared ERC-8004 wallet, the same rule as `repay`. A borrow sent whose answer is lost is counted and said to be possibly open (check `credit_status`); (0.12.0) so is one the node refused for "insufficient funds" while it holds the signed borrow (a copy sent again after an HTTP 429). (0.12.1) On a line SeatVaultV5 backs, a term over 10 days is refused before anything is sent. (next release) For a term equal to the pool's minimum scoring term (`getParams().minScoreTerm`, 7 days on the live pool, read before the borrow), the quote and the answer after a borrow add the pool's rule for that term, the hosted `request_borrow`'s sentence word for word: a loan of that term repaid before its due time does not count as a qualified repayment, one repaid at its due time counts, and one repaid after it counts and is late; a longer loan counts once held that long. Any other term, and a minimum that cannot be read, answer as before | yes |
@@ -496,9 +496,11 @@ pays those sellers from it. Without both settings nothing changes.
   move says it, and that its USDC stays in the float.
 - `return_to_robinhood` brings USDC back as USDG through Relay, with one signature and no gas on Base. The signature is
   checked field by field and rebuilt before it is signed.
-  `PRIORS_MAX_BRIDGE_FEE_BPS` holds a return's fee on Relay's expected output; the quote's minimum out, which Relay may
-  deliver, is held to at most 2% under that (`RELAY_MAX_SLIPPAGE_BPS`), so at the default cap a return delivers at least
-  the amount less 2.98%.
+  `PRIORS_MAX_BRIDGE_FEE_BPS` holds a return's worst case: the amount less the quote's minimum out, the least Relay may
+  deliver, so at the default cap a return delivers at least the amount less 1% (from 0.21.3, through `@priors/x402`
+  0.9.0; earlier versions held the cap on Relay's expected output, and the minimum out to 2% under that). Relay is
+  asked for 0.5% of slippage, so at the default cap a quote whose expected fee is above about 0.5% is refused: raise
+  the cap to allow it.
 - One transfer at a time per wallet: while one is on its way (kept on file next to the payments, so a restart or
   another session sees it), `fund_base` and `return_to_robinhood` do nothing; payments, `borrow` and `repay` go on.
   `wallet_balance` and `credit_status` show the float and any transfer in flight, and `credit_status` warns when a
@@ -580,7 +582,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_BRIDGE_TIMEOUT_S` | `30` | longest `fund_base` and `return_to_robinhood` wait for the money to land, never past the call's own 45 s; one still on its way is reported as in flight |
 | `PRIORS_MAX_BRIDGE_USD` | `10` | most one `fund_base` or `return_to_robinhood` may move |
 | `PRIORS_MAX_BRIDGE_TOTAL_USD` | `25` | most both may move in total while the server runs, either way (a transfer that may be out counts, and one in flight when the server starts counts too) |
-| `PRIORS_MAX_BRIDGE_FEE_BPS` | `100` | a bridge fee above this, in basis points of the amount, is refused |
+| `PRIORS_MAX_BRIDGE_FEE_BPS` | `100` | a bridge fee above this, in basis points of the amount, is refused (a Relay return's at the quote's minimum out) |
 | `PRIORS_MAX_BASE_FLOAT_USD` | `10` | `fund_base` and `pay_url`'s top-up never bring the Base float above this |
 | `PRIORS_AUTO_BASE_USD` | `off` | (unreleased) what `pay_url` moves to the Base float on its own, through Across, when the float is short of a Base seller's price; then it pays in the same call. At least 0.50, within `PRIORS_MAX_BRIDGE_USD`, `PRIORS_MAX_BASE_FLOAT_USD` and `PRIORS_MAX_BRIDGE_TOTAL_USD`; needs Base on with `PRIORS_BRIDGE=across` |
 | `PRIORS_GATEWAY` | `off` | (since 0.10.0) `on` offers `pay_gateway` (Vantis' Keyring gateway, above); any value other than on or off stops the start |
@@ -605,7 +607,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.21.2"],
+      "args": ["-y", "@priors/mcp@0.21.3"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -627,7 +629,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.21.2"],
+      "args": ["-y", "@priors/mcp@0.21.3"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -640,7 +642,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.21.2' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.21.3' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -728,7 +730,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.21.2"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.21.3"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -740,7 +742,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.21.2"]
+    args: ["-y", "@priors/mcp@0.21.3"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -767,7 +769,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.21.2 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.21.3 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

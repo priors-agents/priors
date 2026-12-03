@@ -1,11 +1,60 @@
 # @priors/mcp changelog
 
-## Unreleased
+## 0.21.3 (2026-12-02)
 
-- **`credit_status` says "No new loans" while the pool is paused, when the backer's hook refuses, or when the
-  backer's free backing can't hold the fee**, through `@priors/x402`'s `creditStatus`: `available` 0.00 and the reason,
-  and a stock line's "can be drawn now" 0.00 with it. Not in 0.21.1 or 0.21.2: this package pins `@priors/x402` 0.8.9, and the fix
-  reaches it with the next `@priors/x402` release and the pin's move. No code change in this package.
+Security fixes (GHSA-f22v-prg2-mj7m, reported by @fatima328t; and through `@priors/x402` 0.9.0, GHSA-cg2f-284q-443c and
+GHSA-2x53-v9c7-8jwv, @Puteri910, GHSA-84fv-5c73-j59f, @Sumiii273, GHSA-7qwv-x4hh-vwhp, @Puteri910, GHSA-4w3w-xf27-mrrq,
+@Sumiii273, GHSA-xvcg-q929-mfmc, GHSA-g85j-vr7q-rrm8, GHSA-2c8c-2c8g-m536 and GHSA-38f8-9r6q-hjvg, @Endangdanngz); the
+second's id is added here when its advisory is published. The first two are in this package. The others come through
+`@priors/x402` 0.9.0, which this version pins (0.21.2 and earlier pin 0.8.9), with no code change in this package.
+
+- **A Base payment refused by the float recheck stays counted when it cannot be taken off the file** (a security fix;
+  0.21.1 and later are affected, with Base paying on and a state directory; GHSA-f22v-prg2-mj7m, reported by
+  @fatima328t). The recheck of a Base payment against the payments other sessions recorded before it (0.21.1) took a
+  refused payment off `outstanding-<wallet>.json` on a best effort only, and did not count it: when that write failed (a
+  state directory that could not be written at that moment), the payment stayed on file, signed and cashable, the answer
+  said none of the call's payment was out, and the next `pay_url` for the purchase sent it again with no session cap,
+  day limit or float check, so one purchase could be paid past `PRIORS_MAX_SPEND_USD` and `PRIORS_MAX_SPEND_DAY_USD`.
+  Its removal must now be written; when it cannot be, the payment is counted against both caps as signed, and the answer
+  says it stays on file until it expires. And a payment kept for a purchase that this server has not counted (signed by
+  another session, kept from before a restart, or left on file this way) is held to the session cap and the day's limit
+  before it is sent again, and counted then; a Base payment is sent again only while the float, less what is held for
+  the payments recorded before it, covers it. Otherwise nothing is sent. Two cases in `scripts/test-x402-base.mjs` (the
+  same process, and the next server of the wallet, in the report's order).
+- **`fund_base`, `pay_url`'s own move to Base (`PRIORS_AUTO_BASE_USD`) and `save` read what stays on Robinhood Chain
+  again right before the money moves** (a security fix, with two servers of one wallet; the move since 0.21.0). Each
+  read the USDG of payments signed there and not settled (and Autopay's next 24 hours) once, before the Across quote, a
+  loan or Autopay's read was awaited, so a payment another session of the wallet signed in that window was left without
+  the USDG it needs (7.00 left against a live 8.00). `fund_base` and the move read it again right before the deposit,
+  and send nothing when the move no longer leaves it; `save` reads the payments after Autopay's read. A move that has
+  not been sent yet is still not counted by another session's payment: what the second session signs in the instant
+  between that read and the deposit stays possible. Two cases in `scripts/test-x402-base.mjs` and one in
+  `scripts/test-packages.mjs` (two servers, the move or the save held at the point the report held it).
+- **`credit_status` says "No new loans" while the pool is paused, when the backer's hook refuses, or when the backer's
+  free backing can't hold the fee** (a security fix; every earlier version is affected; GHSA-cg2f-284q-443c and
+  GHSA-2x53-v9c7-8jwv, reported by @Puteri910; GHSA-84fv-5c73-j59f, @Sumiii273), through `@priors/x402`'s
+  `creditStatus`: `available` 0.00 and the reason, and a stock line's "can be drawn now" 0.00 with it.
+- **`return_to_robinhood` holds `PRIORS_MAX_BRIDGE_FEE_BPS` on the quote's minimum out** (a security fix; 0.7.0 and
+  later are affected, with Base on; GHSA-7qwv-x4hh-vwhp, reported by @Puteri910). The cap held on Relay's expected
+  output only, and the quote's minimum out, which Relay may deliver, could sit 2% under that: at the default 1% a return
+  could deliver the amount less 2.98%, on an authorization for the whole amount. A quote whose minimum out is past the
+  cap is now refused before anything is signed, and the README's words of 0.21.0 say what the cap holds. Relay is asked
+  for 0.5% of slippage, so at the default cap a quote whose expected fee is above about 0.5% is refused now: raise
+  `PRIORS_MAX_BRIDGE_FEE_BPS` to allow it.
+- **What Autopay keeps back counts what the owner plan pulls from the wallet** (a security fix; 0.5.0 and later are
+  affected, with Autopay on; GHSA-4w3w-xf27-mrrq, reported by @Sumiii273). `pay_url`, `fund_base` and `save` keep back
+  `@priors/x402`'s `autopayReserve`, which read the wallet plan only: for a loan whose owner is the wallet itself and
+  which AutoRepayV2's owner plan pays, nothing was kept back, and a payment could spend the USDG that pull needs. Both
+  plans count now.
+- **A repayment, an Autopay change or V5's step before a borrow whose answer was lost is named, with its transaction**
+  (a security fix; every earlier version is affected, `autopay_on` and `autopay_off` since 0.5.0; GHSA-xvcg-q929-mfmc,
+  GHSA-g85j-vr7q-rrm8, GHSA-2c8c-2c8g-m536, reported by @Endangdanngz). `repay`, `autopay_on`, `autopay_off` and a
+  borrow on a SeatVaultV5 line threw the transport's bare error when the answer of a transaction that may have mined was
+  lost; the error now names it (`REPAY_UNCONFIRMED`, `APPROVAL_UNCONFIRMED`, `AUTOPAY_UNCONFIRMED`,
+  `V5_REFRESH_UNCONFIRMED`, `V5_NOTE_UNCONFIRMED`) with its hash when known.
+- **The bridge follows no redirect** (a security fix; 0.7.0 and later are affected, with Base on; GHSA-38f8-9r6q-hjvg,
+  reported by @Endangdanngz). `fund_base`'s and `return_to_robinhood`'s requests to Across and Relay, Relay's submit
+  included, followed a 3xx off the pinned hosts; they don't now, and a 3xx is an error.
 
 ## 0.21.2 (2026-12-02)
 

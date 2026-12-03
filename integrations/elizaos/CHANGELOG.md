@@ -2,16 +2,18 @@
 
 ## 0.4.1
 
-Security fixes (the follow-ups to GHSA-5ffx-743f-prg3 and GHSA-936h-5gqm-mjxm, reported by @fleuriea); the ids of the
-others are added here when their advisories are published. 0.4.0 and earlier are affected and should be upgraded. Each
-is a spelling 0.4.0's plain-instruction rule read as a plain instruction; each now refuses with nothing sent.
+Security fixes (GHSA-65vj-5jm2-g33p, reported by @Franzbrauws; the follow-ups to GHSA-5ffx-743f-prg3 and
+GHSA-936h-5gqm-mjxm, reported by @fleuriea); the id of the other is added here when its advisory is published.
+0.4.0 and earlier are affected and should be upgraded. Each is a spelling 0.4.0's plain-instruction rule read as a plain
+instruction; each now refuses with nothing sent.
 
 - **A body between full-width braces**: the parser knew only ASCII braces, so a body written between `｛` and `｝`
   (U+FF5B, U+FF5D) was no body. Its words stayed in the message: a prompt's "up to 3" was read as the most to pay, its
   "borrow up to 5" as a borrow the message never named, and the payment went out as a GET with no body. A message
-  holding any character of the Halfwidth and Fullwidth Forms block (U+FF00 to U+FFEF) outside its JSON body now
-  refuses, as markup does, with nothing sent: full-width braces, quotes, digits and punctuation. So does "repay loan
-  5090０", which repaid loan 5090. A JSON body may still hold full-width text; nothing inside it is read.
+  holding any character of the Halfwidth and Fullwidth Forms block (U+FF00 to U+FFEF) outside its JSON body now refuses,
+  as markup does, with nothing sent: full-width braces, quotes, digits and punctuation. So does "repay loan 5090０",
+  which repaid loan 5090 (GHSA-65vj-5jm2-g33p, reported by @Franzbrauws). A JSON body may still hold full-width text;
+  nothing inside it is read.
 - **Apostrophes other than `'` and `’`** (GHSA-5ffx-743f-prg3, reported by @fleuriea): "don't borrow 5" written with
   another apostrophe (`´`, `ʼ`, `‘`, `′`, `‵`, `ʹ`, `ˈ`) was not read as a negation, so it borrowed 5. A character that
   looks like an apostrophe or a single quote, next to a letter, other than `'` (U+0027) and `’` (U+2019), now refuses
