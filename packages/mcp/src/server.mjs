@@ -189,8 +189,8 @@
 //   PRIORS_WORK_URL        with PRIORS_WORK on: the board (default https://priors.trade/api/work; https, or http for
 //                          localhost only, no credentials, query or fragment)
 // [/mcp-work]
-import { readFileSync, writeFileSync, mkdirSync, renameSync, statSync, rmSync, existsSync, realpathSync, lstatSync, readlinkSync, linkSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { readFileSync, writeFileSync, mkdirSync, renameSync, statSync, rmSync, existsSync, realpathSync, lstatSync, readlinkSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
@@ -208,6 +208,7 @@ import * as P from "./pt-usdg.mjs";
 // 0.8.0, for agents that run on their own and read untrusted text (posts on X, mail, web pages): the key from a file,
 // limits per UTC day that survive a restart, a list of hosts pay_url may pay, and the facts repay returns for a post.
 import { keyFromEnv, stateDirProblem } from "./key-file.mjs";
+import * as SL from "./state-lock.mjs";
 import { parsePayHosts, hostAllowed, hostKey, guardFetch } from "./pay-hosts.mjs";
 import { agentOf, dailyLedger, ledgerOwners } from "./daily.mjs";
 import { utcDay } from "./daily.mjs";
@@ -927,58 +928,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   // it leaves is written under the lock or not at all, and the payment is then not sent.
   // Waiting for it delays this call only (an async wait, never a blocking one): the server keeps answering meanwhile.
   // Inside one process the lock is held only across synchronous code, so two calls of this server never contend.
-  // The lock names its holder (this host, its pid, a random token), written as it is made, and only that holder removes
-  // it. No clock says a lock was abandoned (GHSA-wqww-vjpx-w8mq): its file time against this process's clock read a lock
-  // milliseconds old as one over 10 s old after a clock step (NTP, a resumed VM) or on a file server whose clock is
-  // behind, so a second server took it and wrote at the same time, one erasing the other's entry, and the first then
-  // removed the second's lock. A lock is taken over only when its holder is a process of this host no longer running,
-  // or once this process has seen that same lock for 10 s of its own monotonic clock, over its calls (a holder stopped
-  // that long, a pid reused, another host's lock, the empty lock of a server before this rule).
-  const lockHost = hostname();
-  let lockSeen = null; // the lock this process last found held, and when (performance.now()) it first found it
-  const running = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; } };
-  /** The lock at `path`: which one it is (its file and its token, never its time against a clock), and whether its
-   *  holder is a process of this host no longer running (in this process a lock never outlives a call). Throws if none. */
-  function lockAt(path) {
-    const st = statSync(path);
-    let h = null;
-    try { h = JSON.parse(readFileSync(path, "utf8")); } catch (_) { /* empty: being written, or an older server's */ }
-    const pid = Number(h?.pid);
-    return { id: `${st.dev}:${st.ino}:${st.mtimeMs}:${h?.token ?? ""}`, gone: h?.host === lockHost && Number.isSafeInteger(pid) && pid > 0 && (pid === process.pid || !running(pid)) };
-  }
-  /** Moves the lock `id` aside and removes it. If what moved is another lock by then (a server that took it over first
-   *  and made its own), it is put back, unless a third took the name meanwhile: as sdk/tx-record.mjs's lockKey. */
-  function takeOver(path, id) {
-    const aside = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.stale`;
-    try { renameSync(path, aside); } catch (e) { return e?.code === "ENOENT"; }
-    try { if (lockAt(aside).id !== id) linkSync(aside, path); } catch (_) { /* a third took the name */ }
-    rmSync(aside, { force: true });
-    return true;
-  }
-  /** `fn` under the lock. `must` (a payment's record before it leaves): never without it, throws instead. */
-  async function locked(fn, { must = false } = {}) {
-    const lock = `${stateFile}.lock`;
-    const token = randomBytes(12).toString("hex");
-    const start = performance.now();
-    let held = false, failed = null;
-    for (;;) {
-      try { writeFileSync(lock, JSON.stringify({ host: lockHost, pid: process.pid, token }), { flag: "wx", mode: 0o600 }); held = true; break; } catch (e) {
-        if (e?.code === "ENOENT") { try { mkdirSync(stateDir, { recursive: true, mode: 0o700 }); continue; } catch (m) { failed = m; break; } }
-        if (e?.code !== "EEXIST") { failed = e; break; }
-        let now;
-        try { now = lockAt(lock); } catch (_) { continue; } // released meanwhile
-        const t = performance.now();
-        if (lockSeen?.id !== now.id) lockSeen = { id: now.id, at: t };
-        if ((now.gone || t - lockSeen.at >= 10_000) && takeOver(lock, now.id)) continue;
-        if (t - start > 2000) break;
-        await new Promise((res) => setTimeout(res, 10));
-      }
-    }
-    if (!held && must) throw failed ?? Object.assign(new Error("another process of this wallet held the state file's lock for more than 2 s"), { code: "LOCK_HELD" });
-    try { return fn(); } finally {
-      if (held) { try { if (JSON.parse(readFileSync(lock, "utf8")).token === token) rmSync(lock, { force: true }); } catch (_) { /* gone, or not ours */ } }
-    }
-  }
+  // The lock (./state-lock.mjs) names its holder and is taken over only when that holder is gone (GHSA-wqww-vjpx-w8mq).
+  // The treasury's rule and what leaves the wallet while a payment is recorded take it too.
+  const locked = stateFile ? SL.stateLock(`${stateFile}.lock`, stateDir) : async (fn) => fn();
   /** Entries another server of this wallet wrote since: merged in before any decision to sign. */
   function refresh() { if (stateFile) for (const [k, e] of readState()) if (!outstanding.has(k)) outstanding.set(k, e); }
   // This process's own entries (record, recordSent): the only ones its memory may hold while the file lacks them that
@@ -986,7 +938,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   // (held as settling then) or never sent. baseCommitted's `before` counts only these beside the file.
   const mine = new Set();
   // The payments this process counted against the session and day caps (by purchase: the authorization's headers), so a
-  // payment kept for the purchase that this server never counted is held to the caps before it is sent again (GHSA-f22v).
+  // payment kept for the purchase that this server never counted is held to the caps before it is sent again.
   const counted = new Map();
   /** Kept on file before the payment leaves; a failure throws, and the payer then does not send it (own audit: a
    *  record silently lost made a restart or another session sign again). So does a lock another process holds past
@@ -994,7 +946,17 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
    *  entry goes after every entry on file, and every write keeps their order: the file's order is the order the
    *  sessions' payments were recorded in, under the lock, which baseStillFree checks a Base payment by. */
   async function record(key, e) {
+    // USDG another session is sending out of the wallet (a move to Base, save: decided, and checked
+    // against the payments recorded before it, startOutflow) counts as spent for a payment on Robinhood Chain: the balance
+    // is read first when one stands, and under the lock the payment must fit beside every one standing then, or it is not
+    // sent. The balance may already show a move that landed: counted twice then, the safe direction.
+    let balance = null;
+    if (stateFile && onRobinhood(e) && othersOut().length) { try { balance = BigInt((await credit.balances(wallet.address)).usdg); } catch (_) { balance = null; } }
     if (stateFile) await locked(() => {
+      if (onRobinhood(e)) {
+        const o = othersOut(), out = o.reduce((a, x) => a + x.amount, 0n);
+        if (o.length && (balance === null || e.price + out > balance)) throw Object.assign(new Error(`another session of this wallet is sending USDG out of it right now (${outflowWords(o)})`), { code: "OUTFLOW", outflows: o, out, balance, price: e.price });
+      }
       const m = readState(), cur = m.get(key); // readState keeps live entries only
       // GHSA-mvvh: another session's authorization for this purchase is still out: never overwrite it and
       // never send a second one (the payer drops this signature unsent, NOT_RECORDED); the next call resends that one.
@@ -1083,6 +1045,74 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     if (!bridgeFile) { if (sameFlight(flightMem, f)) flightMem = null; return; }
     try { await locked(() => { if (sameFlight(readFlight(), f)) writeFlight(null); }); } catch (_) { /* best effort */ }
   }
+  /** The transfer's record inside a step already under the lock (startOutflow), as recordFlight writes it. */
+  function recordFlightNow(f) {
+    if (!bridgeFile) { if (flightMem) throw new Error("a transfer is already in flight"); flightMem = f; return; }
+    if (readFlight()) throw Object.assign(new Error("another session of this wallet has a transfer in flight"), { code: "OTHER_SESSION" });
+    writeFlight(f);
+  }
+
+  // ---- USDG leaving the wallet while payments are recorded ------------------------------------------------------------
+  // fund_base, pay_url's own move to Base and save check what stays on Robinhood Chain (the payments signed there and not
+  // settled, Autopay's next 24 h, and what other sessions are sending out) and record what they send in one step under
+  // the state lock the payments are recorded under (outflow-<wallet>.json, owner-only): a payment recorded before that
+  // step is counted by it, and one on Robinhood Chain recorded while the outflow stands is not sent (record(), OUTFLOW).
+  // Within one process serial() already keeps a payment from running beside a move or a save. An outflow stands until its
+  // call ends, at most until its `until` (the call's time and the hold's), so a server that dies leaves none for long.
+  const outflowFile = wallet && stateDir ? join(stateDir, `outflow-${wallet.address.toLowerCase()}.json`) : null;
+  const outflowMine = randomBytes(6).toString("hex"); // this process's own outflows never refuse its own payments
+  function readOutflows() {
+    if (!outflowFile) return [];
+    let o;
+    try { o = JSON.parse(readFileSync(outflowFile, "utf8")); } catch (_) { return []; }
+    const nowS = Math.floor(Date.now() / 1000);
+    return Object.entries(o && typeof o === "object" && !Array.isArray(o) ? o : {})
+      .filter(([, v]) => v && DEC.test(String(v.amount)) && Number.isSafeInteger(v.until) && v.until >= nowS)
+      .map(([id, v]) => ({ id, kind: String(v.kind), amount: BigInt(v.amount), until: v.until, proc: String(v.proc) }));
+  }
+  function writeOutflows(list) {
+    if (!list.length) { rmSync(outflowFile, { force: true }); return; }
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const tmp = `${outflowFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    writeFileSync(tmp, JSON.stringify(Object.fromEntries(list.map((x) => [x.id, { kind: x.kind, amount: String(x.amount), until: x.until, proc: x.proc }]))), { mode: 0o600 });
+    renameSync(tmp, outflowFile);
+  }
+  const othersOut = () => readOutflows().filter((x) => x.proc !== outflowMine);
+  const outflowWords = (list) => [...new Set(list.map((x) => x.kind))].join(", ");
+  const outflowUntil = (deadline) => Math.ceil((deadline + HOLD_MAX_MS) / 1000);
+  /**
+   * The check and the record of `amount` leaving the wallet (`kind`: "a move to Base", "save"), in one step under the
+   * state lock. Against `pre.balance` (read before: signing a payment moves nothing; null when not read), what payments
+   * signed on Robinhood Chain and not settled hold (read now), Autopay's `pre.autopayKept` (read before) and what other
+   * sessions are sending out. `whenKept` (save): checked only when something is kept. `extra()` runs in the same step
+   * (the transfer's record). Throws KEEP_BACK with the figures, nothing recorded; returns the outflow, for endOutflow.
+   */
+  async function startOutflow({ kind, amount, pre, until, whenKept = false, extra }) {
+    const nowS = Math.floor(Date.now() / 1000);
+    let out = null;
+    await locked(() => {
+      refresh();
+      const signedOut = [...outstanding.values()].filter((v) => live(v, nowS) && onRobinhood(v)).reduce((a, v) => a + v.price, 0n);
+      const elsewhere = othersOut().reduce((a, x) => a + x.amount, 0n);
+      const k = { ...pre, signedOut, elsewhere, kept: signedOut + pre.autopayKept + elsewhere };
+      if (!(whenKept && k.kept === 0n)) {
+        if (pre.balance === null) throw keepBackShort({ ...k, unread: true });
+        if (amount + k.kept > pre.balance) throw keepBackShort(k);
+      }
+      if (extra) extra();
+      out = { id: randomBytes(6).toString("hex"), kind, amount, until, proc: outflowMine };
+      if (outflowFile) writeOutflows([...readOutflows(), out]);
+    }, { must: true });
+    return out;
+  }
+  /** Its call has ended: the outflow goes (best effort: it ends at its `until` anyway). */
+  async function endOutflow(out) {
+    if (!out || !outflowFile) return;
+    try { await locked(() => writeOutflows(readOutflows().filter((x) => x.id !== out.id))); } catch (_) { /* ends at its until */ }
+  }
+  /** What a KEEP_BACK refusal keeps, in words (`signedWords`: how the caller names signed payments). */
+  const keptWords = (k, signedWords) => [k.autopayKept > 0n ? `${usd(k.autopayKept)} for Autopay loans due in the next 24 hours` : null, k.signedOut > 0n ? `${usd(k.signedOut)} for ${signedWords}` : null, k.elsewhere > 0n ? `${usd(k.elsewhere)} that another session of this wallet is sending out` : null].filter(Boolean).join(" and ");
+
   const startFlight = baseOn ? readFlight() : null;
   if (startFlight) session.bridged += startFlight.amount; // what the previous process may have moved counts here too
 
@@ -1236,7 +1266,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       throw Object.assign(new Error("the Base float no longer covers this payment"), { code: "BASE_TAKEN", balance: float, reserve: held, price: e.price, kept, validBefore: e.validBefore });
     }
   }
-  /** GHSA-f22v-prg2-mj7m: a Base payment the recheck refused must leave the file. Taken off on a best effort only, one a
+  /** A Base payment the recheck refused must leave the file. Taken off on a best effort only, one a
    *  failed write left there stayed signed and cashable, uncounted, and the next call for the purchase sent it again with
    *  no cap, day or float check. Returns false once its removal is written; otherwise the write's error, the payment kept
    *  in memory as on file: onSigned then counts it as signed, and the next call checks the float and the caps first. */
@@ -1814,19 +1844,14 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
    * quoted first; the transfer's record written before the money can leave. Returns the lines to say; throws a ToolError
    * (fromTopUp) that says everything that was done.
    */
-  /** What stays on Robinhood Chain when USDG moves to Base, read now (GHSA-gxrj-gfjj-5qh6): fund_base and pay_url's own
-   *  top-up read it again right before the deposit (onDepositSending), as a payment another session of the wallet signs
-   *  while the quote, a loan or Across is awaited needs its USDG too. Autopay's read (up to 10 s) first, then the payments
-   *  signed there and not settled, then the balance: a payment settled in between is counted twice, never in neither. */
-  async function keepBackNow() {
+  /** What a move to Base checks again right before its deposit: Autopay's next 24 h and the
+   *  balance, read now; the payments and the other sessions' outflows are read under the lock (startOutflow), as a
+   *  payment another session of the wallet signs while the quote, a loan or Across is awaited needs its USDG too. */
+  async function keepBackPre() {
     const autopayKept = reserveOn ? await autopayReserve() : 0n;
-    const nowS = Math.floor(Date.now() / 1000);
-    refresh();
-    const signedOut = [...outstanding.values()].filter((v) => live(v, nowS) && onRobinhood(v)).reduce((a, v) => a + v.price, 0n);
-    const balance = (await credit.balances(wallet.address)).usdg;
-    return { autopayKept, signedOut, kept: signedOut + autopayKept, balance };
+    return { autopayKept, balance: (await credit.balances(wallet.address)).usdg };
   }
-  /** A refusal for that read (`k`), thrown from onDepositSending: fundBase then sends nothing (NOT_RECORDED, moved: false). */
+  /** A refusal of that check (`k`), thrown from onDepositSending: fundBase then sends nothing (NOT_RECORDED, moved: false). */
   const keepBackShort = (k) => Object.assign(new Error("what stays on Robinhood Chain no longer leaves room for the move"), { code: "KEEP_BACK", ...k });
 
   async function topUpBase({ e, deadline, count, target }) {
@@ -1864,17 +1889,18 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       const holds = `The wallet holds ${usd(balance)} on Robinhood Chain${why ? ` and keeps ${why}` : ""}: it is ${usd(gap)} short of moving ${usd(amount)} to Base for this payment.`;
       throw fail(`${short} ${holds} pay_url never borrows for a move to Base: top the float up with fund_base (it borrows on the Priors line only with max_borrow_usd: state the amount to the user and get their go-ahead first), or add USDG, then call pay_url again. Nothing was signed, paid, borrowed or moved.`);
     }
-    let rec = null, r;
+    let rec = null, r, out = null;
     try {
       r = await bridge.fundBase({ amount, maxFeeBps: maxBridgeFeeBps, timeoutMs: bridgeTimeoutMs, pollUntil: deadline - AUTO_BASE_PAY_MS,
-        // GHSA-gxrj: the keep-back read again right before the deposit (the read above came before the quote)
-        onDepositSending: async (t) => { const k = await keepBackNow(); if (amount + k.kept > k.balance) throw keepBackShort(k); rec = await recordFlight(t); },
+        // checked again right before the deposit (the read above came before the quote), and recorded with the
+        // transfer in the same step under the payments' lock (startOutflow)
+        onDepositSending: async (t) => { const pre = await keepBackPre(); out = await startOutflow({ kind: "a move to Base", amount, pre, until: outflowUntil(deadline), extra: () => recordFlightNow(t) }); rec = t; },
         onDepositSent: async (t) => { if (rec) { rec = { ...rec, hash: t.hash }; await updateFlight(rec); } } });
     } catch (x) {
       if (!rec || x?.moved === false) {
         if (rec) await clearFlight(rec);
         const kb = x?.code === "KEEP_BACK" ? x : x?.cause?.code === "KEEP_BACK" ? x.cause : null;
-        if (kb) { const k = kb, why = [k.autopayKept > 0n ? `${usd(k.autopayKept)} for Autopay loans due in the next 24 hours` : null, k.signedOut > 0n ? `${usd(k.signedOut)} for signed payments not settled` : null].filter(Boolean).join(" and "); throw fail(`${short} The wallet holds ${usd(k.balance)} on Robinhood Chain${why ? ` and keeps ${why}` : ""}: it is ${usd(amount + k.kept - k.balance)} short of moving ${usd(amount)} to Base for this payment (read again right before the deposit: another session of this wallet signed a payment meanwhile). Nothing was signed, paid, borrowed or moved: call pay_url again once that payment has settled, or top the float up with fund_base.`); }
+        if (kb) { const k = kb, why = keptWords(k, "signed payments not settled"); throw fail(`${short} The wallet holds ${usd(k.balance)} on Robinhood Chain${why ? ` and keeps ${why}` : ""}: it is ${usd(amount + k.kept - k.balance)} short of moving ${usd(amount)} to Base for this payment (read again right before the deposit: another session of this wallet signed a payment or is sending USDG out meanwhile). Nothing was signed, paid, borrowed or moved: call pay_url again once that has settled, or top the float up with fund_base.`); }
         if (otherSessionErr(x)) throw fail(`${short} Another session of this wallet has a transfer to or from Base in flight. Nothing was signed, paid, borrowed or moved: call pay_url again in a minute.`);
         throw fail(`${short} ${explain(x)}. Nothing was signed, paid, borrowed or moved to Base: the USDG is still in the wallet on Robinhood Chain.`);
       }
@@ -1882,7 +1908,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       // [base-audit] B3: the move was signed and sent, so never "Nothing was signed or paid"
       if (x?.code === "BRIDGE_REFUNDED") { await clearFlight(rec); throw fail(`${explain(x)}. The USDG is back in the wallet on Robinhood Chain. No payment to ${target} was signed or paid, and nothing was borrowed.`); }
       throw fail(`${explain(x)}. No payment to ${target} was signed or paid, and nothing was borrowed: once the USDC has landed on Base (wallet_balance shows it), call pay_url again and it pays from the float, without moving more. Until then fund_base and return_to_robinhood do nothing.`);
-    }
+    } finally { await endOutflow(out); }
     session.bridged += amount;
     await clearFlight(rec);
     return [`Moved ${usd(amount)} from Robinhood Chain to ${X.formatUsdg(r.outputAmount)} USDC on Base through Across (fee ${X.formatUsdg(r.fee)}), as the Base float was short of the price (PRIORS_AUTO_BASE_USD).`];
@@ -1931,7 +1957,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     let signedNetwork = null; // where: Robinhood Chain (USDG) or Base (USDC)
     if (prior) {
       // A payment for this purchase is already out and still cashable: send that same one, never a second.
-      // GHSA-f22v-prg2-mj7m: one this server did not count (another session's, one kept from before a restart, or one the
+      // One this server did not count (another session's, one kept from before a restart, or one the
       // Base recheck refused that a failed write left on file) is held to the session cap and the day's limit first, and
       // counted then; and a payment on Base is sent again only while the float, less what is held for the payments
       // recorded before it, covers it. Otherwise nothing is sent, and the payment stays on file until it expires.
@@ -1981,7 +2007,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         onSigned: async (s) => {
           const e = { paymentHeaders: s.paymentHeaders, validBefore: s.validBefore, price: s.price, payTo: s.requirement.payTo, borrowed: s.borrowed || 0n, loanId: s.loanId ?? null, network: s.network, asset: s.asset };
           await record(purchase, e);
-          // a payment the recheck refused whose removal could not be written is still out: counted as signed (GHSA-f22v)
+          // a payment the recheck refused whose removal could not be written is still out: counted as signed
           if (stateFile && s.network === X.BASE_USDC.network) {
             try { await baseStillFree(purchase, e, signer); } catch (x) { if (x?.kept) { add("spent", s.price); counted.set(purchase, JSON.stringify(e.paymentHeaders)); } throw x; }
           }
@@ -2040,8 +2066,10 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         }
         // [base-audit] B2: the retry after a move pays USDC on Base alone, and the seller's next 402 asked for something else
         if (e?.code === "BASE_RETRY_OTHER") throw new ToolError(`${target} asked for USDC on Base, and once the float was topped up for it, its next 402 asked for something other than USDC on Base: no payment was signed or paid.${loan}${note}`);
+        // another session is sending USDG out of the wallet (a move to Base, save): signed, never sent
+        if (e?.code === "NOT_RECORDED" && e.cause?.code === "OUTFLOW") { const c = e.cause; throw new ToolError(`Another session of this wallet is sending USDG out of it right now (${outflowWords(c.outflows)}: ${usd(c.out)}), and this payment counts it as spent: ${c.balance === null ? "the wallet's USDG could not be read to count it" : `the wallet holds ${usd(c.balance)} on Robinhood Chain, less than that and this payment's ${usd(c.price)} together`}. So the payment this call signed was not sent: no payment of this call is out, and nothing was paid. Call ${who} again once that has ended (in a minute).${loan}${note}`); }
         if (e?.code === "NOT_RECORDED" && e.cause?.code === "OTHER_SESSION") { outstanding.set(purchase, e.cause.prior); throw new ToolError(`Another session of this wallet signed a payment of ${money(e.cause.prior.price, e.cause.prior.network)} for this purchase a moment ago, and it may still settle until ${when(e.cause.prior.validBefore + X.SKEW_SECONDS)}. Nothing was sent from this call and no payment of its own is out: calling ${who} again resends that same payment, never a new one.${loan}${note}`); }
-        // GHSA-f22v: refused by the recheck, and its removal from the file could not be written: signed, never sent, and still out
+        // refused by the recheck, and its removal from the file could not be written: signed, never sent, and still out
         if (e?.code === "NOT_RECORDED" && (e.cause?.code === "BASE_TAKEN" || e.cause?.code === "BASE_UNREAD") && e.cause.kept) throw new ToolError(`${target} takes USDC on Base. The payment this call signed was not sent: ${e.cause.code === "BASE_TAKEN" ? `the wallet's Base float holds ${X.formatUsdg(e.cause.balance)} USDC, and ${X.formatUsdg(e.cause.reserve)} of it is held for payments on Base signed before it or not settled yet, leaving less than its price of ${X.formatUsdg(e.cause.price)} USDC` : `the Base float could not be read again to check it (${explain(e.cause)})`}. It could not be taken off PRIORS_STATE_DIR (${explain(e.cause.kept)}), so it stays on file until ${when(e.cause.validBefore + X.SKEW_SECONDS)}, counted against PRIORS_MAX_SPEND_USD and today's limit as signed: calling ${who} again for this purchase sends that same payment once the float covers it, never a new one. Nothing was paid. Fix that directory.${loan}${note}`);
         // a Base payment checked again once on file (baseStillFree): signed, taken off the file, never sent
         if (e?.code === "NOT_RECORDED" && e.cause?.code === "BASE_TAKEN") throw new ToolError(`${target} takes USDC on Base. The wallet's Base float holds ${X.formatUsdg(e.cause.balance)} USDC, and ${X.formatUsdg(e.cause.reserve)} of it is held for payments on Base signed before this one (another session of this wallet paid at the same moment) or not settled yet, leaving less than the price of ${X.formatUsdg(e.cause.price)} USDC. The payment this call signed was not sent: no payment of this call is out, and nothing was paid. wallet_balance shows the float once they settle; call ${who} again then (top the float up with fund_base first if it is still short).${loan}${note}`);
@@ -2560,26 +2588,27 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         borrowedHere = loan.borrowed;
         lines.push(`Borrowed ${usd(loan.borrowed)} from the Priors line for agent #${agentId}${loan.loanId !== null && loan.loanId !== undefined ? ` as loan #${loan.loanId}` : ""}${loan.dueAt ? `, due ${when(loan.dueAt)}` : ""}: repay it with the repay tool, in USDG on Robinhood Chain, before then.`);
       }
-      let rec = null, r;
+      let rec = null, r, out = null;
       try {
         r = await bridge.fundBase({ amount, maxFeeBps: maxBridgeFeeBps, timeoutMs: bridgeTimeoutMs, pollUntil: deadline - BRIDGE_MARGIN_MS,
-          // GHSA-gxrj: the keep-back read again; a balance read that does not show this call's loan yet (an RPC behind
-          // the borrow's receipt) counts it, as the balance read above plus the loan
-          onDepositSending: async (t) => { const k = await keepBackNow(), seen = balance + borrowedHere, bal = k.balance > seen ? k.balance : seen; if (amount + k.kept > bal) throw keepBackShort({ ...k, balance: bal }); rec = await recordFlight(t); },
+          // checked again right before the deposit and recorded with the transfer in the same step under the
+          // payments' lock (startOutflow); a balance read that does not show this call's loan yet (an RPC behind the
+          // borrow's receipt) counts it, as the balance read above plus the loan
+          onDepositSending: async (t) => { const pre = await keepBackPre(), seen = balance + borrowedHere; if (pre.balance < seen) pre.balance = seen; out = await startOutflow({ kind: "a move to Base", amount, pre, until: outflowUntil(deadline), extra: () => recordFlightNow(t) }); rec = t; },
           onDepositSent: async (t) => { if (rec) { rec = { ...rec, hash: t.hash }; await updateFlight(rec); } } });
       } catch (e) {
         const loanNote = lines.length ? ` ${lines.join(" ")}` : "";
         if (!rec || e?.moved === false) {
           if (rec) await clearFlight(rec);
           const kb = e?.code === "KEEP_BACK" ? e : e?.cause?.code === "KEEP_BACK" ? e.cause : null;
-          if (kb) { const k = kb, why = [k.autopayKept > 0n ? `${usd(k.autopayKept)} for Autopay loans due in the next 24 hours` : null, k.signedOut > 0n ? `${usd(k.signedOut)} for signed payments not settled yet` : null].filter(Boolean).join(" and "); throw new ToolError(`The wallet holds ${usd(k.balance)} on Robinhood Chain${why ? ` and keeps ${why}` : ""}: it is ${usd(amount + k.kept - k.balance)} short of moving ${usd(amount)} (read again right before the deposit: another session of this wallet signed a payment meanwhile). Nothing was moved to Base: the USDG stays in the wallet.${loanNote}`); }
+          if (kb) { const k = kb, why = keptWords(k, "signed payments not settled yet"); throw new ToolError(`The wallet holds ${usd(k.balance)} on Robinhood Chain${why ? ` and keeps ${why}` : ""}: it is ${usd(amount + k.kept - k.balance)} short of moving ${usd(amount)} (read again right before the deposit: another session of this wallet signed a payment or is sending USDG out meanwhile). Nothing was moved to Base: the USDG stays in the wallet.${loanNote}`); }
           if (otherSession(e)) throw new ToolError(`Another session of this wallet has a transfer to or from Base in flight. Nothing was sent: check wallet_balance in a minute.${loanNote}`);
           throw new ToolError(`${explain(e)}. Nothing was moved to Base.${loanNote}`);
         }
         session.bridged += amount; // it may have moved: counted, and its record holds every other transfer
         if (e?.code === "BRIDGE_REFUNDED") { await clearFlight(rec); throw new ToolError(`${explain(e)}. The USDG is back in the wallet on Robinhood Chain.${loanNote}`); }
         throw new ToolError(`${explain(e)}. ${stillOut("fund_base")}${loanNote}`);
-      }
+      } finally { await endOutflow(out); }
       session.bridged += amount;
       await clearFlight(rec);
       let after = "";
@@ -2729,24 +2758,27 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     // and what Autopay pulls for loans whose window opens in the next 24 h, as pay_url and fund_base keep it back: with
     // savings off in the plan, AutoRepay pulls the wallet's USDG only
     const autopayKept = reserveOn ? await autopayReserve() : 0n;
-    // The payments after Autopay's read (up to 10 s), right before the balance (GHSA-gxrj-gfjj-5qh6): read before it, a
+    // The payments after Autopay's read (up to 10 s), right before the balance: read before it, a
     // payment another session signed during that read was saved away from under it.
     refresh(); // another session's pending payments need their USDG too
     // only Robinhood Chain's: a payment signed on Base is paid from the Base float, not from this USDG
     const reserved = [...outstanding.values()].filter((v) => live(v, nowS) && onRobinhood(v)).reduce((a, v) => a + v.price, 0n);
-    if (reserved > 0n || autopayKept > 0n) {
-      const b = await credit.balances(wallet.address), kept = reserved + autopayKept, room = b.usdg > kept ? b.usdg - kept : 0n;
-      if (b.usdg < amount + kept) {
-        if (autopayKept === 0n) throw new ToolError(`${usd(reserved)} of the wallet's USDG is held for signed payments that have not settled yet; at most ${usd(room)} can be saved now.`);
-        const why = [`${usd(autopayKept)} for Autopay loans due in the next 24 hours`, reserved > 0n ? `${usd(reserved)} for signed payments not settled yet` : null].filter(Boolean).join(" and ");
-        throw new ToolError(`The wallet holds ${usd(b.usdg)} and keeps ${why}: at most ${usd(room)} can be saved now.`);
-      }
+    // The balance read when something is kept, then the check and save's record in one step under the
+    // payments' lock (startOutflow): a payment another session records after it is not sent until the save has ended
+    const balance = reserved > 0n || autopayKept > 0n || othersOut().length ? (await credit.balances(wallet.address)).usdg : null;
+    let out;
+    try { out = await startOutflow({ kind: "save", amount, pre: { autopayKept, balance }, until: outflowUntil(_deadline), whenKept: true }); } catch (e) {
+      if (e?.code !== "KEEP_BACK") throw new ToolError(`save could not take PRIORS_STATE_DIR's lock (${explain(e)}). Nothing was saved: call save again in a moment.`);
+      if (e.unread) throw new ToolError("Another session of this wallet signed a payment or started sending USDG out while save read what it keeps. Nothing was saved: call save again.");
+      const room = e.balance > e.kept ? e.balance - e.kept : 0n;
+      if (e.autopayKept === 0n && e.elsewhere === 0n) throw new ToolError(`${usd(e.signedOut)} of the wallet's USDG is held for signed payments that have not settled yet; at most ${usd(room)} can be saved now.`);
+      throw new ToolError(`The wallet holds ${usd(e.balance)} and keeps ${keptWords(e, "signed payments not settled yet")}: at most ${usd(room)} can be saved now.`);
     }
     let r;
     try { r = await credit.save(amount); } catch (e) {
       if (e?.code === "UNCONFIRMED") session.saved += amount; // it may have landed: counted, so a retry can't pass the cap
       throw e;
-    }
+    } finally { await endOutflow(out); }
     session.saved += r.amount;
     let after = "";
     try { const s = await credit.savingsOf(wallet.address); after = ` Now ${usd(s.saved)} saved, ${usd(s.wallet)} left in the wallet.`; } catch (_) { after = " (The balances could not be read just now: check the savings tool.)"; }
@@ -4729,7 +4761,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
 
   // ---- the stock tools (PRIORS_STOCKS=on and PRIORS_STOCKS_ELIGIBLE=yes; ./stock-tools.mjs) -------------------------
   const stockApi = stocksOn ? STK.registerStockTools({ tool, serial, needWallet, wallet, provider, credit, session, heldForPayments, withinTime, ToolError, dollars, stateDir, settings: stocks }) : null;
-  if (treasury && stockApi) TRS.registerTreasuryTools({ tool, serial, needWallet, provider, heldForPayments, ToolError, settings: treasury, trade: stockApi.trade });
+  if (treasury && stockApi) TRS.registerTreasuryTools({ tool, serial, needWallet, provider, heldForPayments, ToolError, settings: treasury, locked, trade: stockApi.trade });
 
   // ---- the strategy board's reads (PRIORS_STRATEGIES=on; ./strategy-tools.mjs): GETs only, nothing signed --------------
   if (STR) STR.registerStrategyTools({ tool, ToolError, fetchImpl, url: strategiesUrl, clean: (s, n) => unfenced(oneLine(s, n)) });

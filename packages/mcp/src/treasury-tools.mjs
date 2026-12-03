@@ -31,8 +31,9 @@
 //   PRIORS_TREASURY_MAX_TOTAL_USD the most a rule may move in all, and the treasury in a UTC month whatever the rules
 //                                 (default 200; 1 to 100,000)
 //   PRIORS_TREASURY_DUE_H         how soon a loan's due time makes treasury_tick sell for it (default 24; 1 to 72)
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { randomBytes } from "node:crypto";
 import { ethers } from "ethers";
 import { z } from "zod";
 import * as T from "./stock-trade.mjs";
@@ -149,7 +150,9 @@ const FEED = ["function latestRoundData() view returns (uint80 roundId, int256 a
  * provider, heldForPayments, ToolError, settings: TS, trade } (`trade`: ./stock-tools.mjs registerStockTools' return).
  */
 export function registerTreasuryTools(ctx) {
-  const { tool, serial, needWallet, provider, heldForPayments, ToolError, settings: TS, trade } = ctx;
+  const { tool, serial, needWallet, provider, heldForPayments, ToolError, settings: TS, trade, locked } = ctx;
+  // the state file's lock every server of the wallet takes (./state-lock.mjs): the rule's read-modify-writes run under it
+  if (typeof locked !== "function") throw new Error("registerTreasuryTools: ctx.locked (the state file's lock) is required");
   const fail = (t) => new ToolError(t);
   const tok = T.stockToken(TREASURY_SYMBOLS[0], "buy");
   const file = join(TS.dir, `agent-${TS.agentId}.json`);
@@ -157,6 +160,27 @@ export function registerTreasuryTools(ctx) {
   // else { raw (the file's own figures), rule (raw held to PRIORS_TREASURY_MAX_TRADE_USD and _TOTAL_USD), held (whether
   // that changed it), problem (why the file can't be used: then no rule) }
   const UNITS = /^[0-9]{1,30}$/;
+  // One file per charge, never one total rewritten by every server of the wallet. A rule's charges
+  // are the files of its own directory (a rule set again has another, so its total starts again), each named by the
+  // units it charged, this process and a random part, written under a temporary name of this process and renamed into
+  // place; what the rule moved is their sum. The check that a charge fits the rule and the charge itself run under the
+  // state lock (tallyFor), so two servers cannot both pass the rule's total; a charge given back is its file removed.
+  const CHARGE = /^([0-9]{1,30})-[0-9]+-[0-9a-f]+\.c$/;
+  const chargeDir = (raw) => join(TS.dir, `agent-${TS.agentId}.charges`, `${raw.setAt}-${raw.buffer}-${raw.perTrade}-${raw.total}`);
+  function chargesOf(raw) {
+    let names;
+    try { names = readdirSync(chargeDir(raw)); } catch (e) { if (e?.code === "ENOENT") return 0n; throw e; }
+    return names.reduce((sum, n) => { const m = CHARGE.exec(n); return m ? sum + BigInt(m[1]) : sum; }, 0n);
+  }
+  function writeCharge(raw, units) {
+    const dir = chargeDir(raw);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const name = `${units}-${process.pid}-${randomBytes(6).toString("hex")}.c`;
+    const tmp = join(dir, `.${name}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+    writeFileSync(tmp, JSON.stringify({ units: String(units), at: Math.floor(Date.now() / 1000) }), { mode: 0o600 });
+    renameSync(tmp, join(dir, name));
+    return join(dir, name);
+  }
   const readRule = () => {
     if (!existsSync(file)) return null;
     let j;
@@ -168,6 +192,12 @@ export function registerTreasuryTools(ctx) {
     if (!Number.isSafeInteger(j.setAt) || j.setAt <= 0) return { problem: "it has no time it was set" };
     const raw = { buffer: BigInt(j.buffer), perTrade: BigInt(j.perTrade), total: BigInt(j.total), used: BigInt(j.used), setAt: j.setAt };
     if (raw.perTrade < MIN_TRADE) return { problem: `its most a trade is under the stock zap's ${amt(MIN_TRADE)} USDG` };
+    if (raw.used > raw.total) return { problem: "it says it moved more than its total" };
+    // What the rule moved is its charges, one file each (chargesOf), over what the file says (the
+    // `used` an older version kept in it; 0 from this one)
+    let charged;
+    try { charged = chargesOf(raw); } catch (e) { return { problem: `its charges could not be read (${e?.code || e?.message || e})` }; }
+    raw.used += charged;
     if (raw.used > raw.total) return { problem: "it says it moved more than its total" };
     const rule = { ...raw, perTrade: raw.perTrade < TS.maxTrade ? raw.perTrade : TS.maxTrade, total: raw.total < TS.maxTotal ? raw.total : TS.maxTotal };
     return { raw, rule, held: rule.perTrade !== raw.perTrade || rule.total !== raw.total, problem: null };
@@ -192,37 +222,45 @@ export function registerTreasuryTools(ctx) {
     const charges = [];
     const same = (k) => !!k && !k.problem && ["buffer", "perTrade", "total"].every((f) => k.raw[f] === planned.raw[f]) && k.raw.setAt === planned.raw.setAt;
     return {
-      add(units) {
-        const now = readRule();
-        if (!same(now)) throw new T.StockTradeError("RULE", `stock ${side}: the treasury's rule changed while this pass ran (treasury_set), so nothing is traded on the one it read`);
-        let day;
-        try { day = monthLedger(signer).reserve(units, 0n); } catch (e) {
-          if (e?.code === "DAY_LIMIT") throw new T.StockTradeError("MONTH", `stock ${side}: this would bring what the treasury moved this UTC month to ${amt(e.used + e.want)} USDG, above the ${amt(e.cap)} this server allows (PRIORS_TREASURY_MAX_TOTAL_USD)`);
-          throw new T.StockTradeError("MONTH", `stock ${side}: what the treasury moved this month could not be kept in PRIORS_STATE_DIR (${e?.message || e}): fix that directory`);
-        }
-        // the rule's own count stops at its total (a sale's quote can come out a little above what the plan had left, and
-        // a rule that says it moved more than its total is refused as out of shape); the month counts every unit
-        const room = now.raw.total > now.raw.used ? now.raw.total - now.raw.used : 0n, added = units < room ? units : room;
-        try { writeRule({ ...now.raw, used: now.raw.used + added }); } catch (e) {
-          monthLedger(signer).settle(day, 0n, 0n);
-          throw new T.StockTradeError("RULE", `stock ${side}: the treasury's rule could not be written in PRIORS_STATE_DIR (${e?.message || e})`);
-        }
-        charges.push({ day, units, added });
+      // The rule read with its charges, the month reserved and this charge written as a file of its
+      // own, in one step under the state lock every server of the wallet takes, so two servers ticking at once cannot both
+      // pass the rule's total (before, one total rewritten by each erased the other's charge, and the rule then traded past
+      // it). Not taken within 2 s: nothing is charged, and nothing is traded.
+      async add(units) {
+        const under = async (fn) => { try { await locked(fn, { must: true }); } catch (e) { if (e instanceof T.StockTradeError) throw e; throw new T.StockTradeError("RULE", `stock ${side}: the treasury's rule could not be locked in PRIORS_STATE_DIR (${e?.message || e})`); } };
+        await under(() => {
+          const now = readRule();
+          if (!same(now)) throw new T.StockTradeError("RULE", `stock ${side}: the treasury's rule changed while this pass ran (treasury_set), so nothing is traded on the one it read`);
+          let day;
+          try { day = monthLedger(signer).reserve(units, 0n); } catch (e) {
+            if (e?.code === "DAY_LIMIT") throw new T.StockTradeError("MONTH", `stock ${side}: this would bring what the treasury moved this UTC month to ${amt(e.used + e.want)} USDG, above the ${amt(e.cap)} this server allows (PRIORS_TREASURY_MAX_TOTAL_USD)`);
+            throw new T.StockTradeError("MONTH", `stock ${side}: what the treasury moved this month could not be kept in PRIORS_STATE_DIR (${e?.message || e}): fix that directory`);
+          }
+          // the rule's own count stops at its total (a sale's quote can come out a little above what the plan had left, and
+          // a rule that says it moved more than its total is refused as out of shape); the month counts every unit
+          const room = now.raw.total > now.raw.used ? now.raw.total - now.raw.used : 0n, added = units < room ? units : room;
+          let file = null;
+          if (added > 0n) {
+            try { file = writeCharge(now.raw, added); } catch (e) {
+              monthLedger(signer).settle(day, 0n, 0n);
+              throw new T.StockTradeError("RULE", `stock ${side}: the treasury's charge could not be written in PRIORS_STATE_DIR (${e?.message || e})`);
+            }
+          }
+          charges.push({ day, units, added, file });
+        });
       },
-      settle(sent) {
+      // a charge given back is its own file removed: no total is rewritten (one that cannot be removed stays, the safe way)
+      async settle(sent) {
         for (const c of charges) monthLedger(signer).settle(c.day, sent ? c.units : 0n, 0n);
-        if (sent || !charges.length) return;
-        const now = readRule();
-        if (!same(now)) return; // a rule set since starts from what it says
-        const back = charges.reduce((x, c) => x + c.added, 0n);
-        writeRule({ ...now.raw, used: now.raw.used > back ? now.raw.used - back : 0n });
+        if (sent) return;
+        for (const c of charges) if (c.file) { try { unlinkSync(c.file); } catch (_) { /* stays charged */ } }
       },
     };
   }
   // [/treasury-audit]
   const writeRule = (r) => {
     mkdirSync(TS.dir, { recursive: true, mode: 0o700 });
-    const tmp = `${file}.tmp`;
+    const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`; // one per write, never shared
     writeFileSync(tmp, JSON.stringify({ v: 1, agentId: String(TS.agentId), token: tok.symbol, buffer: String(r.buffer), perTrade: String(r.perTrade), total: String(r.total), used: String(r.used), setAt: r.setAt }, null, 1), { mode: 0o600 });
     renameSync(tmp, file);
   };
@@ -301,7 +339,9 @@ export function registerTreasuryTools(ctx) {
     const r = { buffer: parse(a.buffer_usd, "buffer_usd"), perTrade: parse(a.per_trade_usd, "per_trade_usd"), total: parse(a.total_usd, "total_usd"), used: 0n, setAt: Math.floor(Date.now() / 1000) };
     if (r.perTrade < MIN_TRADE) throw fail(`treasury_set refused: per_trade_usd is at least ${amt(MIN_TRADE)} (the stock zap's smallest trade). ${NOTHING}`);
     if (r.perTrade > TS.maxTrade || r.total > TS.maxTotal) throw fail(`treasury_set refused: this server allows at most ${amt(TS.maxTrade)} a trade and ${amt(TS.maxTotal)} in all. ${NOTHING}`);
-    writeRule(r);
+    try { await locked(() => writeRule(r), { must: true }); } catch (e) { throw fail(`treasury_set refused: the rule could not be written in PRIORS_STATE_DIR (${e?.message || e}). ${NOTHING}`); } // under the state lock, as the pass's charges
+    // the rules before it are never read again: their charge files go (best effort; a new rule has its own directory)
+    try { const root = join(TS.dir, `agent-${TS.agentId}.charges`), mine = chargeDir(r).split("/").pop(); for (const d of readdirSync(root)) if (d !== mine) rmSync(join(root, d), { recursive: true, force: true }); } catch (_) { /* none yet */ }
     return { text: `${ruleText(r)} treasury_tick follows it from now.`, structured: { tool: "treasury_set", agentId: String(TS.agentId), rule: { buffer: String(r.buffer), perTrade: String(r.perTrade), total: String(r.total), used: "0" } } };
   }));
 

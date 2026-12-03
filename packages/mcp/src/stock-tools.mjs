@@ -151,21 +151,21 @@ export function registerStockTools(ctx) {
       r = await T.stockTrade(provider, {
         ...o, wallet: signer, waitTimeoutMs: Math.max(5_000, deadline - Date.now() - 3_000),
         // the plan passed every check: this server's limits, then nothing until it is signed
-        beforeSend: (p) => {
+        beforeSend: async (p) => {
           value = p.valueUsdg;
           if (session.stocks + value > S.totalCap) throw new T.StockTradeError("SESSION", `stock ${side}: this would bring what stock_buy and stock_sell traded while this server runs to ${amt(session.stocks + value)} USDG, above ${amt(S.totalCap)} (PRIORS_MAX_STOCK_TOTAL_USD)`);
           count("stocks", value); // until this call ends
           day = reserveDay(side);
-          if (tally) tally.add(value);
+          if (tally) await tally.add(value); // under the state lock (./treasury-tools.mjs)
         },
         // a sale planned again after its approval: held to the session's total at its new quote, and counted at it when
         // that is more (GHSA-c4xq-qmpq-6xmm; a buy's value is its amount, the same)
-        beforeSwap: (p) => {
+        beforeSwap: async (p) => {
           const v = p.valueUsdg;
           if (value === null || v <= value) return;
           if (session.stocks - value + v > S.totalCap) throw new T.StockTradeError("SESSION", `stock ${side}: this would bring what stock_buy and stock_sell traded while this server runs to ${amt(session.stocks - value + v)} USDG, above ${amt(S.totalCap)} (PRIORS_MAX_STOCK_TOTAL_USD)`);
           count("stocks", v - value);
-          if (tally) tally.add(v - value);
+          if (tally) await tally.add(v - value);
           value = v;
         },
         onSend: (h, _what, step) => { sent.push(h); if (step === "swap") swapSent = true; },
@@ -190,7 +190,7 @@ export function registerStockTools(ctx) {
       if (swapSent && value !== null) session.stocks += value;
       if (day) ledger.settle(day, side === "buy" && swapSent ? 1n : 0n, side === "sell" && swapSent ? 1n : 0n);
       // the treasury's charge: kept with the swap sent, else given back (one that can't be given back stays, the safe way)
-      if (tally) { try { tally.settle(swapSent); } catch (_) { /* stays charged */ } }
+      if (tally) { try { await tally.settle(swapSent); } catch (_) { /* stays charged */ } }
     }
     const swap = r.hashes[r.hashes.length - 1];
     const got = r.received ?? r.out;

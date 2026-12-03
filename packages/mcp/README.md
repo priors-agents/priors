@@ -115,6 +115,9 @@ A top-up is bounded by the call's own time. When time runs out it stops before s
 was already sent and has not confirmed, `pay_url` neither borrows nor signs, says so, and the next money call waits
 for that withdrawal. `save` keeps the USDG that signed, unsettled payments still need, and with Autopay on what loans
 whose window opens in the next 24 h will pull (`PRIORS_AUTOPAY_RESERVE`), as `pay_url` and `fund_base` do.
+(0.21.4) It reads the signed payments after Autopay's read and records the save with that check in one step under
+the state file's lock, and a payment on Robinhood Chain that another session signs while the save is being sent counts
+it as spent: it is sent only if it fits beside it.
 
 `PRIORS_SAVINGS_VAULT=off` stops `save` and the automatic top-ups, not the way out: `savings` and `unsave` keep working
 on the default vault. Pointing `PRIORS_SAVINGS_VAULT` at another vault means trusting that vault (the only check is a
@@ -450,6 +453,9 @@ A trade is charged to the rule, and to what the treasury moved this UTC month, o
 before anything is signed: a swap that was sent stays charged even when its receipt never comes (`TX_UNCONFIRMED`), and
 the charge comes back only when no swap was sent. A rule kept from before is held to the caps as they are now, and a
 rule file that isn't one this server wrote (a field out of shape, another agent's) is refused, never acted on.
+(0.21.4) Each charge is a file of its own in the state directory, written under a temporary name of its process and
+checked against the rule's total under the state file's lock, so two servers of one wallet never lose a charge or pass
+the rule's total.
 `treasury_set` runs one money call at a time, after the state directory's check, as the trades do.
 
 | Setting | Meaning | Default |
@@ -477,16 +483,19 @@ pays those sellers from it. Without both settings nothing changes.
   a fee above `PRIORS_MAX_BRIDGE_FEE_BPS`, keeps the float at most `PRIORS_MAX_BASE_FLOAT_USD`, and borrows the gap
   from the line only with `max_borrow_usd` covering that loan (the gap, or the pool's minimum loan if that is more; a
   short answer names the amount). That loan counts like any other, and is repaid in USDG on Robinhood Chain.
+  (0.21.4) Another session of the wallet is counted both ways: right before the deposit, what it keeps back is read
+  again and the move is recorded with it in one step under the state file's lock, and a payment on Robinhood Chain that
+  another session signs while the move is being sent counts the move as spent and is sent only if it fits beside it.
 - `pay_url` pays a USDC 402 on Base from the float, never from a loan; a float short of the price is refused before
   anything is signed, with a pointer to `fund_base`. USDC that a return to Robinhood Chain still in flight may pull is
   not counted as free, nor (since 0.14.0) USDC that payments signed on Base may still pull, a paid one until USDC shows
   its settlement. That hold is kept on file next to the payments (unreleased: until now in the paying process's memory
   only), so another session of the wallet and a restarted server count it too, in `pay_url`, `fund_base` and
-  `return_to_robinhood`. (unreleased) Sessions paying on Base at the same moment are held to one order: each Base
+  `return_to_robinhood`. (0.21.1) Sessions paying on Base at the same moment are held to one order: each Base
   payment is checked again once it is on file, against those recorded before it, and one the float no longer covers is
   not sent (the answer says nothing was paid; at the float's edge a payment it could have held may be refused, and can
   be made again). A seller that takes both is paid in USDG.
-- (unreleased) **One call:** with `PRIORS_AUTO_BASE_USD` set, `pay_url` tops the float up itself when it is short of a
+- (0.21.0) **One call:** with `PRIORS_AUTO_BASE_USD` set, `pay_url` tops the float up itself when it is short of a
   Base seller's price: it moves that amount (less if `PRIORS_MAX_BASE_FLOAT_USD` leaves less room) through Across by
   `fund_base`'s own path, waits for it to land, and pays in the same call. It never borrows for the move: it moves the
   wallet's own USDG, and a wallet short of it is pointed to `fund_base` (which borrows only with `max_borrow_usd`).
@@ -584,7 +593,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_MAX_BRIDGE_TOTAL_USD` | `25` | most both may move in total while the server runs, either way (a transfer that may be out counts, and one in flight when the server starts counts too) |
 | `PRIORS_MAX_BRIDGE_FEE_BPS` | `100` | a bridge fee above this, in basis points of the amount, is refused (a Relay return's at the quote's minimum out) |
 | `PRIORS_MAX_BASE_FLOAT_USD` | `10` | `fund_base` and `pay_url`'s top-up never bring the Base float above this |
-| `PRIORS_AUTO_BASE_USD` | `off` | (unreleased) what `pay_url` moves to the Base float on its own, through Across, when the float is short of a Base seller's price; then it pays in the same call. At least 0.50, within `PRIORS_MAX_BRIDGE_USD`, `PRIORS_MAX_BASE_FLOAT_USD` and `PRIORS_MAX_BRIDGE_TOTAL_USD`; needs Base on with `PRIORS_BRIDGE=across` |
+| `PRIORS_AUTO_BASE_USD` | `off` | (0.21.0) what `pay_url` moves to the Base float on its own, through Across, when the float is short of a Base seller's price; then it pays in the same call. At least 0.50, within `PRIORS_MAX_BRIDGE_USD`, `PRIORS_MAX_BASE_FLOAT_USD` and `PRIORS_MAX_BRIDGE_TOTAL_USD`; needs Base on with `PRIORS_BRIDGE=across` |
 | `PRIORS_GATEWAY` | `off` | (since 0.10.0) `on` offers `pay_gateway` (Vantis' Keyring gateway, above); any value other than on or off stops the start |
 | `PRIORS_GATEWAY_PAYTO` | not pinned | (since 0.10.0) the only address Keyring's 402 may ask to be paid: Keyring's own, as a first live call reads it |
 | `PRIORS_GATEWAY_MAX_FEE_BPS` | `1000` | (since 0.10.0) most Keyring's quote may be over the seller's own listed price, in basis points (10%) |
@@ -607,7 +616,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.21.3"],
+      "args": ["-y", "@priors/mcp@0.21.4"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -629,7 +638,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.21.3"],
+      "args": ["-y", "@priors/mcp@0.21.4"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -642,7 +651,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.21.3' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.21.4' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -730,7 +739,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.21.3"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.21.4"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -742,7 +751,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.21.3"]
+    args: ["-y", "@priors/mcp@0.21.4"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -769,7 +778,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.21.3 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.21.4 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

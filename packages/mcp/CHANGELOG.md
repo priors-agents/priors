@@ -1,12 +1,43 @@
 # @priors/mcp changelog
 
+## 0.21.4 (2026-12-03)
+
+Security fixes (GHSA-gxrj-gfjj-5qh6 and GHSA-cc7h-2xqc-65v9, reported by @fleuriea). Both are in this package; it still
+pins `@priors/x402` 0.9.0.
+
+- **A payment another session of the wallet signs counts a move or a save in progress** (a security fix; every earlier
+  version is affected, with two servers of one wallet on one `PRIORS_STATE_DIR`; GHSA-gxrj-gfjj-5qh6, reported by
+  @fleuriea). 0.21.3 read what stays on Robinhood Chain again right before `fund_base`, `pay_url`'s own move to Base
+  (`PRIORS_AUTO_BASE_USD`) or `save` moved the money, but left one window open: a payment another session signed between
+  that check and the deposit did not count the move or the save, and could be left without the USDG it needs. Each move
+  and each save is now checked and recorded in one step, under the state file's lock that payments are recorded under
+  (`outflow-<wallet>.json`), against the payments signed and not settled, Autopay's next 24 hours and what other
+  sessions are sending out; and a payment on Robinhood Chain recorded while another session's move or save is being sent
+  counts it as spent: it is sent only if the wallet holds it and that payment together, and otherwise the answer says
+  nothing of it was sent. A move or a save stands until its call ends (at most the call's time and the hold's). Two
+  cases in `scripts/test-x402-base.mjs` (`fund_base` and the move) and one in `scripts/test-packages.mjs` (`save`), two
+  servers on one state directory: a payment signed after the check and before the deposit is not sent unless it fits
+  beside the move or the save.
+- **`PRIORS_TREASURY` holds a rule's total across servers of one wallet** (a security fix; 0.21.0 and later are
+  affected, with `PRIORS_TREASURY` on and two servers of one wallet on one `PRIORS_STATE_DIR`; GHSA-cc7h-2xqc-65v9,
+  reported by @fleuriea). The rule's own total was one number in `treasury/agent-<id>.json`, read, increased and written
+  back by every pass through a temporary file of one fixed name, so two servers ticking at once lost charges (the rule
+  then traded past its total; the month's `PRIORS_TREASURY_MAX_TOTAL_USD` held) and refused trades whose checks had
+  passed (the shared temporary file gone under the other's rename). Each charge is now its own file in the rule's
+  directory, written under a temporary name of its process and renamed into place, and what the rule moved is their sum;
+  the check that a charge fits the rule's total and the charge itself run under the state file's lock, so two servers
+  cannot both pass it, and a charge given back is its file removed. `treasury_set` writes the rule under the same lock,
+  through a temporary name of its process. A rule kept by an earlier version keeps its `used` and counts on from it. One
+  case in `scripts/test-treasury-rule.mjs`: two processes, 150 passes each, every charge counted and none refused.
+
 ## 0.21.3 (2026-12-02)
 
 Security fixes (GHSA-f22v-prg2-mj7m, reported by @fatima328t; and through `@priors/x402` 0.9.0, GHSA-cg2f-284q-443c and
 GHSA-2x53-v9c7-8jwv, @Puteri910, GHSA-84fv-5c73-j59f, @Sumiii273, GHSA-7qwv-x4hh-vwhp, @Puteri910, GHSA-4w3w-xf27-mrrq,
 @Sumiii273, GHSA-xvcg-q929-mfmc, GHSA-g85j-vr7q-rrm8, GHSA-2c8c-2c8g-m536 and GHSA-38f8-9r6q-hjvg, @Endangdanngz); the
-second's id is added here when its advisory is published. The first two are in this package. The others come through
-`@priors/x402` 0.9.0, which this version pins (0.21.2 and earlier pin 0.8.9), with no code change in this package.
+second is GHSA-gxrj-gfjj-5qh6, reported by @fleuriea, whose fix 0.21.4 completes. The first two are in this package. The
+others come through `@priors/x402` 0.9.0, which this version pins (0.21.2 and earlier pin 0.8.9), with no code change in
+this package.
 
 - **A Base payment refused by the float recheck stays counted when it cannot be taken off the file** (a security fix;
   0.21.1 and later are affected, with Base paying on and a state directory; GHSA-f22v-prg2-mj7m, reported by
@@ -22,14 +53,15 @@ second's id is added here when its advisory is published. The first two are in t
   the payments recorded before it, covers it. Otherwise nothing is sent. Two cases in `scripts/test-x402-base.mjs` (the
   same process, and the next server of the wallet, in the report's order).
 - **`fund_base`, `pay_url`'s own move to Base (`PRIORS_AUTO_BASE_USD`) and `save` read what stays on Robinhood Chain
-  again right before the money moves** (a security fix, with two servers of one wallet; the move since 0.21.0). Each
-  read the USDG of payments signed there and not settled (and Autopay's next 24 hours) once, before the Across quote, a
-  loan or Autopay's read was awaited, so a payment another session of the wallet signed in that window was left without
-  the USDG it needs (7.00 left against a live 8.00). `fund_base` and the move read it again right before the deposit,
-  and send nothing when the move no longer leaves it; `save` reads the payments after Autopay's read. A move that has
-  not been sent yet is still not counted by another session's payment: what the second session signs in the instant
-  between that read and the deposit stays possible. Two cases in `scripts/test-x402-base.mjs` and one in
-  `scripts/test-packages.mjs` (two servers, the move or the save held at the point the report held it).
+  again right before the money moves** (a security fix, with two servers of one wallet; the move since 0.21.0;
+  GHSA-gxrj-gfjj-5qh6, reported by @fleuriea, completed in 0.21.4). Each read the USDG of payments signed there and not
+  settled (and Autopay's next 24 hours) once, before the Across quote, a loan or Autopay's read was awaited, so a
+  payment another session of the wallet signed in that window was left without the USDG it needs (7.00 left against a
+  live 8.00). `fund_base` and the move read it again right before the deposit, and send nothing when the move no longer
+  leaves it; `save` reads the payments after Autopay's read. A move that has not been sent yet is still not counted by
+  another session's payment: what the second session signs in the instant between that read and the deposit stays
+  possible. Two cases in `scripts/test-x402-base.mjs` and one in `scripts/test-packages.mjs` (two servers, the move or
+  the save held at the point the report held it).
 - **`credit_status` says "No new loans" while the pool is paused, when the backer's hook refuses, or when the backer's
   free backing can't hold the fee** (a security fix; every earlier version is affected; GHSA-cg2f-284q-443c and
   GHSA-2x53-v9c7-8jwv, reported by @Puteri910; GHSA-84fv-5c73-j59f, @Sumiii273), through `@priors/x402`'s
@@ -58,22 +90,22 @@ second's id is added here when its advisory is published. The first two are in t
 
 ## 0.21.2 (2026-12-02)
 
-Security fixes; the advisory ids are added here when the advisories are published.
+Security fixes (GHSA-wgj8-49x9-3g4v's borrow half, reported by @Puteri910).
 
 - **`PRIORS_MAX_BORROW_DAY_USD` counts the loans another client of the agent took today** (a security fix; 0.8.0 and
-  later are affected, with `PRIORS_MAX_BORROW_DAY_USD` set). The day's borrow limit counted only what the
-  `@priors/mcp` servers sharing `PRIORS_STATE_DIR` borrowed, so a borrow through another client of the agent (AgentKit,
-  or a server with its own state directory) was not counted: with a limit of 25 a day, AgentKit could borrow 25 in the
-  morning and this server lend 25 more in the afternoon. Right before a borrow is sent (`borrow`; `pay_url` and
-  `pay_gateway`, with `max_borrow_usd` or auto-borrow; `fund_base`'s `max_borrow_usd`; `line_key_spend`), the agent's
-  loans issued since 00:00 UTC are now read from the pool (`loansOf`, then `getLoan` from the newest back, as AgentKit's
-  `perDay` reads them), and the day's borrowed total is at least what the pool lent the agent that day, whichever
-  client took it, plus what the day's files hold that the pool does not show yet (a call still in flight, a borrow
-  whose answer was lost); a loan both on file and on the pool counts once (the call that took it files its id beside
-  its entry). Over the limit nothing is borrowed, and the answer gives the pool's figure; when those loans can't be
-  read, nothing is borrowed and the answer says why, never counting them as none. Payments made through another client
-  are still not counted: the pool keeps no record of them. Four cases in `scripts/test-mcp-080.mjs`, and one each in
-  `scripts/test-mcp-auto-borrow.mjs`, `scripts/test-x402-base.mjs`, `scripts/test-mcp-line-key.mjs` and
+  later are affected, with `PRIORS_MAX_BORROW_DAY_USD` set; GHSA-wgj8-49x9-3g4v, reported by @Puteri910). The day's
+  borrow limit counted only what the `@priors/mcp` servers sharing `PRIORS_STATE_DIR` borrowed, so a borrow through
+  another client of the agent (AgentKit, or a server with its own state directory) was not counted: with a limit of 25 a
+  day, AgentKit could borrow 25 in the morning and this server lend 25 more in the afternoon. Right before a borrow is
+  sent (`borrow`; `pay_url` and `pay_gateway`, with `max_borrow_usd` or auto-borrow; `fund_base`'s `max_borrow_usd`;
+  `line_key_spend`), the agent's loans issued since 00:00 UTC are now read from the pool (`loansOf`, then `getLoan` from
+  the newest back, as AgentKit's `perDay` reads them), and the day's borrowed total is at least what the pool lent the
+  agent that day, whichever client took it, plus what the day's files hold that the pool does not show yet (a call still
+  in flight, a borrow whose answer was lost); a loan both on file and on the pool counts once (the call that took it
+  files its id beside its entry). Over the limit nothing is borrowed, and the answer gives the pool's figure; when those
+  loans can't be read, nothing is borrowed and the answer says why, never counting them as none. Payments made through
+  another client are still not counted: the pool keeps no record of them. Four cases in `scripts/test-mcp-080.mjs`, and
+  one each in `scripts/test-mcp-auto-borrow.mjs`, `scripts/test-x402-base.mjs`, `scripts/test-mcp-line-key.mjs` and
   `scripts/test-x402-send-retried.mjs` (the server's own read of the pool, over a stand-in node).
 
 ## 0.21.1 (2026-12-01)
