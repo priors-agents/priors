@@ -4,7 +4,7 @@
 In this repo: the scoring engine (`sdk/score-v2.mjs`), its inputs (`sdk/score-v2-inputs.mjs`), the weights
 (`sdk/score-weights.v2.json`; 2.0.1 in `sdk/score-weights.v2.0.1.json`, 2.0.2 in `sdk/score-weights.v2.0.2.json`,
 2.0.3 in `sdk/score-weights.v2.0.3.json`, 2.0.4 in `sdk/score-weights.v2.0.4.json`, 2.0.5 in
-`sdk/score-weights.v2.0.5.json`), x402 income read from the chain
+`sdk/score-weights.v2.0.5.json`, 2.0.7 in `sdk/score-weights.v2.0.7.json`), x402 income read from the chain
 (`sdk/x402-income.mjs`) and the tests
 (`scripts/test-score-v2.mjs`, `scripts/test-x402-income.mjs`, `scripts/test-stocks.mjs`,
 `scripts/test-score-v2-priors-stake.mjs`, `scripts/test-score-v2-late-window.mjs`). Priors' clusters list is not
@@ -250,6 +250,75 @@ one of them a record. Under 2.0.5 a lease adds to no record:
   scores are those of the version in force and only the line verdicts read the leases; with the leases not all read,
   they are left out. So what a lease brought counts in no published score, from the first one in force.
 
+## Income on Base (2.0.7)
+
+*Built 2026-11-23: weights `2.0.7` (`sdk/score-weights.v2.0.7.json`, `baseIncome`), an index of the x402 payments on
+Base, the rules that count them, Priors' publisher's read of Base, and tests, each rule a case that fails without it.
+Published on the dev log (priors.trade/updates) on 2026-12-03, at the owner's go; the default from 2026-12-11 00:00
+UTC, 8 days after that date ("Changing it"). 2.0.7 is 2.0.5 plus income on Base. Only its weights
+are in this repo: the Base index and the rules that apply them are not, so a score with payments on Base can't be
+recomputed from this repo alone (the engine here knows 2.0.0 to 2.0.5; with no payment on Base, 2.0.7 scores every
+agent as 2.0.5 does, but the version). Measured on 2026-10-02: none of the 156 agents then had an x402 payment on Base
+in 30 days. Measured again on 2026-11-23 over the 3 days to 21:04 UTC (Base blocks 60,091,416 to 61,387,415): 2 of 524
+agents (571 owner and declared wallets) were paid in USDC on Base, 2 payments (EIP-3009) of 0.011 USDC in all, each
+payer under the 1 USDG floor. So on its first day it moves the scores of the agents that sell on Base, and of no other.*
+
+Many x402 sellers are paid in USDC on Base. Under 2.0.7 those sales count toward an agent's record as sales in USDG on
+Robinhood Chain do:
+
+- **What counts.** An x402 payment in Circle's USDC on Base (`0x8335…2913`, "USD Coin" version "2"): an EIP-3009
+  `transferWithAuthorization` (USDC's `AuthorizationUsed(payer, nonce)` right before its `Transfer(payer, payTo,
+  amount)`), or a Permit2 settle (the `Transfer`, then the x402 proxy's `Settled()` or `SettledWithPermit()` right after
+  it, from `0x402085…0001` or `0x4020A4…0002`, the same proxies as on Robinhood Chain). A plain transfer, a swap or a
+  bridge is no payment, never income and never a receipt.
+- **Whose income.** A payment counts for the agents that declared the paid wallet as their payment wallet in the
+  ERC-8004 registry on Robinhood Chain, as on Robinhood Chain, when that wallet is an externally owned account on both
+  chains (no code, or only an EIP-7702 delegation designator): one key holds such an address on every chain, so it is
+  provably the agent's side on Base too. A contract wallet is never read on Base, as the same address there can be
+  someone else's. Each wallet's kind is read once on both chains (`eth_getCode`); one not read yet holds the Base index
+  incomplete. The wallet an agent declared at a sale on Priors' market (2.0.4's carried wallet) is not read on Base.
+- **The same payers.** A payer is one payer across both chains: its payments on both add up to one 1 USDG floor, one
+  20 USDG cap, one breadth slot (5 points), and its weight is its own record, as for any payer. The agent's cluster pays
+  itself on Base as on Robinhood Chain (never income), and the income-only side of Priors' clusters list ("Clusters")
+  and renting's rule apply to a payment on Base as to any other.
+- **Netted on both chains.** What the agent's side sent a payer is netted out of that payer's payments on both chains,
+  added up: USDG on Robinhood Chain over the whole chain (as for every payer; the Base index reads it for the payers on
+  Base the Robinhood Chain index does not read, and a transfer both read is kept once), and USDC on Base from at least
+  90 days (`baseIncome.nettingDays`) before the payments the index keeps to now. A payer counts once its netting is read
+  on both: until then its payments, on both chains, wait.
+- **Netted one hop out** (the owner's choice of 2026-11-26, before the notice). For a payer on Base, what the agent's
+  side sent, within that netting window, to a wallet whose USDC reached the payer on Base before its last payment there
+  is netted out of the payer's payments as if sent to the payer itself, up to what that wallet sent the payer. So money
+  sent back to the payer through one other wallet nets as money sent back straight does. The index reads what the side
+  sent anyone on Base by sender, and each payer's funders from the transfers to it the netting reads anyway; no receipt.
+- **A payer's history** (the same choice). A payer whose first USDC on Base (a transfer of 1 USDC or more: dust and
+  zero-value transfers, which anyone can send, do not count) reached it within 7 days (`baseIncome.freshPayer.
+  fundedWithinDays`) before its first payment on Base counts at a quarter (`freshPayer.weightOfUnknown`) of an unknown
+  payer's weight, whatever its record, and takes no breadth slot (so it is no distinct payer for rung 4 either). It
+  weighs so on both chains, being one payer. A payer funded longer before, or before the index's window, counts as any
+  payer. Until its first funding's time is read, its payments wait.
+- **No loan bonus from Base.** A loan is repaid on Robinhood Chain, and only what the agent was paid there funds its
+  repaid-from-income bonus: a payment on Base never does.
+- **Unchanged.** Every number of 2.0.5. With no payment on Base, 2.0.7 scores every agent as 2.0.5 does, but the
+  version. Under every other version the Base items are left out of the inputs before anything else is read, so no
+  score of theirs changes whatever a caller passes.
+- **What is read.** Nothing of Base while no version that counts it is in force or scheduled. From the moment 2.0.7 is
+  scheduled (at the go), each step reads Base after the income index: every declared wallet's kind, the payments of the
+  last 37 days (that day and the netting's 90 days are found by the blocks' own times, once a day, as Base's block time
+  changed: 2 s a block, then 0.2 s by 2026-11, so a block count is never a time), the netting on Base and the USDG
+  netting on Robinhood Chain for the payers on Base. Ahead it never holds the scores, so the index is caught up on the
+  instant; in force, scores are held until it is complete, and with no Base node to read they are held. The published
+  `index.base` says how it was read.
+- **One busy window holds nothing but its own wallets.** Base is read only from a node that says it is chain 8453
+  (`eth_chainId`, once a step: another chain is refused), and up to its `safe` block, never the unsafe head. Payments
+  are found from logs alone, a few queries a window whatever it holds: the USDC transfers to the wallets (those of no
+  value dropped), the `AuthorizationUsed` of their senders and the two proxies' settles in their blocks, paired in
+  memory, with no transaction receipt read; a payment's time is the one Base's nodes give with each log. A window the
+  node refuses as too large is asked again narrower, down to one block and one address, and what it still refuses waits
+  on its own: its wallets' (or, for the netting, its payers') income waits, and the index goes on and is complete
+  without it. A run that reads no window narrows the next one's. The day's two block searches by time never hold the
+  index: yesterday's blocks serve until today's are found, a search cut short going on in the next run.
+
 ## How x402 income is read
 
 An x402 `exact` payment in USDG is an EIP-3009 `transferWithAuthorization`: the payer signs, a facilitator submits,
@@ -360,8 +429,8 @@ When a v2 result is not available, each of them answers without it (`v2: null`) 
 - **Pinned outputs.** Every published score names its version; apps can pin a version. The engine computes with
   the version it is given (`weightsFor` in `sdk/score-v2.mjs`: 2.0.0, 2.0.1, 2.0.2, 2.0.3, 2.0.4 or 2.0.5; 2.0.0 when
   none is given). Priors' published scores use 2.0.1, 2.0.3 from 2026-11-02 00:00 UTC (in place of 2.0.2 from
-  2026-11-01), 2.0.4 from 2026-11-05 00:00 UTC, and 2.0.5 from 2026-11-10 00:00 UTC: a score's version follows from its
-  own timestamp.
+  2026-11-01), 2.0.4 from 2026-11-05 00:00 UTC, 2.0.5 from 2026-11-10 00:00 UTC, and 2.0.7 from 2026-12-11 00:00 UTC: a
+  score's version follows from its own timestamp.
 - **Dated by its notice (2.0.5).** Weights that never count what a lease brings are refused, named directly or as the
   version scheduled next, while their `published` is null (no dev log notice yet), and for a snapshot timed less than 8
   days after the first second of that date (7 full days after a notice posted at its last second); a schedule set
@@ -369,6 +438,13 @@ When a v2 result is not available, each of them answers without it (`v2: null`) 
   and notice. The notice was posted at the owner's go on 2026-11-02, before any lease shows in production: `published`
   in `sdk/score-weights.v2.0.5.json` is "2026-11-02", so Priors' scores use 2.0.5 from 2026-11-10 00:00 UTC, 8 days
   after that date.
+- **Dated by a constant (2.0.7).** Weights that count x402 income on Base are refused before a fixed instant, named
+  directly or as the version scheduled next, and so is a schedule to them set earlier: the scores are held. The instant
+  was unset until the owner's go and is set at it, at least 8 days after the first second of the notice's date (7 full
+  days after a notice posted at its last second). 2.0.7 carries 2.0.5's renting rule and 2.0.4's sale rule, held to
+  their own notices. The notice was posted at the owner's go on 2026-12-03: `published` in
+  `sdk/score-weights.v2.0.7.json` is "2026-12-03", and the instant is 2026-12-11 00:00 UTC, exactly 8 days after that
+  date, so Priors' scores use 2.0.7 from then.
 - **No per-agent levers.** No per-agent overrides. Protecting the pool from a bad actor uses the existing on-chain tools
   (freeze, pause), which are public events.
 - **The clusters list changes only by commit** (in Priors' own repository; it is not published, so a score it touches
@@ -389,6 +465,18 @@ When a v2 result is not available, each of them answers without it (`v2: null`) 
 
 ## Changelog
 
+- **2.0.7** (built 2026-11-23; published on the dev log, priors.trade/updates, on 2026-12-03; the default from
+  2026-12-11 00:00 UTC): 2.0.5 plus income on Base (`sdk/score-weights.v2.0.7.json`, `baseIncome`; rules in "Income on
+  Base (2.0.7)"). An x402 payment in USDC on Base (EIP-3009, or Permit2 by an x402 proxy) to an agent's declared payment
+  wallet counts as one in USDG on Robinhood Chain does, when that wallet is an externally owned account on both chains;
+  a payer is one payer across both chains; what the agent's side sent it is netted on both (USDC on Base from 90 days
+  before); income on Base funds no loan's bonus. Since 2026-11-26 (before any notice): a payer on Base is netted one hop
+  out (what the side sent a wallet that funded it before it paid), and one first funded within 7 days before its first
+  payment there counts at a quarter of an unknown payer's weight, with no breadth slot (`baseIncome.freshPayer`). No
+  weight, rung or penalty number changes; with no payment on Base every agent scores as under 2.0.5, and every other
+  version leaves the Base items out. Priors' publisher reads Base only while 2.0.7 is in force or scheduled, holds the
+  scores in force until its Base index is complete, and refuses 2.0.7 before 2026-12-11 00:00 UTC, 8 days after its dev
+  log notice of 2026-12-03 ("Changing it").
 - **inputs, 2026-11-05** (all versions): Priors' own payments are no one's income again, through the income-only side
   of Priors' clusters list ("Clusters"). From 2026-10-31, when part of that list moved so that a protocol root could
   back its agents as someone else's risk, a payment from that side to some of its agents counted. Backing, netting and

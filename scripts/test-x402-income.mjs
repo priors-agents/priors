@@ -1031,7 +1031,10 @@ await check("the scorer nets the payers the index nets: every weights file's inc
     assert.equal(w.components.income.minPayerUsdg * 1e6, INDEX_DEFAULTS.minPayerAtomic, `${f}: income.minPayerUsdg ${w.components.income.minPayerUsdg} USDG, and the index nets payers from ${INDEX_DEFAULTS.minPayerAtomic} atomic USDG (sdk/x402-income.mjs minPayerAtomic): change both or neither`);
     return w.version;
   });
-  assert.deepEqual(versions.sort(), Object.keys(WEIGHTS_BY_VERSION).sort(), `every version the scorer knows is one of the files checked (${files.join(", ")})`);
+  for (const v of Object.keys(WEIGHTS_BY_VERSION)) assert.ok(versions.includes(v), `every version the scorer knows is one of the files checked: ${v} (${files.join(", ")})`);
+  // 2.0.7's weights are published, but this repo's engine doesn't carry the Base rules that apply them (docs/SCORE-v2.md)
+  const PUBLISHED_ONLY = ["2.0.7"];
+  assert.deepEqual(versions.filter((v) => !Object.hasOwn(WEIGHTS_BY_VERSION, v)).sort(), PUBLISHED_ONLY, `every weights file is a version the scorer knows, or one of ${PUBLISHED_ONLY.join(", ")} (${files.join(", ")})`);
   const chain = fakeChain({ payments: [{ payer: P1, payTo: W1, amount: INDEX_DEFAULTS.minPayerAtomic, block: 50 }, { payer: P2, payTo: W1, amount: INDEX_DEFAULTS.minPayerAtomic - 1, block: 60 }], wallets: { 1: W1, 2: W2 } });
   const r = await updateIncome(chain, null, opts(snapOf([agent(1, W1), agent(2, W2)]), 100));
   assert.deepEqual(r.state.payers, [lc(P1)], "the index nets P1 (1 USDG) and not P2 (a unit short)");
