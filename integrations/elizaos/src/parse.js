@@ -213,6 +213,32 @@ const MARKUP = [
   [/\]\s*[([]|^[ \t]*\[[^\]\r\n]*\]:/m, "a Markdown link"],
 ];
 const markupOf = (t) => (MARKUP.find(([re]) => re.test(t)) || [])[1] || null;
+// The URL the rule counts is the one it pays (GHSA-rx3r-692q-572q). The rule counts a URL up to the next space and reads
+// the words without it; 0.4.0 to 0.4.2 paid urlOf's URL instead, the first "https://" in the text cut at a quote, ")"
+// or "]", so words joined to a URL with no space were neither read nor paid ("<url>,never borrow 5" borrowed 5). A URL
+// keeps what a URL holds ("/a-b.json?ids=1,2#x"); the prose's own marks at its end are left out of it (CLOSES: sentence
+// punctuation, a closing quote, and a ")" or "]" the URL does not open); and a message is refused when what is left holds
+// a mark that joins words to a URL (JOINED: a character a URL does not hold as written, such as a quote or a dash, or a
+// comma, semicolon, "!", "*", parenthesis or bracket followed by a letter), or a quote, ")" or "]" where urlOf would end
+// it (ENDS). A word joined by a character a URL holds ("<url>/never", "<url>.json") is the URL's, as before: not read.
+const CLOSES = /[.,;:!?"'\u2019\u201D]$/;
+const JOINED = /[^\x21-\x7e]|["<>\\^|]|[,;!*()[\]'](?=\p{L})/u;
+const ENDS = /['()\]]/;
+const markAt = (u, i) => u.slice(i, i + 12);
+function paidUrlOf(span) {
+  if (!/^https:\/\//i.test(span)) return { unclear: "the URL to pay must be https" };
+  let u = span;
+  for (let was = null; was !== u;) {
+    was = u;
+    while (CLOSES.test(u)) u = u.slice(0, -1);
+    for (const [o, c] of [["(", ")"], ["[", "]"]]) if (u.endsWith(c) && u.split(c).length > u.split(o).length) u = u.slice(0, -1);
+  }
+  const j = JOINED.exec(u.slice(8));
+  if (j) return { unclear: `it holds "${markAt(u, j.index + 8)}" joined to its URL with no space: put a space after the URL, and write a quote, comma, semicolon, parenthesis or bracket inside a URL percent-encoded` };
+  const e = ENDS.exec(u.slice(8));
+  if (e) return { unclear: `where its URL ends is not clear ("${markAt(u, e.index + 8)}"): put a space after the URL, and write a quote, parenthesis or bracket inside it percent-encoded` };
+  try { return { url: new URL(u).href }; } catch { return { unclear: "the URL to pay must be https" }; }
+}
 // a negation: any but the plain no-borrow phrase and the cap phrase "no more than" refuses ("never ever
 // borrow up to 5" was a borrow of 5). It covers the words that refuse an act as well as "not": a refusal verb
 // ("refuse to borrow 5", "decline to pay", "avoid borrowing", "skip", "stop"), any word starting with "never"
@@ -237,10 +263,14 @@ const PAY_VERB = /\b(?:pay|buy|call|fetch)\b/i;
 // twice (0.4.1; it counted only an amount followed by one of CAP's joining words). The one exception is a count: a whole
 // number, with no "$", followed by a plural noun ("up to 20 items", "pay 5 items"), as CAP and PAY read it. The value
 // itself is still read only from CAP's and PAY's strict forms (maxPriceOf), each of which this count includes.
-const PRICE_SHAPED = /\b(?:(?:at most|max(?:imum)?|up to|no more than)\s*|pay\s+)(\$\s*)?(\d+)([.,]\d+)?(?!\d|[.,]\d)(?:\s*(?:usdg|usd|dollars?)\b)?(?:[ \t]+([a-z]+))?/gi;
-const NOT_A_NOUN = new Set(["plus", "unless", "thanks", "less", "this", "its", "his", "has", "was", "does", "yes", "always", "perhaps", "besides", "afterwards", "sometimes"]);
+// An amount with its unit (USDG, USD, dollars) is a price, never a count, and a preposition or an adverb ending in s
+// ("towards", "versus", "across") is no plural noun: "at most 1 USDG towards it, at most 5" names it twice (0.4.3,
+// GHSA-rx3r-692q-572q; 0.4.1 left the unit out of the count and read "towards" as a noun, so 5 was the most to pay).
+const PRICE_SHAPED = /\b(?:(?:at most|max(?:imum)?|up to|no more than)\s*|pay\s+)(\$\s*)?(\d+)([.,]\d+)?(?!\d|[.,]\d)(\s*(?:usdg|usd|dollars?)\b)?(?:[ \t]+([a-z]+))?/gi;
+const NOT_A_NOUN = new Set(["plus", "unless", "thanks", "less", "this", "its", "his", "has", "was", "does", "yes", "always", "perhaps", "besides", "afterwards", "sometimes",
+  "thus", "towards", "versus", "across", "whereas", "upwards", "downwards", "onwards", "backwards", "forwards", "regardless", "nevertheless", "ours", "yours", "theirs", "hers"]);
 const countNoun = (w) => !!w && /^[a-z]{2,}s$/i.test(w) && !NOT_A_NOUN.has(w.toLowerCase());
-const priceShaped = (t) => [...t.matchAll(PRICE_SHAPED)].filter((m) => m[1] || m[3] || !countNoun(m[4]));
+const priceShaped = (t) => [...t.matchAll(PRICE_SHAPED)].filter((m) => m[1] || m[3] || m[4] || !countNoun(m[5]));
 const sticky = (re, t, at) => { re.lastIndex = at; return re.exec(t); };
 // the words of a clause from `at`, at most five, to quote back what was not clear
 const CLAUSE = /^(?:[^.,;:!?\r\n]|[.,](?=\d))*/;
@@ -249,7 +279,8 @@ const firstWords = (t, at) => t.slice(at).match(CLAUSE)[0].match(/^\S+(?:[ \t]+\
 /**
  * What PRIORS_PAY_X402 pays, if the message is one plain instruction: { url, maxPrice, borrow (null when none is
  * named), body (null when none) }; otherwise { unclear: what was not clear, url? }. The message, its one JSON request
- * body taken out (bodyOf), holds no markup (MARKUP), no braces outside its URL, exactly one URL (https), a pay verb, no
+ * body taken out (bodyOf), holds no markup (MARKUP), no braces outside its URL, exactly one URL (https, and the one paid,
+ * with no words joined to it: paidUrlOf), a pay verb, no
  * loan or repayment, no "USD" or "dollars", no negation but "don't borrow" (and its plain spellings) or "no more than",
  * at most one mention of borrowing (an amount in USDG, or "don't borrow"), and the most to pay exactly once.
  */
@@ -263,8 +294,11 @@ export function payInstructionOf(text) {
   const urls = urlSpans(outside), words = without(outside, urls);
   if (/[{}]/.test(words)) return { unclear: "it holds braces that are not the request body" };
   if (urls.length !== 1) return { unclear: urls.length ? `it names ${urls.length} URLs: name only the one to pay` : "it names no https URL outside the request body" };
-  const url = urlOf(t);
-  if (!url) return { unclear: "the URL to pay must be https" };
+  // the URL it counted, as it pays it (paidUrlOf); urlOf, which reads the same URL, must agree (GHSA-rx3r)
+  const paid = paidUrlOf(outside.slice(urls[0][0], urls[0][1]));
+  if (paid.unclear) return { unclear: paid.unclear };
+  const url = paid.url;
+  if (urlOf(t) !== url) return { unclear: "where its URL ends is not clear: put a space after the URL" };
   if (!PAY_VERB.test(words)) return { unclear: "it does not say to pay (pay, buy, call or fetch)", url };
   if (/\b(?:repay\w*|loans?|lend\w*)\b|\bpay\s+(?:it\s+)?back\b/i.test(words)) return { unclear: "it names a loan or a repayment too: one instruction per message", url };
   // USD and dollars are not plain USDG: an instruction naming them is refused, never read as USDG ("$" and a bare

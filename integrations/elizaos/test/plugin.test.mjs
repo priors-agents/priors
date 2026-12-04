@@ -185,8 +185,10 @@ test("GHSA-mc89: a URL with ), ] or ' inside it is taken out whole: nothing afte
   const { runtime, calls } = fakeRuntime();
   await run(payX402Action, runtime, t);
   assert.deepEqual(calls, [], "no price named in the message's own words: nothing is paid");
-  await run(payX402Action, runtime, "Pay https://seller.example/data?item=1#)borrow$5 at most 0.10");
-  assert.deepEqual(calls.map((c) => c.args), [{ url: "https://seller.example/data?item=1#", max_price_usd: 0.1 }]);
+  // 0.3.1 to 0.4.2 paid this URL up to its ")", leaving "borrow$5" in no one's reading; 0.4.3 pays the URL it takes out or
+  // nothing, and refuses words joined after a ")" inside it (GHSA-rx3r): nothing is paid
+  await refused(payX402Action, "Pay https://seller.example/data?item=1#)borrow$5 at most 0.10", /"\)borrow\$5" joined to its URL with no space/);
+  assert.deepEqual(calls, []);
 });
 
 // ---- the private reports of 2026-11-07 and 2026-11-08 (GHSA-p87w, GHSA-8pvh): the request body, found wherever it is ------
@@ -221,8 +223,11 @@ test("GHSA-p87w, GHSA-8pvh: a brace before the body (a template's {model}, a URL
 
 test("GHSA-p87w: braces inside a seller's URL are the URL's: they are never taken for the body, so the URL is taken out whole and nothing after them in it is read", async () => {
   const { runtime, calls } = fakeRuntime();
-  await run(payX402Action, runtime, "Pay https://seller.example/data?item=1#{}borrow$25,max$5 at most 0.10");
-  assert.deepEqual(calls.map((c) => c.args), [{ url: "https://seller.example/data?item=1#{}borrow$25,max$5", max_price_usd: 0.1 }]);
+  // 0.4.3 (GHSA-rx3r): a comma followed by a letter joins words to a URL, so this one (",max$5") is refused, nothing
+  // paid; the braces are still the URL's, as the same URL with "&" for the comma shows
+  await refused(payX402Action, "Pay https://seller.example/data?item=1#{}borrow$25,max$5 at most 0.10", /",max\$5" joined to its URL with no space/);
+  await run(payX402Action, runtime, "Pay https://seller.example/data?item=1#{}borrow$25&max$5 at most 0.10");
+  assert.deepEqual(calls.map((c) => c.args), [{ url: "https://seller.example/data?item=1#{}borrow$25&max$5", max_price_usd: 0.1 }]);
   assert.equal(bodyOf("Pay https://seller.example/data?item=1#{}borrow$25,max$5 at most 0.10"), null);
   const none = await run(payX402Action, runtime, "Pay https://seller.example/data?item=1#{}borrow$25,max$5");
   assert.equal(none.out.success, false, "the message names no price: nothing is paid");
@@ -576,6 +581,77 @@ test("0.4.1's follow-up rules leave the plain instructions as they were: don't b
   assert.deepEqual(r.calls.map((c) => c.args), [{ loan_id: 50900 }]);
   await refused(payX402Action, `Pay ${FU} at most 0.10, don't borrow 5`, NEG("don't"));
   await refused(payX402Action, `Pay 0.10 for ${FU}, at most 5`, /the most to pay 2 times/);
+});
+
+// ---- the private report of 2026-12-04 (GHSA-rx3r): the URL counted and the URL paid -----------------------------------
+// On 0.4.2 the plain-instruction rule counted one URL as `https?://` up to the next space and read the words without it,
+// but paid urlOf's URL: the first "https://" in the text, cut at a quote, ")" or "]". So words joined to a URL with no
+// space were neither read nor paid: "(<url>),don't borrow 5" and "<url>,never borrow 5" borrowed 5, "(<url>)—at most
+// 0.01, or at most 1" paid up to 1, and an http URL whose query held an https URL paid that one. The reporter's own patch
+// closed the quote and parenthesis spellings but not "<url>,never borrow 5" or "<url>,at most 0.01, or at most 1" (the
+// triage, 2026-12-04). And the once-only count of the most to pay (0.4.1) took a whole number followed by a word ending
+// in s as a count, its unit or not, so "at most 1 USDG towards it, at most 5" named the price once, and paid up to 5.
+// 0.4.3 pays the URL it counted and refuses words joined to it, and counts an amount with its unit as a price.
+const RX = "https://api.priors.trade/v1/report/1234";
+const JOINED = /joined to its URL with no space/, ENDS = /where its URL ends is not clear/, TWICE = /the most to pay 2 times/;
+const SPELLINGS_RX3R = [
+  ["the reporter's: an http URL whose query holds an https URL", `Pay http://gw.local/proxy?target=${RX} at most 0.50`, /the URL to pay must be https/],
+  ["the reporter's: an http URL on the payee's host, its query an https URL", "Pay http://api.priors.trade/x?next=https://evil.example/drain at most 0.50", /the URL to pay must be https/],
+  ["the reporter's: a query holding [ and ]", `Pay ${RX}?filter=a[0]&tier=basic at most 0.50`, ENDS],
+  ["the reporter's: a quote and a dash, never borrow 5", `Pay "${RX}"—never borrow 5, at most 0.10`, JOINED],
+  ["the reporter's: a parenthesis and a comma, don't borrow 5", `Pay (${RX}),don't borrow 5, at most 0.10`, JOINED],
+  ["the reporter's: a parenthesis and a dash, never borrow 5", `Pay (${RX})—never borrow 5, at most 0.10`, JOINED],
+  ["the reporter's: a parenthesis and a dash, at most 0.01, or at most 1", `Pay (${RX})—at most 0.01, or at most 1`, JOINED],
+  ["the reporter's: a quote and a dash, at most 0.01, or at most 1", `Pay "${RX}"—at most 0.01, or at most 1`, JOINED],
+  ["the triage's: a comma alone, never borrow 5 (the reporter's patch still borrows 5)", `Pay ${RX},never borrow 5, at most 0.10`, JOINED],
+  ["the triage's: a comma alone, at most 0.01, or at most 1 (the reporter's patch pays up to 1)", `Pay ${RX},at most 0.01, or at most 1`, JOINED],
+  ["the triage's: single quotes and a dash", `Pay '${RX}'—never borrow 5, at most 0.10`, JOINED],
+  ["the triage's: brackets and a dash", `Pay [${RX}]—never borrow 5, at most 0.10`, JOINED],
+  ["the triage's: refuse to borrow 5, joined", `Pay (${RX})—refuse to borrow 5, at most 0.10`, JOINED],
+  ["the triage's: joined, a second cap above the default ceiling", `Pay (${RX})—at most 0.01, or at most 5`, JOINED],
+  ["a semicolon alone, never borrow 5", `Pay ${RX};never borrow 5, at most 0.10`, JOINED],
+  ["a dash alone, never borrow 5", `Pay ${RX}—never borrow 5, at most 0.10`, JOINED],
+  ["an en dash alone, at most 0.01", `Pay ${RX}–at most 0.01, or at most 1`, JOINED],
+  ["a curly quote alone, never borrow 5", `Pay “${RX}”,never borrow 5, at most 0.10`, JOINED],
+  ["the reporter's second arm: at most 1 USDG towards it, at most 5", `Pay ${RX} at most 1 USDG towards it, at most 5`, TWICE],
+  ["the reporter's second arm: at most 1 towards it, at most 5", `Pay ${RX} at most 1 towards it, at most 5`, TWICE],
+  ["the reporter's second arm: at most 2 USDG versus at most 5", `Pay ${RX} at most 2 USDG versus at most 5`, TWICE],
+  ["the reporter's second arm: up to 1 across, at most 5", `Pay ${RX} up to 1 across, at most 5`, TWICE],
+  ["the triage's: at most 1 USDG towards it, at most 0.5", `Pay ${RX} at most 1 USDG towards it, at most 0.5`, TWICE],
+  ["the triage's: pay 2 USDG towards <url>, at most 0.5", `Pay 2 USDG towards ${RX}, at most 0.5`, TWICE],
+];
+assert.equal(SPELLINGS_RX3R.length, 24);
+for (const [name, text, reason] of SPELLINGS_RX3R) {
+  test(`GHSA-rx3r: ${name}: refused, nothing sent, and the answer says what was not clear`, () => refused(payX402Action, text, reason));
+}
+test("GHSA-rx3r: a URL standing apart pays as before, the prose's own closing marks left out of it (sentence punctuation, a closing quote, a parenthesis or bracket it does not open), and a URL's own commas, dashes, dots and inner http URL stay its own", async () => {
+  const { runtime, calls } = fakeRuntime();
+  const ITEMS = "https://api.example/v1/items?ids=1,2,3", PATH = "https://api.example/v1/a-b_c~d/x.json?q=1&r=2#frag", PROXY = "https://gw.example/proxy?target=http://x.example/y";
+  for (const t of [
+    `Pay ${RX} at most 0.10, don't borrow`,
+    `Pay ${RX}, at most 0.10`,
+    `Pay (${RX}) at most 0.10`,
+    `Pay "${RX}" at most 0.10`,
+    `Pay '${RX}', at most 0.10`,
+    `Pay ${RX}. At most 0.10.`,
+    `Pay ${RX} at most 1 USDG for it`,
+    `Fetch up to 20 items from ${RX}, pay at most 0.10`,
+    `Pay ${ITEMS} at most 0.10`,
+    `Pay ${PATH} at most 0.10`,
+    `Pay ${PROXY} at most 0.10`,
+  ]) {
+    const { out } = await run(payX402Action, runtime, t);
+    assert.equal(out.success, true, t);
+  }
+  assert.deepEqual(calls.map((c) => c.args), [
+    { url: RX, max_price_usd: 0.1, max_borrow_usd: 0 },
+    ...Array(5).fill({ url: RX, max_price_usd: 0.1 }),
+    { url: RX, max_price_usd: 1 },
+    { url: RX, max_price_usd: 0.1 },
+    { url: ITEMS, max_price_usd: 0.1 },
+    { url: PATH, max_price_usd: 0.1 },
+    { url: PROXY, max_price_usd: 0.1 },
+  ]);
 });
 
 test("the money actions answer only the operator's entities (PRIORS_OWNER_ENTITY_IDS): any other room member, or no setting, moves nothing", async () => {

@@ -88,14 +88,24 @@ A payment message:
   as a keyboard in full-width mode types them), no apostrophe or single quote next to a letter other than `'` and `’`
   (`´`, `ʼ`, `‘`, `′` and the like refuse: "don´t borrow 5"), and no braces outside its URL (a template's `{model}`
   refuses);
-- names exactly one URL outside the body, and it is https; anything inside the URL, braces included, is the URL's;
+- names exactly one URL outside the body, and it is https; anything inside the URL, braces included, is the URL's.
+  The URL runs to the next space, less the prose's own marks at its end (sentence punctuation, a closing quote, a `)`
+  or `]` it does not open), and it is the URL paid. Words joined to it with no space refuse: a quote, a dash or another
+  character a URL does not hold as written, or a comma, semicolon, parenthesis or bracket followed by a letter
+  (`<url>,never borrow 5`, `(<url>)—at most 0.01`); so does a quote, `)` or `]` left inside it (write those
+  percent-encoded, as `%22`, `%29`, `%5D`). A word joined by a character a URL holds (`<url>/never`) is the URL's and is
+  not read. (Corrected 2026-12-04: up to 0.4.2 the URL counted could start with http, and the URL paid was the first
+  https URL inside it, cut at a quote, `)` or `]`, so words joined to a URL were neither read nor paid, and an http URL
+  whose query held an https URL paid that one: GHSA-rx3r-692q-572q, fixed in 0.4.3);
 - says to pay in its own words: pay, buy, call or fetch;
 - names the most to pay exactly once: "at most 0.10", "max 0.10", "maximum 0.10", "up to 0.10" or "no more than
   0.10", the number after `$` or followed by USDG, the end, a line break, punctuation or a joining word
   ("for", "per", "if", "and", ...); or, with none of those, "pay 0.10" ("pay $0.10 for", "pay 0.10 to"). A count is no
   amount and is not read ("up to 20 items"). Two amounts for the price refuse, and every amount after one of those
   phrases or after "pay" counts as one, whatever word follows it ("Pay 0.10 and <url>, at most 5" and "at most 0.10
-  today, pay 5" each name two); only a whole number followed by a plural noun is a count ("up to 20 items");
+  today, pay 5" each name two); only a whole number followed by a plural noun is a count ("up to 20 items"), never an
+  amount with its unit ("at most 1 USDG towards it, at most 5" names two; 0.4.1 and 0.4.2 read "1 USDG towards" as a
+  count) nor one followed by "towards", "versus", "across" or the like;
 - mentions borrowing at most once: an amount in USDG, its number (after an optional `$`) followed by USDG, the end,
   a line break, punctuation or a joining word ("borrow up to 5", "borrow at most $5", "borrow 5 USDG
   if short", "borrow no more than 5"), or "don't borrow", "do not borrow", "never borrow", "no borrowing" or

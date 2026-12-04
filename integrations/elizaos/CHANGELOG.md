@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.3 (2026-12-04)
+
+Security fixes (GHSA-rx3r-692q-572q, reported by @startebessa12000-blip). 0.3.1 to 0.4.2 are affected and should be
+upgraded. On `@priors/mcp` 0.21.6 (was 0.21.4), with `@priors/x402` 0.9.1: among their changes, a treasury rule's total
+holds across servers of one wallet (GHSA-8rmr-7h6m-xvj9, the report's third point), and `line_take` and `line_offer`
+act only on a request its agent's owner signed (GHSA-5wgw-3rp2-7j48). Each below is a message 0.4.2's
+plain-instruction rule acted on that it should have refused; each now refuses with nothing sent.
+
+- **Words joined to the URL**: the rule counted one URL up to the next space and read the words without it, but paid
+  the first `https://` inside it, cut at a quote, `)` or `]`. So words joined to a URL with no space were neither read
+  nor paid: "Pay <url>,never borrow 5" and "Pay (<url>),don't borrow 5" borrowed 5 (and the first paid `<url>,never`),
+  "Pay (<url>)—at most 0.01, or at most 1" paid up to 1, and "Pay http://…?target=https://…" paid the https URL in
+  the query. The URL paid is now the one the rule counts: https, up to the next space less the prose's own marks at its
+  end (sentence punctuation, a closing quote, a `)` or `]` it does not open). A message is refused when a mark joins
+  words to its URL (a quote, a dash or another character a URL does not hold as written; a comma, semicolon,
+  parenthesis or bracket followed by a letter), or when a quote, `)` or `]` inside it leaves where it ends unclear:
+  write those percent-encoded, or put a space after the URL. A URL with such a mark inside it that 0.4.2 paid up to
+  the mark is refused now (`…#)borrow$5`, `?filter=a[0]`, `/Foo_(bar)`).
+- **The most to pay, with its unit, taken for a count**: 0.4.1's once-only count of the most to pay read a whole
+  number followed by a word ending in s as a count ("up to 20 items"), its unit or not, so "at most 1 USDG towards it,
+  at most 5" named it once and paid up to 5 (`@priors/mcp` refuses above `PRIORS_MAX_PRICE_USD`, 1 by default). An
+  amount with its unit now always counts, and "towards", "versus", "across" and the like are no nouns: such a message
+  names the most to pay twice and refuses.
+
 ## 0.4.2 (2026-12-03)
 
 On `@priors/mcp` 0.21.4 (was 0.21.2), with `@priors/x402` 0.9.0: among their changes, `credit_status` says "No new
