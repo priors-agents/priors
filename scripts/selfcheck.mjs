@@ -10,9 +10,10 @@
 // The end-to-end check needs Foundry and starts a throwaway anvil on port 8547 so it cannot collide with a devnet
 // you are already using. Skip it with `--no-chain` if Foundry is not installed.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LangEn } from "ethers";
 import { ROOT, toUnits, fromUnits, formatUsd } from "../sdk/env.mjs";
 
 const RPC = "http://127.0.0.1:8547";
@@ -47,6 +48,20 @@ const eq = (actual, expected, what) => {
 };
 
 const sh = (cmd, args, opts = {}) => spawnSync(cmd, args, { cwd: ROOT, encoding: "utf8", ...opts });
+
+/** The publish guard's files, copied into a throwaway repository for its --history checks. */
+const copyGuard = (dir) => {
+  for (const f of ["check-public.sh", "phrase-shape.mjs"]) {
+    if (existsSync(join(ROOT, "scripts", f))) writeFileSync(join(dir, "scripts", f), readFileSync(join(ROOT, "scripts", f), "utf8"));
+  }
+};
+
+// Synthetic BIP-39 phrases for the guard's phrase rule: words of the published English list, taken
+// from ethers' copy rather than the guard's own (a wrong list in the guard cannot then agree with itself), picked by a
+// fixed stride, so no wallet's. Built at run time: written out, they would make this very file fail the guard.
+const BIP39 = Array.from({ length: 2048 }, (_, i) => LangEn.wordlist().getWord(i));
+const phraseOf = (n, seed = 1) => Array.from({ length: n }, (_, i) => BIP39[(seed * 131 + i * 389) % 2048]);
+const ANVIL_PHRASE = [...Array(11).fill("test"), "junk"];
 
 console.log("money helpers");
 check("whole dollars round-trip through 6-decimal units", () => {
@@ -164,6 +179,59 @@ check("check-public.sh fails on tracked agent working state", () => {
   }
 });
 
+/** Stage `text` as docs/selfcheck-planted.<ext>, run the guard on the tracked files, unstage and delete it. */
+const guardWithPlant = (ext, text) => {
+  const rel = `docs/selfcheck-planted.${ext}`;
+  writeFileSync(join(ROOT, rel), text);
+  try {
+    sh("git", ["add", "-f", rel]);
+    return sh("bash", ["scripts/check-public.sh"]);
+  } finally {
+    sh("git", ["rm", "-q", "--cached", "--", rel]);
+    rmSync(join(ROOT, rel), { force: true });
+  }
+};
+check("check-public.sh fails on a BIP-39 phrase in a tracked file, whatever it is called and however it is laid out", () => {
+  // The word rule once needed a mnemonic-named variable and the whole phrase on one line:
+  // SEED_PHRASE, RECOVERY_PHRASE, seedPhrase, a JSON "phrase", a word list, a YAML block, one word per line and a
+  // numbered list all passed clean. One plant per layout, so a rule that catches one cannot hide a miss of another; and
+  // the guard must name the file without printing the words.
+  const plants = [
+    ["SEED_PHRASE on one line", "env", (p) => `SEED_PHRASE="${p.join(" ")}"\n`, 12],
+    ["RECOVERY_PHRASE unquoted, 15 words", "env", (p) => `RECOVERY_PHRASE=${p.join(" ")}\n`, 15],
+    ["a seedPhrase in code, 18 words", "mjs", (p) => `const seedPhrase = "${p.join(" ")}";\n`, 18],
+    ["a JSON \"phrase\", 24 words", "json", (p) => `${JSON.stringify({ wallet: { phrase: p.join(" ") } }, null, 2)}\n`, 24],
+    ["a JSON array, one word per line", "json", (p) => `${JSON.stringify({ words: p }, null, 2)}\n`, 12],
+    ["a YAML block under mnemonic: |", "yml", (p) => `wallet:\n  mnemonic: |\n    ${p.slice(0, 6).join(" ")}\n    ${p.slice(6).join(" ")}\n`, 12],
+    ["one word per line and no name, 21 words", "txt", (p) => `${p.join("\n")}\n`, 21],
+    ["a numbered list", "md", (p) => `${p.map((w, i) => `${i + 1}. ${w}`).join("\n")}\n`, 12],
+    ["MNEMONIC on one line (the case the name rule always caught)", "env", (p) => `MNEMONIC="${p.join(" ")}"\n`, 12],
+  ];
+  for (const [what, ext, layout, n] of plants) {
+    const phrase = phraseOf(n, n);
+    const r = guardWithPlant(ext, layout(phrase));
+    if (r.status === 0) throw new Error(`guard exited 0 with ${what} staged in docs/`);
+    if (!/BIP-39 phrase/.test(r.stdout)) throw new Error(`guard failed, but not for ${what}:\n${r.stdout}`);
+    if (r.stdout.includes(phrase.slice(0, 2).join(" ")) || r.stdout.includes(phrase.slice(0, 2).join("\n"))) throw new Error(`guard printed the phrase's words for ${what}`);
+  }
+});
+check("check-public.sh lets through anvil's public phrase in any layout, eleven list words, and repeated keys, slugs and member chains", () => {
+  // Words of the list are ordinary English: what must not fail the guard is anything that is not twelve varied words of
+  // the list in a row (anvil's phrase, the same on every Foundry install, is cut out wherever it sits).
+  const [a, b] = phraseOf(2, 5);
+  const passes = [
+    ["anvil's phrase, one word per line", "txt", `${ANVIL_PHRASE.join("\n")}\n`],
+    ["anvil's phrase in JSON, eleven more list words after it", "json", `${JSON.stringify({ mnemonic: [...ANVIL_PHRASE, ...phraseOf(11, 3)].join(" ") })}\n`],
+    ["eleven list words in a row", "md", `${phraseOf(11, 4).join(" ")}\n`],
+    ["the same two keys repeated, as an ABI's source map", "json", `${JSON.stringify(Array.from({ length: 20 }, (_, i) => ({ [a]: 100 + i, [b]: 32 })), null, 2)}\n`],
+    ["list words as slugs, member chains and an expression", "mjs", `const s = "${phraseOf(12, 6).join("-")}";\nconst m = x.${phraseOf(12, 7).join(".")};\nconst e = ${phraseOf(12, 8).join(" + ")};\n`],
+  ];
+  for (const [what, ext, text] of passes) {
+    const r = guardWithPlant(ext, text);
+    if (r.status !== 0) throw new Error(`guard refused ${what}:\n${r.stdout}`);
+  }
+});
+
 check("--history catches a credential that was committed and then deleted", () => {
   // The history scan once used its own shorter pattern list, so an OpenAI or AWS key committed and later removed
   // passed clean while staying permanently retrievable from a public repo.
@@ -174,7 +242,7 @@ check("--history catches a credential that was committed and then deleted", () =
   const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8" });
   try {
     spawnSync("mkdir", ["-p", join(dir, "scripts"), join(dir, "docs")]);
-    writeFileSync(join(dir, "scripts", "check-public.sh"), readFileSync(join(ROOT, "scripts", "check-public.sh"), "utf8"));
+    copyGuard(dir);
     git("init", "-q", "-b", "main");
     git("config", "user.email", "selfcheck@example.invalid");
     git("config", "user.name", "selfcheck");
@@ -216,7 +284,7 @@ check("--history catches a PRIORS_KEY that was committed and then deleted", () =
   const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8" });
   try {
     spawnSync("mkdir", ["-p", join(dir, "scripts"), join(dir, "docs")]);
-    writeFileSync(join(dir, "scripts", "check-public.sh"), readFileSync(join(ROOT, "scripts", "check-public.sh"), "utf8"));
+    copyGuard(dir);
     git("init", "-q", "-b", "main");
     git("config", "user.email", "selfcheck@example.invalid");
     git("config", "user.name", "selfcheck");
@@ -245,7 +313,7 @@ check("--history catches a word mnemonic that was committed and then deleted, an
     const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8" });
     try {
       spawnSync("mkdir", ["-p", join(dir, "scripts"), join(dir, "docs")]);
-      writeFileSync(join(dir, "scripts", "check-public.sh"), readFileSync(join(ROOT, "scripts", "check-public.sh"), "utf8"));
+      copyGuard(dir);
       git("init", "-q", "-b", "main");
       git("config", "user.email", "selfcheck@example.invalid");
       git("config", "user.name", "selfcheck");
@@ -265,6 +333,68 @@ check("--history catches a word mnemonic that was committed and then deleted, an
     }
   }
 });
+check("--history catches a BIP-39 phrase by its shape that was committed and then deleted, and lets anvil's phrase through", () => {
+  // The history scan inherited the word rule's name and one-line layout: a SEED_PHRASE, or a JSON
+  // list of words one per line, committed and removed passed --history clean. Each in its own throwaway repo.
+  const cases = [
+    ["a SEED_PHRASE", "leak-seed.env", `SEED_PHRASE="${phraseOf(12, 9).join(" ")}"\n`, true],
+    ["a JSON list of 24 words, one per line", "leak-words.json", `${JSON.stringify(phraseOf(24, 10), null, 2)}\n`, true],
+    ["anvil's phrase, one word per line", "anvil.txt", `${ANVIL_PHRASE.join("\n")}\n`, false],
+  ];
+  for (const [what, file, text, leak] of cases) {
+    const dir = mkdtempSync(join(tmpdir(), "priors-history-phrase-"));
+    const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8" });
+    try {
+      spawnSync("mkdir", ["-p", join(dir, "scripts"), join(dir, "docs")]);
+      copyGuard(dir);
+      git("init", "-q", "-b", "main");
+      git("config", "user.email", "selfcheck@example.invalid");
+      git("config", "user.name", "selfcheck");
+      git("add", "-A");
+      git("commit", "-q", "-m", "base");
+      writeFileSync(join(dir, "docs", file), text);
+      git("add", "-f", `docs/${file}`);
+      git("commit", "-q", "-m", "oops");
+      git("rm", "-q", `docs/${file}`);
+      git("commit", "-q", "-m", "remove");
+      const r = spawnSync("bash", ["scripts/check-public.sh", "--history"], { cwd: dir, encoding: "utf8" });
+      if (leak && r.status === 0) throw new Error(`--history exited 0 with ${what} in history:\n${r.stdout}`);
+      if (leak && !/BIP-39 phrase .*historical blob/.test(r.stdout)) throw new Error(`--history failed, but not on ${what}'s blob:\n${r.stdout}`);
+      if (!leak && r.status !== 0) throw new Error(`--history refused ${what}:\n${r.stdout}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+await checkAsync("the phrase rule reads the published BIP-39 English list, and the guard fails if it cannot run", async () => {
+  // The list is carried in scripts/phrase-shape.mjs and checked there against bip-0039/english.txt's SHA-256; compared here
+  // with ethers' copy. A rule that cannot run must fail the guard, never pass it and never pass for a finding: a copy
+  // whose list was altered, and a guard copied without the rule's file, each fail as "could not run".
+  const { WORDS } = await import("./phrase-shape.mjs");
+  eq(WORDS.length, 2048, "words in the list");
+  eq(WORDS.join(" "), BIP39.join(" "), "the list, against ethers' copy");
+  // one character of the embedded list changed: the file still parses, the list no longer decodes to the published one
+  const altered = (text) => text.replace(/^([A-Za-z0-9+/]{40})([A-Za-z0-9+/])/m, (_, a, c) => a + (c === "A" ? "B" : "A"));
+  for (const [what, prepare] of [
+    ["an altered list", (mod) => writeFileSync(mod, altered(readFileSync(mod, "utf8")))],
+    ["no phrase-shape.mjs", (mod) => rmSync(mod, { force: true })],
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), "priors-phrase-broken-"));
+    const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8" });
+    try {
+      spawnSync("mkdir", ["-p", join(dir, "scripts")]);
+      copyGuard(dir);
+      prepare(join(dir, "scripts", "phrase-shape.mjs"));
+      git("init", "-q", "-b", "main");
+      git("add", "-A");
+      const r = spawnSync("bash", ["scripts/check-public.sh"], { cwd: dir, encoding: "utf8" });
+      if (r.status === 0) throw new Error(`the guard exited 0 with ${what}:\n${r.stdout}`);
+      if (!/phrase rule could not run/.test(r.stdout)) throw new Error(`the guard failed with ${what}, but not as "could not run":\n${r.stdout}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
 check("--history catches a key at the top of a large file that was committed and then deleted", () => {
   // Under pipefail, a grep -q that stops at its first match kills the git cat-file feeding it (SIGPIPE) on a blob larger
   // than the pipe, and the pipeline then reads as "no match": a key on the first line of a 300 KB file passed clean.
@@ -272,7 +402,7 @@ check("--history catches a key at the top of a large file that was committed and
   const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8" });
   try {
     spawnSync("mkdir", ["-p", join(dir, "scripts"), join(dir, "docs")]);
-    writeFileSync(join(dir, "scripts", "check-public.sh"), readFileSync(join(ROOT, "scripts", "check-public.sh"), "utf8"));
+    copyGuard(dir);
     git("init", "-q", "-b", "main");
     git("config", "user.email", "selfcheck@example.invalid");
     git("config", "user.name", "selfcheck");

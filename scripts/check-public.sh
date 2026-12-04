@@ -82,6 +82,27 @@ else
   say_ok "no non-public word mnemonic assigned in tracked files"
 fi
 
+# The phrase rule: a BIP-39 phrase by its shape, twelve or more varied words of the BIP-39 list in a row, whatever it is
+# called and however it is laid out. The rule above needs a mnemonic-named variable and the phrase on one line, so
+# SEED_PHRASE=..., a JSON "phrase", a word list, a YAML block or one word per line passed it; it stays, for a phrase of
+# words outside that list under such a name. The list and the rule are scripts/phrase-shape.mjs (Node, no dependency),
+# which names the file and line, never the words. A scan that cannot run fails this check.
+phrase_report() {  # phrase_report <status> <output> <where>
+  local status="$1"
+  # Node exits 1 too when it cannot load the rule (a missing or broken file): a 1 is a finding only if every line is one
+  # of the rule's own. Counted, not grep -q (see the history scan below).
+  if [ "$status" = 1 ] && [ "$(printf '%s\n' "$2" | grep -cvE ' words of the BIP-39 list in a row \(not printed\)$')" -gt 0 ]; then
+    status=2
+  fi
+  case "$status" in
+    0) say_ok "no BIP-39 phrase in $3 (anvil's public test phrase excepted)" ;;
+    1) say_bad "a BIP-39 phrase (12 or more varied words of its list in a row) in $3:"; echo "$2" | sed 's/^/    /' ;;
+    *) say_bad "the BIP-39 phrase rule could not run (exit $1; it needs Node and scripts/phrase-shape.mjs):"; echo "$2" | sed 's/^/    /' ;;
+  esac
+}
+phrase_out=$(git ls-files -z | node scripts/phrase-shape.mjs --files0 2>&1)
+phrase_report $? "$phrase_out" "tracked files"
+
 # ---------------------------------------------------------------- 2. inventory
 # Paths that must never be tracked here, whatever .gitignore currently says. `.gitignore` protects against
 # accident; this protects against `git add -f` and against a future edit to .gitignore.
@@ -129,7 +150,7 @@ say_ok "every tracked top-level entry is declared"
 # ---------------------------------------------------------------- 3. history (opt-in)
 # A secret removed in a later commit is still public once the repo is. Scans every blob that ever existed.
 if [ "$history" -eq 1 ]; then
-  echo "  .. scanning every blob in history against all ${#CRED_PATTERNS[@]} credential patterns and the word mnemonic rule"
+  echo "  .. scanning every blob in history against all ${#CRED_PATTERNS[@]} credential patterns, the word mnemonic rule and the BIP-39 phrase rule"
   # Built from the same array as the tracked-file scan, so the two can never drift apart again.
   history_re=$(IFS='|'; echo "${CRED_PATTERNS[*]}")
   # Counted, not `grep -q`: a grep -q that stops at its first match kills the `git cat-file` feeding it with SIGPIPE on
@@ -150,6 +171,11 @@ if [ "$history" -eq 1 ]; then
   else
     say_ok "no credential-shaped content anywhere in history"
   fi
+  # The phrase rule over the same blobs, in one pass: `git cat-file --batch` streams each blob to the one Node process
+  # (its status, not an early-exit reader's, is the pipeline's: it reads the stream to the end).
+  phrase_out=$(git rev-list --objects --all | cut -d' ' -f1 | git cat-file --batch-check='%(objectname) %(objecttype)' | \
+    awk '$2 == "blob" { print $1 }' | git cat-file --batch | node scripts/phrase-shape.mjs --batch 2>&1)
+  phrase_report $? "$phrase_out" "historical blob(s)"
 fi
 
 echo
