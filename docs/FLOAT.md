@@ -90,7 +90,8 @@ not in this repository: what follows describes the live service.
 
 Payload format and reason codes follow the x402 reference facilitator (`exact`, EVM, v1 and v2). The v1 constants
 `sdk/float.mjs` uses are in `sdk/x402.mjs`; `@priors/x402` builds v2 payloads with the official `@x402/*` packages.
-Only 65-byte EOA signatures are accepted for now; smart-contract payers (EIP-1271) are not.
+A payer that is a contract account is taken by its ERC-1271 `isValidSignature`, as USDG itself checks it (an
+undeployed account's ERC-6492 signature is not).
 
 **Checking the payer.** Whatever facilitator it uses, a merchant can read the payer's Priors record before the payment
 is verified: `recordGate` in `@priors/x402` 0.2.8 (an `onBeforeVerify` hook on the x402 resource server). It can refuse
