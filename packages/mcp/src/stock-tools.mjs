@@ -84,11 +84,14 @@ export function stockInstructions(s) {
 
 /**
  * Register stock_buy and stock_sell, and return { trade } for the treasury. `ctx`: the server's own { tool, serial, needWallet, wallet, provider, credit,
- * session (its `stocks` total), heldForPayments() (the USDG signed payments still hold), withinTime, ToolError, dollars,
- * stateDir, settings (stockSettings) }.
+ * session (its `stocks` total), heldForPayments() (the USDG signed payments still hold), buyOutflow and endOutflow (a
+ * buy's check and record under the payments' lock right before it is signed, GHSA-w3r9; none: not made), withinTime,
+ * ToolError, dollars, stateDir, settings (stockSettings) }.
  */
 export function registerStockTools(ctx) {
   const { tool, serial, needWallet, wallet, provider, credit, session, heldForPayments, withinTime, ToolError, dollars, stateDir, settings: S } = ctx;
+  const buyOutflow = typeof ctx.buyOutflow === "function" ? ctx.buyOutflow : null;
+  const endOutflow = typeof ctx.endOutflow === "function" ? ctx.endOutflow : async () => {};
   const fail = (t) => new ToolError(t);
   const per = BigInt(T.TRADES_PER_DAY);
   // a count a day, not an amount: `signed` holds the buys, `borrowed` the sales (./daily.mjs's two kinds)
@@ -131,12 +134,15 @@ export function registerStockTools(ctx) {
     // tallyFor): charged with the session's total once the plan passes every check, before anything is signed, kept once
     // the swap was sent (it may land, TX_UNCONFIRMED included), given back when it never was (docs/handoff/2026-11-26-treasury-audit-fixes.md, T4)
     const tally = a.tally && typeof a.tally.add === "function" && typeof a.tally.settle === "function" ? a.tally : null;
+    let keepPre = 0n;
     if (side === "buy") {
       // what stays in the wallet: the agent's open loans (the SDK reads them; its savings count, as the market tools
-      // count them), and the USDG that payments signed and not settled yet still need
+      // count them), and the USDG that payments signed and not settled yet still need (read again right before the buy
+      // is signed: beforeSend)
       let saved = 0n;
       try { if (typeof credit.savedOf === "function") saved = BigInt(await withinTime(credit.savedOf(signer.address), 5_000)); } catch (_) { saved = 0n; }
-      Object.assign(o, { agentId: S.agentId, savedUsdg: saved, keepUsdg: heldForPayments() });
+      keepPre = heldForPayments();
+      Object.assign(o, { agentId: S.agentId, savedUsdg: saved, keepUsdg: keepPre });
     }
     if (a.dry_run) {
       let p;
@@ -146,7 +152,7 @@ export function registerStockTools(ctx) {
         structured: { tool: name, dryRun: true, symbol: p.symbol, amountIn: String(p.amountIn), out: String(p.out), minOut: String(p.minOut), pool: p.label, calls: p.calls.map((c) => ({ step: c.step, to: c.to, data: c.data })), ...routeOf(p) } };
     }
     const sent = [];
-    let swapSent = false, value = null, day = null, r;
+    let swapSent = false, value = null, day = null, r, out = null;
     try {
       r = await T.stockTrade(provider, {
         ...o, wallet: signer, waitTimeoutMs: Math.max(5_000, deadline - Date.now() - 3_000),
@@ -157,6 +163,19 @@ export function registerStockTools(ctx) {
           count("stocks", value); // until this call ends
           day = reserveDay(side);
           if (tally) await tally.add(value); // under the state lock (./treasury-tools.mjs)
+          // a buy: what payments signed and not settled yet still need, read again, beside what the open loans keep and
+          // what other sessions are sending out, and the buy recorded, in one step under the payments' lock (GHSA-w3r9:
+          // the read above came before the plan's, and the buy was recorded nowhere, so a payment another session of the
+          // wallet signed meanwhile was left without its USDG). A payment recorded once the buy stands counts it as spent.
+          if (side === "buy" && buyOutflow) {
+            const loansKept = p.keep > keepPre ? p.keep - keepPre : 0n;
+            try { out = await buyOutflow({ kind: "a stock buy", amount: p.amountIn, balance: p.held.usdg, loansKept, deadline }); } catch (e) {
+              if (e?.code !== "KEEP_BACK") throw new T.StockTradeError("STATE", `stock buy: PRIORS_STATE_DIR's lock could not be taken (${e?.message || e}): call stock_buy again in a moment`);
+              const parts = [e.loansKept > 0n ? `${amt(e.loansKept)} USDG for agent #${S.agentId}'s open loans` : null, e.signedOut > 0n ? `${amt(e.signedOut)} USDG for signed payments not settled yet` : null, e.elsewhere > 0n ? `${amt(e.elsewhere)} USDG that another session of this wallet is sending out` : null].filter(Boolean).join(" and ");
+              const room = e.balance > e.kept ? e.balance - e.kept : 0n;
+              throw new T.StockTradeError("KEEP_BACK", `stock buy: this would leave ${amt(e.balance > p.amountIn ? e.balance - p.amountIn : 0n)} USDG in the wallet, under the ${amt(e.kept)} USDG it keeps back (${parts}; read again right before the buy is signed: another session of this wallet signed a payment or is sending USDG out meanwhile): at most ${amt(room)} USDG can buy now`);
+            }
+          }
         },
         // a sale planned again after its approval: held to the session's total at its new quote, and counted at it when
         // that is more (GHSA-c4xq-qmpq-6xmm; a buy's value is its amount, the same)
@@ -186,6 +205,7 @@ export function registerStockTools(ctx) {
       if (!went.length) { swapSent = false; throw fail(`${name} stopped before anything was sent: ${why(e)}. ${NOTHING}`); }
       throw fail(`${name}: sent ${went.join(", ")}, then: ${why(e)}. Nothing more was sent. Check wallet_balance before trying again.`);
     } finally {
+      await endOutflow(out);
       // the swap counts once it was signed to go (it may land): the session's total for good, the day's count
       if (swapSent && value !== null) session.stocks += value;
       if (day) ledger.settle(day, side === "buy" && swapSent ? 1n : 0n, side === "sell" && swapSent ? 1n : 0n);

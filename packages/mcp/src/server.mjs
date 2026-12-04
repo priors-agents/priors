@@ -652,22 +652,27 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     : `this could bring what was borrowed today (UTC) for ${dayWho(e)} to ${usd(e.used + e.want)}, above its limit of ${usd(e.cap)} a day (PRIORS_MAX_BORROW_DAY_USD). ${usd(e.used)} was borrowed today, counting every session and restart; the limit starts again at 00:00 UTC. Nothing was borrowed or signed. Paying without borrowing (pay_url with no max_borrow_usd) is not held by this limit.`);
   /**
    * Right before a borrow this server reserved (`r`, daily.mjs reserve) is sent: the day's borrow limit with the pool's
-   * record of the agent's loans. What the pool lent agent PRIORS_AGENT_ID since 00:00 UTC counts, whichever client took
-   * it (another Priors client such as AgentKit, or a server with its own state directory, whose borrows never reach
-   * these files), plus what the ledger holds that the pool does not show yet; a loan on both counts once (daily.mjs
-   * holdsWithPool). The loans are read within a request's time (credit.loansSince); a read that fails refuses the
-   * borrow, never counted as none. `nothing`: what was not done; `lead`: the words before "what was borrowed today".
+   * record of the loans of `agent`, the agent the borrow is a loan of (PRIORS_AGENT_ID's, or the one line_key_spend
+   * names, GHSA-c77c). What the pool lent that agent since 00:00 UTC counts, whichever client took it (another Priors
+   * client such as AgentKit, or a server with its own state directory, whose borrows never reach these files), plus what
+   * the ledger holds that the pool does not show yet; a loan on both counts once (daily.mjs holdsWithPool). The ledger is
+   * PRIORS_AGENT_ID's, where every borrow of this server is counted, a payment through another agent's key too: for that
+   * agent its entries count beside the agent's own loans, too much, never too little. The loans are read within a
+   * request's time (credit.loansSince); a read that fails refuses the borrow, never counted as none. `nothing`: what was
+   * not done; `lead`: the words before "what was borrowed today".
    */
-  async function poolHolds(r, nothing, lead = "this could bring") {
+  async function poolHolds(r, nothing, lead = "this could bring", agent = dayAgent) {
     if (!ledger || !r || dayBorrowCap === null || !(r.borrowed > 0n)) return;
-    const who = `agent #${dayAgent}`;
+    const who = `agent #${agent}`;
+    const files = (more) => (agent === dayAgent ? `this server's count holds ${more} more that the pool does not show yet`
+      : `the day's count of agent #${dayAgent} in PRIORS_STATE_DIR, where this server counts a payment through any agent's key, holds ${more} more that the pool does not show as ${who}'s`);
     try {
       await ledger.holdsWithPool(r, `agent-${dayAgent}`, (since) => {
         if (typeof credit.loansSince !== "function") throw new Error("this server's chain reader has no read of the agent's loans");
-        return withinTime(credit.loansSince(dayAgent, since), requestTimeoutMs);
+        return withinTime(credit.loansSince(agent, since), requestTimeoutMs);
       });
     } catch (e) {
-      if (e?.code === "DAY_LIMIT") throw new ToolError(`${lead} what was borrowed today (UTC) for ${who} to ${usd(e.used + e.want)}, above its limit of ${usd(e.cap)} a day (PRIORS_MAX_BORROW_DAY_USD). ${usd(e.used)} was borrowed today: the pool lent ${who} ${usd(e.pool)} since 00:00 UTC (every loan of the agent counts, whichever client took it), and this server's count holds ${usd(e.used > e.pool ? e.used - e.pool : 0n)} more that the pool does not show yet; the limit starts again at 00:00 UTC. ${nothing}`);
+      if (e?.code === "DAY_LIMIT") throw new ToolError(`${lead} what was borrowed today (UTC) for ${who} to ${usd(e.used + e.want)}, above its limit of ${usd(e.cap)} a day (PRIORS_MAX_BORROW_DAY_USD). ${usd(e.used)} was borrowed today: the pool lent ${who} ${usd(e.pool)} since 00:00 UTC (every loan of the agent counts, whichever client took it), and ${files(usd(e.used > e.pool ? e.used - e.pool : 0n))}; the limit starts again at 00:00 UTC. ${nothing}`);
       if (e?.code === "POOL_UNREAD") throw new ToolError(`today's borrow limit (${usd(dayBorrowCap)} a day for ${who}, PRIORS_MAX_BORROW_DAY_USD) counts every loan the pool made the agent today, whichever client took it, and those loans could not be read from the pool (${explain(e.cause ?? e)}): try again in a minute. ${nothing}`);
       throw new ToolError(`today's count could not be read in PRIORS_STATE_DIR (${explain(e)}). ${nothing}`);
     }
@@ -1083,8 +1088,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   /**
    * The check and the record of `amount` leaving the wallet (`kind`: "a move to Base", "save"), in one step under the
    * state lock. Against `pre.balance` (read before: signing a payment moves nothing; null when not read), what payments
-   * signed on Robinhood Chain and not settled hold (read now), Autopay's `pre.autopayKept` (read before) and what other
-   * sessions are sending out. `whenKept` (save): checked only when something is kept. `extra()` runs in the same step
+   * signed on Robinhood Chain and not settled hold (read now), Autopay's `pre.autopayKept` (read before), what the
+   * agent's open loans keep (`pre.loansKept`, stock_buy's rule; none by default) and what other sessions are sending
+   * out. `whenKept` (save, the buys): checked only when something is kept. `extra()` runs in the same step
    * (the transfer's record). Throws KEEP_BACK with the figures, nothing recorded; returns the outflow, for endOutflow.
    */
   async function startOutflow({ kind, amount, pre, until, whenKept = false, extra }) {
@@ -1094,7 +1100,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       refresh();
       const signedOut = [...outstanding.values()].filter((v) => live(v, nowS) && onRobinhood(v)).reduce((a, v) => a + v.price, 0n);
       const elsewhere = othersOut().reduce((a, x) => a + x.amount, 0n);
-      const k = { ...pre, signedOut, elsewhere, kept: signedOut + pre.autopayKept + elsewhere };
+      const k = { ...pre, signedOut, elsewhere, kept: signedOut + pre.autopayKept + (pre.loansKept ?? 0n) + elsewhere };
       if (!(whenKept && k.kept === 0n)) {
         if (pre.balance === null) throw keepBackShort({ ...k, unread: true });
         if (amount + k.kept > pre.balance) throw keepBackShort(k);
@@ -1111,7 +1117,17 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     try { await locked(() => writeOutflows(readOutflows().filter((x) => x.id !== out.id))); } catch (_) { /* ends at its until */ }
   }
   /** What a KEEP_BACK refusal keeps, in words (`signedWords`: how the caller names signed payments). */
-  const keptWords = (k, signedWords) => [k.autopayKept > 0n ? `${usd(k.autopayKept)} for Autopay loans due in the next 24 hours` : null, k.signedOut > 0n ? `${usd(k.signedOut)} for ${signedWords}` : null, k.elsewhere > 0n ? `${usd(k.elsewhere)} that another session of this wallet is sending out` : null].filter(Boolean).join(" and ");
+  const keptWords = (k, signedWords) => [k.autopayKept > 0n ? `${usd(k.autopayKept)} for Autopay loans due in the next 24 hours` : null, k.loansKept > 0n ? `${usd(k.loansKept)} for the agent's open loans` : null, k.signedOut > 0n ? `${usd(k.signedOut)} for ${signedWords}` : null, k.elsewhere > 0n ? `${usd(k.elsewhere)} that another session of this wallet is sending out` : null].filter(Boolean).join(" and ");
+  /**
+   * A buy that spends the wallet's USDG on Robinhood Chain (pt_buy, pt_buy_and_deposit, stock_buy, and the treasury's
+   * buys through it), right before it is signed (GHSA-w3r9): what payments signed there and not settled still need and
+   * what other sessions are sending out (and `loansKept`, stock_buy's), against `balance` (read just before, or null
+   * when nothing was held then: checked only when something is held, as save's), checked and the buy recorded in one
+   * step under the payments' lock (startOutflow). A payment another session records once the buy is decided counts it as
+   * spent. The buy kept nothing for Autopay before and keeps nothing for it now. Throws KEEP_BACK as startOutflow;
+   * returns the outflow, for endOutflow once the call ends.
+   */
+  const buyOutflow = ({ kind, amount, balance, loansKept = 0n, deadline }) => startOutflow({ kind, amount, pre: { autopayKept: 0n, loansKept, balance }, until: outflowUntil(deadline ?? Date.now() + callBudgetMs), whenKept: true });
 
   const startFlight = baseOn ? readFlight() : null;
   if (startFlight) session.bridged += startFlight.amount; // what the previous process may have moved counts here too
@@ -1237,6 +1253,17 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     const used = await Promise.allSettled(entries.map(([nonce]) => withinTime(bridge.authorizationUsed(nonce), 5_000)));
     entries.forEach(([nonce, e], i) => { if (used[i].status === "fulfilled" && used[i].value === true) ended.push(nonce); else held += e.amount; });
     await dropSettling(ended);
+    return held;
+  }
+  /** Under the payments' lock (synchronous): what baseCommitted counts, from the file as it is now and the settling
+   *  holds as its last read left them (a hold another session added since counts until a read shows it ended). For a
+   *  step that must see every Base payment recorded before it (return_to_robinhood's, GHSA-w3r9). */
+  function baseCommittedNow() {
+    const nowS = Math.floor(Date.now() / 1000);
+    refresh();
+    let held = [...outstanding.values()].filter((v) => live(v, nowS) && !onRobinhood(v)).reduce((a, v) => a + v.price, 0n);
+    for (const [nonce, e] of readSettling()) if (!settlingBase.has(nonce)) settlingBase.set(nonce, e);
+    for (const e of settlingBase.values()) if (nowS <= e.validBefore + X.SKEW_SECONDS) held += e.amount;
     return held;
   }
   /**
@@ -2639,10 +2666,27 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       count("bridged", amount);
       let rec = null, r;
       try {
-        r = await bridge.returnToRobinhood({ amount, maxFeeBps: maxBridgeFeeBps, timeoutMs: bridgeTimeoutMs, pollUntil: deadline - BRIDGE_MARGIN_MS, onSigned: async (t) => { rec = await recordFlight(t); } });
+        r = await bridge.returnToRobinhood({ amount, maxFeeBps: maxBridgeFeeBps, timeoutMs: bridgeTimeoutMs, pollUntil: deadline - BRIDGE_MARGIN_MS,
+          // Read again right before the authorization leaves, and the transfer recorded in the same step under the
+          // payments' lock (GHSA-w3r9): the read above came before Relay's quote, and a Base payment another session of
+          // the wallet signed meanwhile needs its USDC too. One recorded before this step is counted here; one recorded
+          // after it counts the return (baseHeld). The float is read first (a payment signed moves nothing), and what is
+          // held is read twice: settled holds dropped (baseCommitted), then the file as it is under the lock.
+          onSigned: async (t) => {
+            await baseCommitted();
+            const floatNow = await bridge.floatOf(wallet.address);
+            await locked(() => {
+              const heldNow = baseCommittedNow();
+              if (amount + heldNow > floatNow) throw Object.assign(new Error("the Base float no longer leaves room for the return"), { code: "BASE_KEPT", float: floatNow, held: heldNow });
+              recordFlightNow(t);
+            }, { must: true });
+            rec = t;
+          } });
       } catch (e) {
         if (!rec || e?.moved === false) {
           if (rec) await clearFlight(rec);
+          const kb = e?.code === "BASE_KEPT" ? e : e?.cause?.code === "BASE_KEPT" ? e.cause : null;
+          if (kb) throw new ToolError(`The Base float holds ${X.formatUsdg(kb.float)} USDC, of which ${X.formatUsdg(kb.held)} is held for signed payments on Base not settled yet (read again right before the return's authorization left: another session of this wallet signed a payment on Base meanwhile): at most ${X.formatUsdg(kb.float > kb.held ? kb.float - kb.held : 0n)} can move back now. Nothing left the Base float.`);
           if (otherSession(e)) throw new ToolError("Another session of this wallet has a transfer to or from Base in flight. Nothing was signed or sent: check wallet_balance in a minute.");
           throw new ToolError(`${explain(e)}. Nothing left the Base float.`);
         }
@@ -2862,6 +2906,13 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     // A PT buy leaves the USDG that payments signed and not settled yet still need (heldForPayments, kept back as save,
     // stock_buy, first_line and the market tools keep it): a buy never spends it from under them (GHSA-hx6h-j9hm-9gvr).
     const heldWords = (held, have) => `${usd(held)} of the wallet's USDG is held for signed payments that have not settled yet; at most ${usd(have > held ? have - held : 0n)} can buy PT-USDG now. Nothing was signed or sent.`;
+    /** A PT buy's check right before it is signed (buyOutflow) refused, in words (`name`: the tool). */
+    const buyRefused = (e, name) => {
+      if (e?.code !== "KEEP_BACK") return new ToolError(`${name} could not take PRIORS_STATE_DIR's lock (${explain(e)}). Nothing was signed or sent: call ${name} again in a moment.`);
+      if (e.unread) return new ToolError(`Another session of this wallet signed a payment or started sending USDG out while ${name} read what it keeps. Nothing was signed or sent: call ${name} again.`);
+      if (e.elsewhere === 0n) return new ToolError(heldWords(e.signedOut, e.balance));
+      return new ToolError(`The wallet holds ${usd(e.balance)} on Robinhood Chain and keeps ${keptWords(e, "signed payments not settled yet")}: at most ${usd(e.balance > e.kept ? e.balance - e.kept : 0n)} can buy PT-USDG now. Nothing was signed or sent.`);
+    };
     const USDG_BAL = new ethers.Interface(["function balanceOf(address) view returns (uint256)"]);
     async function usdgHeld(account) {
       try { return USDG_BAL.decodeFunctionResult("balanceOf", await withinTime(provider.call({ to: P.PT_USDG.usdg, data: USDG_BAL.encodeFunctionData("balanceOf", [account]) }), requestTimeoutMs))[0]; } catch (e) {
@@ -2872,8 +2923,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     const boughtNothing = (units) => ` The buy did nothing: its ${usd(units)} does not count against PRIORS_MAX_PT_TOTAL_USD.`;
 
     /** One trade from the configured wallet: the SDK's calls, sent in order (each simulated, then waited for). `count` is
-     *  serial's: a buy's amount counts against PRIORS_MAX_PT_TOTAL_USD from its check until the call ends. */
-    async function ptTrade(kind, amount, slippage_bps, dry_run, market, count, floor) {
+     *  serial's: a buy's amount counts against PRIORS_MAX_PT_TOTAL_USD from its check until the call ends; `deadline`,
+     *  serial's: a buy's record (buyOutflow) stands until then at most. */
+    async function ptTrade(kind, amount, slippage_bps, dry_run, market, count, floor, deadline) {
       const signer = needWallet(`pt_${kind}`);
       let units = null;
       if (kind === "buy") {
@@ -2902,12 +2954,13 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         try { b = await pt.trade(kind, o); } catch (e) { throw asked(e); }
         return [termsLine(b.quote), `Nothing was sent. From ${b.account}, ${b.calls.length} call${b.calls.length > 1 ? "s" : ""} in order:`, callsText(b), minLine(b), ...b.warnings.map((w) => `Note: ${w}.`)].join("\n");
       }
+      // what payments signed and not settled yet still need stays (GHSA-hx6h), checked with this buy's record in one step
+      // under the payments' lock right before it is signed: a payment another session of the wallet records once the buy
+      // is decided counts it as spent (GHSA-w3r9; read once and recorded nothing before)
+      let out = null;
       if (units !== null) {
-        const held = heldForPayments();
-        if (held > 0n) {
-          const have = await usdgHeld(signer.address);
-          if (have < units + held) throw new ToolError(heldWords(held, have));
-        }
+        const have = heldForPayments() > 0n || othersOut().length ? await usdgHeld(signer.address) : null;
+        try { out = await buyOutflow({ kind: "a PT-USDG buy", amount: units, balance: have, deadline }); } catch (e) { throw buyRefused(e, "pt_buy"); }
       }
       // what left the wallet is counted even when the answer is lost: a send that started may have landed (GHSA-549m:
       // it was given back as "nothing sent" with the bare transport error). The SDK signs each step here first, so it
@@ -2919,6 +2972,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       if (units !== null) session.ptBought += units;
       let r;
       try { r = await pt.trade(kind, { ...o, wallet: signer, onSend: (h) => sent.push(h) }); } catch (e) {
+        await endOutflow(out);
         const why = clean(e?.shortMessage || e?.message || String(e), 300);
         const done = Array.isArray(e?.hashes) ? e.hashes : [];
         const was = (list) => `${list.length} transaction${list.length > 1 ? "s were" : " was"} sent (${list.join(", ")})`;
@@ -2932,6 +2986,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         if (went.length) throw new ToolError(`${was(went)}, then: ${why}.${units !== null ? boughtNothing(units) : ""} Check pt_position and wallet_balance before trying again.`);
         throw asked(e);
       }
+      await endOutflow(out);
       const done = kind === "buy" ? `Bought about ${nf(r.quote.expectedOutText)} PT-USDG (at least ${nf(r.quote.minOutText)}) with ${usd(units)}`
         : kind === "sell" ? `Sold ${nf(r.quote.amountInText)} PT-USDG for about ${nf(r.quote.expectedOutText)} USDG (at least ${nf(r.quote.minOutText)})`
         : `Redeemed ${nf(r.quote.amountInText)} PT-USDG for ${nf(r.quote.expectedOutText)} USDG`;
@@ -2943,7 +2998,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       description: `Buy PT-USDG (Pendle's principal token for USDG, redeemable 1:1 for USDG on ${P.PT_USDG.maturity.slice(0, 10)}) with the configured wallet's USDG, through Pendle's router: an approval of exactly that USDG, then the swap, paying the PT-USDG to this wallet with a minimum out. Held to maturity it pays a fixed amount of USDG; sold earlier, it gets the market's rate then, which can be lower. Moves real money: quote it (pt_quote), state the amount and what it buys to the user and get their go-ahead first; dry_run: true lists the calls without sending. Needs ETH for gas.`,
       inputSchema: { amount_usdg: z.number().positive().describe("USDG to spend, in US dollars (required, no default)."), slippage_bps: slippage, min_out_pt: z.number().positive().optional().describe("The least PT-USDG to accept, e.g. pt_quote's \"at least\": a fresh quote under it is refused before anything is signed."), dry_run: dryRun },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    }, serial(async ({ amount_usdg, slippage_bps, min_out_pt, dry_run }, _deadline, count) => ptTrade("buy", amount_usdg, slippage_bps, dry_run, undefined, count, min_out_pt)));
+    }, serial(async ({ amount_usdg, slippage_bps, min_out_pt, dry_run }, deadline, count) => ptTrade("buy", amount_usdg, slippage_bps, dry_run, undefined, count, min_out_pt, deadline)));
 
     tool("pt_sell", {
       title: "Sell PT-USDG for USDG",
@@ -3074,10 +3129,15 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
           sig = await signer.signTypedData(domain, CONSENT_TYPES, consent);
         } catch (e) { if (e instanceof ToolError) throw e; throw new ToolError(`the pool consent could not be made just now (${explain(e)}). ${nothing}`); }
         const calls = ONE.calls(encode, p, { conf, account: me, agentId: id, root: r.root, consent, sig }).map((c) => ({ ...c, value: 0n }));
+        // checked again with the buy's record in one step under the payments' lock, right before the first transaction
+        // (GHSA-w3r9, as pt_buy): the payments read above may have grown meanwhile
+        let out;
+        try { out = await buyOutflow({ kind: "a PT-USDG buy", amount: units, balance: r.usdgHave, deadline: _deadline }); } catch (e) { throw buyRefused(e, "pt_buy_and_deposit"); }
         const sent = [];
         session.ptBought += units;
         let hashes;
         try { hashes = await P.sendCalls(provider, signer, calls, me, { onSend: (h) => sent.push(h), recheck: "pt_position and stock_position" }); } catch (e) {
+          await endOutflow(out);
           const why = clean(e?.shortMessage || e?.message || String(e), 300);
           const done = Array.isArray(e?.hashes) ? e.hashes : sent.filter(Boolean);
           const was = (list) => `${list.length} transaction${list.length > 1 ? "s were" : " was"} sent (${list.join(", ")})`;
@@ -3090,6 +3150,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
           if (done.length) throw new ToolError(`${was(done)}, then: ${why}.${bought || boughtNothing(units)} Check pt_position and stock_position before trying again.`);
           throw new ToolError(`${why}. ${nothing}`);
         }
+        await endOutflow(out);
         let after = null;
         try { [after] = await oc(VAULT, "getPosition", [id]); } catch (_) { after = null; }
         return [after && Number(after.status) === 1
@@ -3338,8 +3399,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         if (gas.price !== null && gas.price !== undefined && gas.eth < GAS * gas.price) throw new ToolError(`This wallet (${me}) holds ${ethers.formatEther(gas.eth)} ETH on Robinhood Chain, and the payment's transaction needs up to ${ethers.formatEther(GAS * gas.price)} ETH for gas (its limit, ${gasText}): the operator pays its own gas. Nothing was signed or sent: add ETH to this wallet on Robinhood Chain (chain 4663), then call line_key_spend again.`);
 
         // one transaction, simulated again just before it is signed; counted from its broadcast (onSend) on
-        // the day's borrow limit with the pool's record of the agent's loans today, right before the payment is signed
-        await poolHolds(day, nothing, `this ${usd(units)} payment is a loan of the agent, and would bring`);
+        // the day's borrow limit with the pool's record of the paying agent's loans today (agent_id's when it names another
+        // agent, GHSA-c77c), right before the payment is signed
+        await poolHolds(day, nothing, `this ${usd(units)} payment is a loan of the agent, and would bring`, id);
         let hashes;
         try { hashes = await P.sendCalls(provider, spender, [call], me, { onSend: () => { sent = true; }, recheck: "line_key_status and credit_status" }); } catch (e) {
           const why = (y) => clean(y?.shortMessage || y?.message || String(y), 300);
@@ -4252,6 +4314,19 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       return { status: r.status, body: j && typeof j === "object" && !Array.isArray(j) ? j : null };
     }
     const boardWhy = (res) => `${res.body && typeof res.body.error === "string" ? oneLine(res.body.error, 300) : "it gave no reason"} (HTTP ${res.status})`;
+    /** The board's request `q` (its answer `b` for request `id`, hash-checked) held to its agent owner's own signature
+     *  (GHSA-5wgw-3rp2-7j48): the LineRequest signature the board's answer for one request carries, checked as the board
+     *  checks a request it lists (./line-market.mjs verifyRequest: its time, a signer that is the agent's owner in the
+     *  ERC-8004 registry now, by its key or by its isValidSignature). Its hash alone says only that the board named that
+     *  copy. A refusal says why, before anything is signed; a chain unread, that it could not be checked. */
+    async function ownersRequest(id, q, b) {
+      const not = (why) => new ToolError(`Request ${id} is not agent #${q.agentId}'s owner's own: ${why}, so only the line board's word stands behind its terms. ${NOTHING}`);
+      if (b.signature === undefined || b.signature === null) throw not("the line board's answer carries no LineRequest signature for it");
+      try { await withinTime(LM.verifyRequest({ request: q, signature: b.signature }, { ownerOf: ownerNow, isValidSignature: takesSignature }), 15_000); } catch (e) {
+        if (e instanceof LM.LineError && e.status !== 503) throw not(`its LineRequest signature does not hold as the board checks a request it lists (${e.message})`);
+        throw new ToolError(UNREAD(`agent #${q.agentId}'s owner, for request ${id}'s signature`));
+      }
+    }
     // Score v2's verdict for a line from a root, as the board gives it with ?backer= (the hosted line_take's words)
     const verdictOf = (v) => (!v || typeof v !== "object" ? null : v.counts === "now" || v.counts === "never" ? { counts: v.counts } : (v.counts === "from" || v.counts === "switch") && Number.isSafeInteger(v.from) && v.from > 0 ? { counts: v.counts, from: v.from } : null);
     function verdictText(v, root, agent) {
@@ -4357,6 +4432,8 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         try { rootSigned = await withinTime(LM.contractSigned(r.owner, LM.MARKET_DOMAIN, LM.OFFER_TYPES, f, offerSig, { isValidSignature: takesSignature }), 15_000); } catch (_) { throw new ToolError(UNREAD(`root #${root}'s owner's isValidSignature`)); }
       }
       if (!rootSigned) throw new ToolError(`Offer ${oid} is not root #${root}'s own: its LineOffer signature is not its owner's (${r.owner}), by its key or by its isValidSignature (ERC-1271), so only the line board's word stands behind its terms. ${NOTHING}`);
+      // and the request the offer was held to above is the agent owner's own: its LineRequest signature (GHSA-5wgw-3rp2-7j48)
+      await ownersRequest(id, q, b);
       // what Score v2 would say of a line from that root (the board's ?backer=): none when it is not read, never a guess
       let verdict = null;
       try { const v = await board(`/${id}?backer=${root}`); verdict = v.status === 200 && v.body ? verdictOf(v.body.verdict) : null; } catch (_) { verdict = null; }
@@ -4571,6 +4648,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       if (!same(r.owner, me.address)) throw new ToolError(`#${root} is owned by ${r.owner} in the ERC-8004 registry, not by ${me.address}: only the root's owner signs its offer. ${NOTHING}`);
       if (!r.isRoot) throw new ToolError(`#${root} is not a root of the pool: only a root backs a line. ${NOTHING}`);
       if (BigInt(units) > r.free) throw new ToolError(`Root #${root}'s free backing is ${amount(r.free)} USDG now: an offer is at most that. ${NOTHING}`);
+      // the request whose line, premium and end the offer was held to above is the agent owner's own: its LineRequest
+      // signature (GHSA-5wgw-3rp2-7j48; a dry run too)
+      await ownersRequest(id, q, b);
       // beside its offers standing on the board (on a request that took none), as Go mode counts them
       let standing = null;
       try {
@@ -4760,7 +4840,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   if (MKT) MKT.registerMarketTools({ tool, serial, needWallet, wallet, provider, fetchImpl, credit, locked, stateDir, withinTime, ToolError, callBudgetMs, settings: market, record: marketRec, addresses, pollMs: deps.marketPollMs, heldForPayments });
 
   // ---- the stock tools (PRIORS_STOCKS=on and PRIORS_STOCKS_ELIGIBLE=yes; ./stock-tools.mjs) -------------------------
-  const stockApi = stocksOn ? STK.registerStockTools({ tool, serial, needWallet, wallet, provider, credit, session, heldForPayments, withinTime, ToolError, dollars, stateDir, settings: stocks }) : null;
+  const stockApi = stocksOn ? STK.registerStockTools({ tool, serial, needWallet, wallet, provider, credit, session, heldForPayments, buyOutflow, endOutflow, withinTime, ToolError, dollars, stateDir, settings: stocks }) : null;
   if (treasury && stockApi) TRS.registerTreasuryTools({ tool, serial, needWallet, provider, heldForPayments, ToolError, settings: treasury, locked, trade: stockApi.trade });
 
   // ---- the strategy board's reads (PRIORS_STRATEGIES=on; ./strategy-tools.mjs): GETs only, nothing signed --------------

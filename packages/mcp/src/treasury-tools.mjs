@@ -164,7 +164,8 @@ export function registerTreasuryTools(ctx) {
   // are the files of its own directory (a rule set again has another, so its total starts again), each named by the
   // units it charged, this process and a random part, written under a temporary name of this process and renamed into
   // place; what the rule moved is their sum. The check that a charge fits the rule and the charge itself run under the
-  // state lock (tallyFor), so two servers cannot both pass the rule's total; a charge given back is its file removed.
+  // state lock (tallyFor), and a trade whose charge no longer fits is refused there, so two servers cannot both pass the
+  // rule's total; a charge given back is its file removed.
   const CHARGE = /^([0-9]{1,30})-[0-9]+-[0-9a-f]+\.c$/;
   const chargeDir = (raw) => join(TS.dir, `agent-${TS.agentId}.charges`, `${raw.setAt}-${raw.buffer}-${raw.perTrade}-${raw.total}`);
   function chargesOf(raw) {
@@ -222,23 +223,33 @@ export function registerTreasuryTools(ctx) {
     const charges = [];
     const same = (k) => !!k && !k.problem && ["buffer", "perTrade", "total"].every((f) => k.raw[f] === planned.raw[f]) && k.raw.setAt === planned.raw.setAt;
     return {
-      // The rule read with its charges, the month reserved and this charge written as a file of its
-      // own, in one step under the state lock every server of the wallet takes, so two servers ticking at once cannot both
-      // pass the rule's total (before, one total rewritten by each erased the other's charge, and the rule then traded past
-      // it). Not taken within 2 s: nothing is charged, and nothing is traded.
+      // The rule read with its charges, the check that this charge fits what is left of the rule's total, the month
+      // reserved and this charge written as a file of its own, in one step under the state lock every server of the wallet
+      // takes (before 0.21.4, one total rewritten by each erased the other's charge). A charge that no longer fits is
+      // refused here, before anything is signed (GHSA-8rmr-7h6m-xvj9: 0.21.0 to 0.21.5 held it to what was left and let
+      // the trade go on, so two servers that planned at the same moment both traded and passed the total). Not taken
+      // within 2 s: nothing is charged, and nothing is traded.
       async add(units) {
         const under = async (fn) => { try { await locked(fn, { must: true }); } catch (e) { if (e instanceof T.StockTradeError) throw e; throw new T.StockTradeError("RULE", `stock ${side}: the treasury's rule could not be locked in PRIORS_STATE_DIR (${e?.message || e})`); } };
         await under(() => {
           const now = readRule();
           if (!same(now)) throw new T.StockTradeError("RULE", `stock ${side}: the treasury's rule changed while this pass ran (treasury_set), so nothing is traded on the one it read`);
+          // what is left of the rule's total now (held to this server's caps, as the pass planned against it), and what
+          // other passes charged to it since this one read it (its own charges taken out)
+          const room = now.rule.total > now.rule.used ? now.rule.total - now.rule.used : 0n;
+          const others = now.rule.used - planned.rule.used - charges.reduce((s, c) => s + c.added, 0n);
+          // a trade that no longer fits is refused. The one exception: nothing else was charged since this pass read the
+          // rule, so the room is the one its plan was sized to, and only a sale's quote can come out a little above it (the
+          // pool's quote over the plan, or the sale planned again after its approval); its charge stops at the total below
+          if (units > room && others > 0n) throw new T.StockTradeError("RULE", `stock ${side}: the treasury's rule has ${amt(room)} USDG left of its total of ${amt(now.rule.total)}, under this trade's ${amt(units)} USDG: another server of this wallet traded on the rule after this pass read it`);
           let day;
           try { day = monthLedger(signer).reserve(units, 0n); } catch (e) {
             if (e?.code === "DAY_LIMIT") throw new T.StockTradeError("MONTH", `stock ${side}: this would bring what the treasury moved this UTC month to ${amt(e.used + e.want)} USDG, above the ${amt(e.cap)} this server allows (PRIORS_TREASURY_MAX_TOTAL_USD)`);
             throw new T.StockTradeError("MONTH", `stock ${side}: what the treasury moved this month could not be kept in PRIORS_STATE_DIR (${e?.message || e}): fix that directory`);
           }
-          // the rule's own count stops at its total (a sale's quote can come out a little above what the plan had left, and
-          // a rule that says it moved more than its total is refused as out of shape); the month counts every unit
-          const room = now.raw.total > now.raw.used ? now.raw.total - now.raw.used : 0n, added = units < room ? units : room;
+          // the rule's own count stops at its total (a rule that says it moved more than its total is refused as out of
+          // shape); the month counts every unit
+          const added = units < room ? units : room;
           let file = null;
           if (added > 0n) {
             try { file = writeCharge(now.raw, added); } catch (e) {

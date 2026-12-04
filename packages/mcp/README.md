@@ -117,7 +117,10 @@ for that withdrawal. `save` keeps the USDG that signed, unsettled payments still
 whose window opens in the next 24 h will pull (`PRIORS_AUTOPAY_RESERVE`), as `pay_url` and `fund_base` do.
 (0.21.4) It reads the signed payments after Autopay's read and records the save with that check in one step under
 the state file's lock, and a payment on Robinhood Chain that another session signs while the save is being sent counts
-it as spent: it is sent only if it fits beside it.
+it as spent: it is sent only if it fits beside it. (0.21.5) `pt_buy`, `pt_buy_and_deposit` and `stock_buy` keep
+back what signed payments still need the same way: right before the buy is signed they read those payments again and
+record the buy with that check in one step under the same lock, and a payment another session signs while the buy is
+being sent counts it as spent.
 
 `PRIORS_SAVINGS_VAULT=off` stops `save` and the automatic top-ups, not the way out: `savings` and `unsave` keep working
 on the default vault. Pointing `PRIORS_SAVINGS_VAULT` at another vault means trusting that vault (the only check is a
@@ -166,14 +169,17 @@ registry, and posts it to the board (`PRIORS_LINE_BOARD_URL`):
 | Tool | What it signs and posts |
 |---|---|
 | `line_ask(agent_id?, line_usd, max_premium_bps, term_days, days?)` | the agent's request: the line in USDG, the most premium its owner would pay a backer (at most the pool's cap, 200 bps per 30 days), the term (1 to 90 days) and how long the request stands (1 to 30 days, 7 by default) |
-| `line_take(request_id, offer_id)` | its take of one offer on that request: the pool's own consent for the offer's root alone, at the agent's nonce, with the offer's premium as its cap and a deadline six days on, only for an offer within the request's own premium cap and line and signed by the root's owner; the answer says what taking does to the agent's line |
+| `line_take(request_id, offer_id)` | its take of one offer on that request: the pool's own consent for the offer's root alone, at the agent's nonce, with the offer's premium as its cap and a deadline six days on, only for an offer within the request's own premium cap and line and signed by the root's owner, on a request the agent's owner signed; the answer says what taking does to the agent's line |
 
 Each is checked first as the hosted tools check it, and refused with their reasons before anything is signed: a key
 that does not own the agent, a request outside the board's rules, an offer not on the request or ended, an offer above
 the request's own premium cap or line (the consent's cap is the offer's premium), a request already taken or unknown, a
 root that is no longer a root or no longer its signer's. `line_take` also takes an offer only under its root owner's own
 LineOffer signature, its key's or its `isValidSignature`'s (ERC-1271), recovered here rather than taken on the board's
-word. Neither moves money. Asking
+word. (0.21.6) `line_take` and `line_offer` (below) also act only on a request whose LineRequest signature, which the
+board's answer for that request carries, is its agent owner's (its key's or its `isValidSignature`'s), checked here as
+the board checks a request it lists: before 0.21.6 they checked only that the board's copy hashed to the id asked
+(GHSA-5wgw-3rp2-7j48). Neither moves money. Asking
 promises no line: a backer may offer, or not, and once a take is posted the root's owner sends the line from its own
 wallet, or not. Without the switch nothing changes: no tool, no sentence in the instructions, and
 `PRIORS_LINE_BOARD_URL` is not read.
@@ -186,7 +192,7 @@ lines on the line board and send them from that wallet:
 
 | Tool | What it does |
 |---|---|
-| `line_offer(request_id, root_id, amount_usd, premium_bps?, days?, dry_run?)` | checks an offer from the root on an open request as the hosted `line_offer` does, and against the root's offers standing on the board; says what the offer can become under the pool's rules and what Score v2 would say of a line from that root, then signs the LineOffer and posts it |
+| `line_offer(request_id, root_id, amount_usd, premium_bps?, days?, dry_run?)` | checks an offer from the root on an open request as the hosted `line_offer` does (from 0.21.6, on a request its agent's owner signed), and against the root's offers standing on the board; says what the offer can become under the pool's rules and what Score v2 would say of a line from that root, then signs the LineOffer and posts it |
 | `line_send(request_id, dry_run?)` | sends the line of an offer of the root that the agent's owner took, only when the offer is one this wallet signed (its LineOffer signature recovered here): the pool's `vouchWithConsent` exactly as the board's acceptance prints it, checked byte for byte, simulated, then sent from this wallet |
 | `line_back_own(root_id, agent_id, amount_usd, premium_bps?, dry_run?)` | backs an agent this wallet owns from a root it owns, the agent's consent signed here |
 
@@ -456,6 +462,11 @@ rule file that isn't one this server wrote (a field out of shape, another agent'
 (0.21.4) Each charge is a file of its own in the state directory, written under a temporary name of its process and
 checked against the rule's total under the state file's lock, so two servers of one wallet never lose a charge or pass
 the rule's total.
+(Corrected 2026-12-04: 0.21.4 and 0.21.5 never lost a charge, but they cut one that no longer fit what was left of the
+total to what was left and let its trade go on, so two servers that planned at the same moment could pass the rule's
+total, GHSA-8rmr-7h6m-xvj9. Since 0.21.6 such a trade is refused before anything is signed. A sale whose quote comes
+out a little above what its own pass planned, with nothing else charged to the rule since, still goes, its charge
+stopping at the total.)
 `treasury_set` runs one money call at a time, after the state directory's check, as the trades do.
 
 | Setting | Meaning | Default |
@@ -509,7 +520,10 @@ pays those sellers from it. Without both settings nothing changes.
   deliver, so at the default cap a return delivers at least the amount less 1% (from 0.21.3, through `@priors/x402`
   0.9.0; earlier versions held the cap on Relay's expected output, and the minimum out to 2% under that). Relay is
   asked for 0.5% of slippage, so at the default cap a quote whose expected fee is above about 0.5% is refused: raise
-  the cap to allow it.
+  the cap to allow it. (0.21.5) Right before the signature leaves, what payments signed on Base still need and the
+  float are read again, and the return is recorded with that check in one step under the state file's lock: a Base
+  payment another session signed while Relay's quote was awaited is kept back too, and otherwise nothing leaves the
+  float.
 - One transfer at a time per wallet: while one is on its way (kept on file next to the payments, so a restart or
   another session sees it), `fund_base` and `return_to_robinhood` do nothing; payments, `borrow` and `repay` go on.
   `wallet_balance` and `credit_status` show the float and any transfer in flight, and `credit_status` warns when a
@@ -616,7 +630,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.21.4"],
+      "args": ["-y", "@priors/mcp@0.21.6"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -638,7 +652,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.21.4"],
+      "args": ["-y", "@priors/mcp@0.21.6"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -651,7 +665,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.21.4' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.21.6' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -687,14 +701,16 @@ container, mount the file and give its absolute path. `PRIORS_KEY` still works; 
 the runtime restarts the server. These do not: they count per UTC day for the agent named by `PRIORS_AGENT_ID` (which
 they require: without it the server does not start) and for the wallet whose key signs, across restarts and across
 every process that shares `PRIORS_STATE_DIR`, kept as one file per money call under `<state dir>/daily-agent-<id>/` and
-`<state dir>/daily-wallet-<address>/`. Every `@priors/mcp` server acting for the agent that shares `PRIORS_STATE_DIR`
+`<state dir>/daily-wallet-<address>/`; a `line_key_spend` through another agent's key (its `agent_id`) is counted in
+those same files. Every `@priors/mcp` server acting for the agent that shares `PRIORS_STATE_DIR`
 shares one count, and a key run under another agent id still shares its wallet's. Only those servers' own calls write
 those files, so payments made through another client of the agent's key (another Priors client, or a server with its
 own state directory) are not counted. Borrows are: the borrow limit also counts what the pool lent the agent since
-00:00 UTC, whichever client took it, as AgentKit's `perDay` does. Right before a borrow is sent, the agent's loans of
-the day are read from the pool, and the day's borrowed total is at least what they come to, plus what these files hold
-that the pool does not show yet (a call still in flight, a borrow whose answer was lost); a loan both on file and on
-the pool counts once. If those loans can't be read, nothing is borrowed.
+00:00 UTC, whichever client took it, as AgentKit's `perDay` does. Right before a borrow is sent, the day's loans of
+the agent it is a loan of are read from the pool (for a `line_key_spend` with another `agent_id`, that agent's), and
+the day's borrowed total is at least what they come to, plus what these files hold that the pool does not show yet (a
+call still in flight, a borrow whose answer was lost); a loan both on file and on the pool counts once. If those loans
+can't be read, nothing is borrowed.
 A call counts at the most it may sign or borrow (`max_price_usd`,
 `max_borrow_usd`) while it runs, then at what it did, in the UTC day it ended (a borrow sent just before 00:00 UTC that
 lands after counts in the new day). A call still in flight at 00:00 UTC counts in the new day too, however long its
@@ -739,7 +755,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.21.4"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.21.6"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -751,7 +767,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.21.4"]
+    args: ["-y", "@priors/mcp@0.21.6"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -778,7 +794,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.21.4 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.21.6 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

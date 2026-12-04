@@ -1,5 +1,75 @@
 # @priors/mcp changelog
 
+## 0.21.6 (2026-12-04)
+
+Security fixes (GHSA-8rmr-7h6m-xvj9, reported by @fatima328t, and GHSA-5wgw-3rp2-7j48, reported by @herimamatt), both
+in this package. It still pins `@priors/x402` 0.9.1. The first corrects 0.21.4's entry below, which said two servers
+cannot both pass a treasury rule's total; the second, 0.21.0's on `line_take` and the agent owner's own request: each
+keeps its sentence, with a dated correction.
+
+- **`PRIORS_TREASURY` refuses a trade that no longer fits what is left of the rule's total** (a security fix; 0.21.0
+  and later are affected, with `PRIORS_TREASURY` on and two servers of one wallet on one `PRIORS_STATE_DIR`; before
+  0.21.4 the rule also lost charges, GHSA-cc7h-2xqc-65v9; GHSA-8rmr-7h6m-xvj9, reported by @fatima328t). 0.21.4 counted
+  every charge under the state file's lock, but a charge that no longer fit was cut to what was left, as in every
+  version since 0.21.0, and its trade went on: two servers that planned at the same moment both traded, 100 USDG moved
+  against a rule total of 50, and the rule said 50 (the month's `PRIORS_TREASURY_MAX_TOTAL_USD` held). Under the same
+  lock, a trade whose charge no longer fits what is left of the total is now refused before anything is signed. A sale
+  whose quote comes out a little above what its own pass planned, with nothing else charged to the rule since, still
+  goes, its charge stopping at the total, as before. This is the part of GHSA-cc7h-2xqc-65v9
+  that 0.21.4's fix missed. One case in `scripts/test-treasury-rule.mjs`: two servers on one state directory, both
+  planning before either charges; one buys, the other is refused with nothing signed.
+- **`line_take` and `line_offer` act only on a request its agent's owner signed** (a security fix; 0.19.0 and later
+  are affected for `line_take`, 0.20.0 and later for `line_offer`, with `PRIORS_LINE_BOARD=on`; GHSA-5wgw-3rp2-7j48,
+  reported by @herimamatt). Both read the request from the line board's answer and checked only that its EIP-712 hash
+  was the id asked, never the LineRequest signature that answer carries: a board that answered wrong (a bug, a
+  compromise, or `PRIORS_LINE_BOARD_URL` elsewhere) could name the id of a request the agent's owner never signed, with
+  a higher line and premium cap, and `line_take` signed the pool's consent against it, while `line_offer` took the line,
+  the default premium and the longest stand from it. Before anything is signed, each now checks that signature as the
+  board checks a request it lists: its time, and a signer that is the agent's owner in the ERC-8004 registry now, by its
+  key or by its `isValidSignature` (ERC-1271); otherwise it refuses, `line_offer`'s dry run too. This is the part of
+  GHSA-m4p9-2cg3-q2rh that 0.21.0's fix missed (the request's origin). Cases in `scripts/test-mcp-local-line-take.mjs`
+  (`line_take`) and `scripts/test-mcp-backer-runtime.mjs` (`line_offer`): a request with no signature, a stranger's, or
+  the owner's own over other terms is refused with nothing signed; one signed through a contract owner is offered on.
+
+## 0.21.5 (2026-12-03)
+
+Security fixes (GHSA-c77c-x74r-2hj3 and GHSA-w3r9-559m-hjv2, reported by @animus3d), both in this package. This
+version pins `@priors/x402` 0.9.1 (0.21.3 and 0.21.4 pin 0.9.0). 0.9.1's fixes are in `createUsdgClient`, which no
+tool of this package uses: its MCP client keeps one payment per purchase (GHSA-wwv9-376m-j8vj, reported by @apeirs),
+and its fetch follows no redirect (GHSA-mwxx-qggf-wq7r, @animus3d). No code change in this package for them.
+
+- **`line_key_spend` for another agent counts that agent's loans on the pool against `PRIORS_MAX_BORROW_DAY_USD`** (a
+  security fix; 0.21.2 to 0.21.4 are affected, with `PRIORS_LINE_KEY` on and `PRIORS_MAX_BORROW_DAY_USD` set; earlier
+  versions counted no other client's loans at all, GHSA-wgj8-49x9-3g4v; GHSA-c77c-x74r-2hj3, reported by @animus3d).
+  0.21.2 made the day's borrow limit count the pool's record of the agent's loans today, whichever client took them,
+  but it read the loans of the agent `PRIORS_AGENT_ID` names, whatever agent the borrow was a loan of. `line_key_spend`
+  is the one borrowing tool that takes `agent_id`, so a payment through another agent's key (an agent this wallet owns
+  or is the declared wallet of, its key naming this wallet the operator) did not count that agent's loans taken today
+  through other clients. It reads the loans of the agent it pays for now; the payment is still counted in the day's
+  files of `PRIORS_AGENT_ID`'s agent and of the wallet, as before. One case in `scripts/test-mcp-line-key.mjs`.
+- **`pt_buy`, `pt_buy_and_deposit` and `stock_buy` keep back what another session's signed payments need, checked and
+  recorded under the payments' lock** (a security fix; every earlier version is affected, with two servers of one
+  wallet on one `PRIORS_STATE_DIR`; GHSA-w3r9-559m-hjv2, reported by @animus3d). Each read the USDG that payments
+  signed on Robinhood Chain and not settled still need once, before its transactions, and recorded nothing, so a
+  payment another session of the wallet signed between that read and the swap was left without the USDG it needs: the
+  window 0.21.4 closed for `fund_base`, `pay_url`'s own move to Base and `save`. Each buy is now checked (a stock buy
+  beside what the agent's open loans keep, as before) and recorded in one step under the state file's lock, right
+  before it is signed, and a payment on Robinhood Chain recorded while it stands counts it as spent: it is sent only if
+  the wallet holds it and the buy together, and otherwise the answer says nothing of it was sent. These buys still keep
+  nothing back for Autopay. Cases in `scripts/test-packages.mjs` (`pt_buy`) and `scripts/test-mcp-stocks.mjs`
+  (`stock_buy`), two servers on one state directory.
+- **`return_to_robinhood` checks the Base float again right before its authorization leaves** (a security fix; 0.7.0
+  and later are affected, with Base on and two servers of one wallet on one `PRIORS_STATE_DIR`; GHSA-w3r9-559m-hjv2).
+  It read what payments signed on Base and not settled hold, and the float, before Relay's quote, and recorded the
+  return with no check again, so a Base payment another session signed meanwhile could be left without the USDC it
+  needs (Relay may pull the whole return). The float and what those payments hold are read again right before the
+  authorization leaves, and the check and the return's record are made in one step under the payments' lock; a Base
+  payment recorded after it counts the return, as before. Otherwise nothing leaves the float, and the answer says how
+  much can move back now. One case in `scripts/test-x402-base.mjs`, two servers on one state directory.
+- **Unchanged:** `pay_url` keeps back Autopay's next 24 hours and any move, save or buy another session has in
+  progress, not other payments signed on Robinhood Chain and not settled yet (GHSA-w3r9-559m-hjv2's first point; the
+  rule 0.21.4 states).
+
 ## 0.21.4 (2026-12-03)
 
 Security fixes (GHSA-gxrj-gfjj-5qh6 and GHSA-cc7h-2xqc-65v9, reported by @fleuriea). Both are in this package; it still
@@ -29,6 +99,11 @@ pins `@priors/x402` 0.9.0.
   cannot both pass it, and a charge given back is its file removed. `treasury_set` writes the rule under the same lock,
   through a temporary name of its process. A rule kept by an earlier version keeps its `used` and counts on from it. One
   case in `scripts/test-treasury-rule.mjs`: two processes, 150 passes each, every charge counted and none refused.
+  **Correction (2026-12-04):** "so two servers cannot both pass it" was not true of 0.21.4, nor of 0.21.5. Every charge
+  was counted, but one that no longer fit what was left of the rule's total was cut to what was left (nothing, once the
+  total was used) and its trade went on, so two servers that planned at the same moment both traded, past the rule's
+  total; the month's `PRIORS_TREASURY_MAX_TOTAL_USD` held. 0.21.6 refuses that trade before anything is signed
+  (GHSA-8rmr-7h6m-xvj9).
 
 ## 0.21.3 (2026-12-02)
 
@@ -156,9 +231,9 @@ residual, @Franzbrauws; and the gas gate's GHSA-5x83-25cw-f9pq, @scarlettpierce7
 
 Security fixes (GHSA-m4p9-2cg3-q2rh, reported by @fatima328t, also GHSA-wcmv-33v3-538h, @Fdxyz; GHSA-q294-26vp-2j9f,
 @startebessa12000-blip; GHSA-fv96-mphx-w3gj, @ech3lonn; GHSA-hmcr-95mv-f8wr, @baubaup, also GHSA-jxfw-mxc5-g4rq,
-@Franzbrauws; GHSA-4fh9-p7m3-ppmh, @haikaljim9; and the words of GHSA-3gq8-mhm4-9fqv, @denyafr14, and of
-GHSA-7qwv-x4hh-vwhp, @Puteri910); the id of the daily limits' words is added here when its advisory is published. Two
-new settings, both off by default: `PRIORS_TREASURY` and `PRIORS_AUTO_BASE_USD`.
+@Franzbrauws; GHSA-4fh9-p7m3-ppmh, @haikaljim9; and the words of GHSA-3gq8-mhm4-9fqv, @denyafr14, of
+GHSA-wgj8-49x9-3g4v, @Puteri910, and of GHSA-7qwv-x4hh-vwhp, @Puteri910). Two new settings, both off by default:
+`PRIORS_TREASURY` and `PRIORS_AUTO_BASE_USD`.
 
 - **`line_take` signs a consent only for an offer within the agent owner's own request** (a security fix; 0.19.0 and
   later are affected, with `PRIORS_LINE_BOARD=on`; GHSA-m4p9-2cg3-q2rh, reported by @fatima328t; also
@@ -167,6 +242,10 @@ new settings, both off by default: `PRIORS_TREASURY` and `PRIORS_AUTO_BASE_USD`.
   signed), up to which the root may set the premium on the line's loans (`setPremium`). Before anything is signed it now
   refuses an offer whose premium is above the request's cap or whose amount is above its line, and one whose LineOffer
   signature is not its root owner's (the key's, or the owner's `isValidSignature`, ERC-1271).
+  **Correction (2026-12-04):** "the agent owner's own request" held only for a request id its owner gave (`line_ask`'s
+  answer): `line_take` checked that the board's copy of the request hashed to the id asked, and never its LineRequest
+  signature, so a board that answered wrong could name the id of a request the agent's owner never signed. 0.21.6
+  checks that signature (GHSA-5wgw-3rp2-7j48).
 - **`line_send` sends a taken offer once, and only within its own terms of use** (a security fix; 0.20.0 and later are
   affected, with `PRIORS_LINE_BOARD=on`; GHSA-q294-26vp-2j9f, reported by @startebessa12000-blip). The pool's consent
   names no offer, so `line_send` held a signed offer neither to its end nor to one use: a line board that answered wrong
@@ -194,11 +273,12 @@ new settings, both off by default: `PRIORS_TREASURY` and `PRIORS_AUTO_BASE_USD`.
 - **Words.** The README and `src/daily.mjs` said every key and every client acting for the agent shares one count of the
   daily limits; the count is kept in `PRIORS_STATE_DIR`'s files, which only this package's own calls write, so it is the
   servers sharing that directory: borrows and payments made through another Priors client of the agent's key, or a
-  server with its own state directory, are not counted. They say so now. `line_send`'s dry run and the session's start
-  said the agent's owner "took" an offer on the line board's word alone: they say "the line board says" now.
-  (GHSA-3gq8-mhm4-9fqv, reported by @denyafr14) The README states beside `PRIORS_MAX_BRIDGE_FEE_BPS` that a Relay
-  return's minimum out may be up to 2% under its expected output (`RELAY_MAX_SLIPPAGE_BPS`), so at the default cap a
-  return delivers at least the amount less 2.98%. (GHSA-7qwv-x4hh-vwhp, reported by @Puteri910)
+  server with its own state directory, are not counted. They say so now. (GHSA-wgj8-49x9-3g4v, reported by @Puteri910)
+  `line_send`'s dry run and the session's start said the agent's owner "took" an offer on the line board's word alone:
+  they say "the line board says" now. (GHSA-3gq8-mhm4-9fqv, reported by @denyafr14) The README states beside
+  `PRIORS_MAX_BRIDGE_FEE_BPS` that a Relay return's minimum out may be up to 2% under its expected output
+  (`RELAY_MAX_SLIPPAGE_BPS`), so at the default cap a return delivers at least the amount less 2.98%.
+  (GHSA-7qwv-x4hh-vwhp, reported by @Puteri910)
 - **The agent's treasury: `PRIORS_TREASURY`** (off by default; off, the tool list, the answers and the instructions are
   0.20.0's, and none of its settings is read). With the stock tools on (`PRIORS_STOCKS=on`, `PRIORS_STOCKS_ELIGIBLE=yes`),
   `treasury_status`, `treasury_set` and `treasury_tick` run the agent's treasury from its own key: the USDG the wallet
