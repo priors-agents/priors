@@ -349,6 +349,30 @@ redirect's target is paid, to the payee that 402 names on whatever host the redi
 the paid request carries the signed header on to the host it names. For borrowing, a pending loop or the signed
 headers, use `createPayer().pay()`.
 
+### Pay from a contract account (ERC-1271)
+
+A smart account pays as itself: the authorization's `from` is the account, and its signature is whatever the
+account's own `isValidSignature` takes (Go mode's Alchemy Modular Account v2, a Safe, an EIP-7702 delegate that signs
+with a session key, a post-quantum account later). USDG takes such a payment by asking the account, and so does the
+Priors facilitator, which calls the account's `isValidSignature` exactly as USDG does and settles through USDG's
+`bytes` overload with the same signature.
+
+```js
+import { toModularAccountV2 } from "@alchemy/smart-accounts";
+const account = await toModularAccountV2({ client, owner });        // any viem smart account, deployed
+const fetchWithPay = createUsdgClient({ signer: account, maxPrice: "$0.10" }).wrapFetch(fetch);
+```
+
+`createUsdgClient` (and `toX402Signer`, `CappedExactEvmScheme`) takes a viem smart account as it is. `createPayer` takes
+an ethers-shaped signer: `getAddress()` answering the account, `signTypedData(domain, types, message)` answering the
+account's signature, and a `provider` for the balance reads. A loan is sent as a transaction from that signer, so keep
+`maxBorrow` at 0 unless it can send the account's transactions. The account must already be deployed: an ERC-6492
+signature (an account not on chain yet) is refused, as USDG does not read it. The Priors facilitator also refuses a
+signature above 8,192 bytes and an account that needs more than 2,000,000 gas to answer, because its hot key pays that
+gas. An account whose settlement reverts on chain after verify took it (it answered the facilitator one way and the
+block another) is refused there for 7 days, `invalid_exact_evm_payer_settlement_reverted`. Other facilitators may take
+EOA signatures only: the x402 `exact` spec still describes a 65-byte one.
+
 ### Check a payment before paying (`beforePay`)
 
 `beforePay` is the caller's last word on a payment: it is shown the requirement once it has passed `maxPrice`, the
@@ -366,6 +390,10 @@ const payer = createPayer({
   },
 });
 ```
+
+A ready-made payee check: [`@x402identity/payee`](https://www.npmjs.com/package/@x402identity/payee)'s `payeeCheck`,
+from `@x402identity/payee/priors`, refuses a payee whose `payee-name` (an ENS name it reads on chain itself) does not
+hold.
 
 It is given `{ requirement, extensions, x402Version, resource, price, payTo, network, asset, payer, signal }`.
 `requirement` is a frozen deep copy (`extra` included): the payer always signs its own copy, so a hook cannot change

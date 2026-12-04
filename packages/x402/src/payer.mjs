@@ -81,12 +81,15 @@ function validityWindow(asked, cap = MAX_VALIDITY_SECONDS) {
 
 /**
  * An ethers v6 Signer as the `ClientEvmSigner` @x402/evm expects ({address, signTypedData({domain, types,
- * primaryType, message})}). A viem LocalAccount already has that shape and is returned as is.
+ * primaryType, message})}). A viem account already has that shape and is returned as is: a LocalAccount, or a smart
+ * account (viem's toSmartAccount, `type: "smart"`, which also has getAddress; Alchemy's Modular Account v2, Go mode's,
+ * is one). A smart account signs as the account: its ERC-1271 signature, which the Priors facilitator takes once the
+ * account is deployed (an undeployed one's ERC-6492 wrapper is refused, as USDG does not read it).
  * @param {any} signer
  * @param {string} [address]  the signer's address, if already known (ethers signers resolve it asynchronously)
  */
 export function toX402Signer(signer, address) {
-  if (signer && typeof signer.address === "string" && typeof signer.signTypedData === "function" && typeof signer.getAddress !== "function") return signer;
+  if (signer && typeof signer.address === "string" && typeof signer.signTypedData === "function" && (typeof signer.getAddress !== "function" || signer.type === "smart")) return signer;
   const addr = address || signer?.address;
   if (!addr || !ethers.isAddress(addr)) throw new PayError("NO_SIGNER", "toX402Signer: the signer's address is needed (pass it, or use an ethers Wallet)");
   return {

@@ -1,5 +1,16 @@
 # @priors/x402 changelog
 
+## 0.9.2 (2026-12-04)
+
+No security fix. One addition: a contract account (a viem smart account) pays as itself, with its own ERC-1271
+signature (below).
+
+- **A contract account pays as itself.** `toX402Signer`, and so `createUsdgClient` and `CappedExactEvmScheme`, gives a
+  viem smart account (`type: "smart"`, such as Go mode's Modular Account v2 from `toModularAccountV2`) back as it is,
+  so it signs EIP-3009 authorizations as the account, with its own ERC-1271 signature. Before, its `getAddress` made it
+  look like an ethers signer and signing threw. The Priors facilitator takes these payments from its ERC-1271 release
+  on (README, "Pay from a contract account").
+
 ## 0.9.1 (2026-12-03)
 
 Security fixes (GHSA-wwv9-376m-j8vj, reported by @apeirs; GHSA-mwxx-qggf-wq7r, @animus3d). 0.9.0 and earlier should be
