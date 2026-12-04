@@ -43,6 +43,9 @@ CRED_LABELS=(
 )
 # The first rule names any variable ending in KEY, Key or key, not a list of names: a list of three (PRIVATE_KEY,
 # privateKey, private_key) let PRIORS_KEY, the v2 tooling's own key variable, through, in tracked files and in history.
+# A public key is no secret: a match whose name ends in a public-key form (pubkey, pub_key, publicKey, public_key, any
+# case) is skipped by that rule only, in tracked files and in history (PUBLIC_KEY_NAME_RE). An SLH-DSA-128 public key is
+# 32 bytes, a private key's shape, and ERC-8373 key bindings carry them (pq_pubkey, secp256k1_pubkey, publicKey).
 CRED_PATTERNS=(
   '[A-Za-z0-9_]*(KEY|Key|key)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?(0x)?[a-fA-F0-9]{64}'
   '(MNEMONIC|mnemonic)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?(0x)?[a-fA-F0-9]{64}'
@@ -53,10 +56,18 @@ CRED_PATTERNS=(
   'AKIA[0-9A-Z]{16}'
   'BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY'
 )
+PUBLIC_KEY_NAME_RE='^[A-Za-z0-9_]*(pub_?key|public_?key)["'"'"']?[[:space:]]*[:=]'
 
-shape() {  # shape <label> <extended-regex>
-  local label="$1" re="$2" hits
-  hits=$(git ls-files -z | xargs -0 grep -lIE -- "$re" 2>/dev/null)
+# The files with a match of <re> that is not a public key's name (grep -o: each match on its own; counted, not grep -q).
+key_files() {  # key_files <extended-regex>
+  git ls-files -z | xargs -0 grep -lIE -- "$1" 2>/dev/null | while IFS= read -r f; do
+    [ "$(grep -ohIE -- "$1" "$f" | grep -cviE -- "$PUBLIC_KEY_NAME_RE")" -gt 0 ] && echo "$f"
+  done
+}
+
+shape() {  # shape <label> <extended-regex> [skip public-key names]
+  local label="$1" re="$2" skip="${3:-}" hits
+  if [ -n "$skip" ]; then hits=$(key_files "$re"); else hits=$(git ls-files -z | xargs -0 grep -lIE -- "$re" 2>/dev/null); fi
   if [ -n "$hits" ]; then
     say_bad "$label is present in:"
     echo "$hits" | sed 's/^/    /'
@@ -66,7 +77,8 @@ shape() {  # shape <label> <extended-regex>
 }
 
 for i in "${!CRED_PATTERNS[@]}"; do
-  shape "${CRED_LABELS[$i]}" "${CRED_PATTERNS[$i]}"
+  if [ "$i" -eq 0 ]; then shape "${CRED_LABELS[$i]}" "${CRED_PATTERNS[$i]}" skip-public-key-names
+  else shape "${CRED_LABELS[$i]}" "${CRED_PATTERNS[$i]}"; fi
 done
 
 # The one word mnemonic that is allowed here: anvil's own published test phrase, used only on chain 31337.
@@ -159,7 +171,9 @@ if [ "$history" -eq 1 ]; then
   hits=$(git rev-list --objects --all 2>/dev/null | awk '{print $1}' | \
     while read -r obj; do
       [ "$(git cat-file -t "$obj" 2>/dev/null)" = "blob" ] || continue
-      creds=$(git cat-file -p "$obj" 2>/dev/null | grep -cIE "$history_re")
+      # each match on its own (grep -o), a public key's name skipped as in the tracked-file scan: no other pattern's
+      # match starts with such a name
+      creds=$(git cat-file -p "$obj" 2>/dev/null | grep -oIE "$history_re" | grep -cviE -- "$PUBLIC_KEY_NAME_RE")
       words=$(git cat-file -p "$obj" 2>/dev/null | grep -hIE "$WORD_RE" | grep -cvF "$PUBLIC_PHRASE")
       if [ "${creds:-0}" -gt 0 ] || [ "${words:-0}" -gt 0 ]; then
         echo "$obj"

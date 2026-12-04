@@ -163,6 +163,30 @@ check("check-public.sh fails on a key planted under any *KEY name, PRIORS_KEY in
     }
   }
 });
+check("check-public.sh lets through a public key under a *pubkey name, and still fails on PRIVATE_KEY, MY_KEY, SIGNER_KEY and pubkey_SECRET_KEY", () => {
+  // A public key is no secret: an SLH-DSA-128 public key is 32 bytes, the shape of a private key, and ERC-8373 key
+  // bindings carry them (pq_pubkey, secp256k1_pubkey, publicKey). The *KEY rule skips a name that ends in a public-key
+  // form (pubkey, pub_key, publicKey, public_key, any case); the name must end in it. One plant per name that must fail.
+  const planted = join(ROOT, "docs", "selfcheck-planted.md");
+  const hex = `0x${"7".repeat(64)}`;
+  const run = (text) => {
+    writeFileSync(planted, text);
+    try {
+      sh("git", ["add", "-f", "docs/selfcheck-planted.md"]);
+      return sh("bash", ["scripts/check-public.sh"]);
+    } finally {
+      sh("git", ["rm", "-q", "--cached", "--", "docs/selfcheck-planted.md"]);
+      rmSync(planted, { force: true });
+    }
+  };
+  const pub = run(['"pq_pubkey": "', "const publicKey = \"", "secp256k1_pubkey: ", '{ "PubKey": "', "SIGNER_PUBLIC_KEY=", 'pub_key = "'].map((n) => `${n}${hex}\n`).join(""));
+  if (pub.status !== 0) throw new Error(`guard failed on public keys under *pubkey names:\n${pub.stdout}`);
+  for (const name of ["PRIVATE_KEY", "MY_KEY", "SIGNER_KEY", "pubkey_SECRET_KEY"]) {
+    const r = run(`${name}=${hex}\n`);
+    if (r.status === 0) throw new Error(`guard exited 0 with ${name} staged in docs/`);
+    if (!/assigned EVM private key/.test(r.stdout)) throw new Error(`guard failed, but not for ${name}:\n${r.stdout}`);
+  }
+});
 check("check-public.sh fails on tracked agent working state", () => {
   const dir = join(ROOT, "docs", "builds");
   const planted = join(dir, "selfcheck-planted.md");
@@ -301,6 +325,37 @@ check("--history catches a PRIORS_KEY that was committed and then deleted", () =
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+check("--history lets through a public key under a *pubkey name committed and then deleted, and catches a pubkey_SECRET_KEY", () => {
+  // The same rule over every blob: a public key's name skipped, a name that does not end in the public form still read.
+  const history = (text) => {
+    const dir = mkdtempSync(join(tmpdir(), "priors-history-pubkey-"));
+    const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8" });
+    try {
+      spawnSync("mkdir", ["-p", join(dir, "scripts"), join(dir, "docs")]);
+      copyGuard(dir);
+      git("init", "-q", "-b", "main");
+      git("config", "user.email", "selfcheck@example.invalid");
+      git("config", "user.name", "selfcheck");
+      git("add", "-A");
+      git("commit", "-q", "-m", "base");
+      writeFileSync(join(dir, "docs", "binding.json"), text);
+      git("add", "-f", "docs/binding.json");
+      git("commit", "-q", "-m", "a binding");
+      git("rm", "-q", "docs/binding.json");
+      git("commit", "-q", "-m", "removed");
+      return spawnSync("bash", ["scripts/check-public.sh", "--history"], { cwd: dir, encoding: "utf8" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const hex = `0x${"7".repeat(64)}`;
+  const pub = history(`{ "pq_pubkey": "${hex}", "secp256k1_pubkey": "${hex}", "publicKey": "${hex}" }\n`);
+  if (pub.status !== 0) throw new Error(`--history failed on public keys under *pubkey names:\n${pub.stdout}`);
+  const priv = history(`pubkey_SECRET_KEY=${hex}\n`);
+  if (priv.status === 0) throw new Error(`--history exited 0 with a pubkey_SECRET_KEY in history:\n${priv.stdout}`);
+  if (!/historical blob/.test(priv.stdout)) throw new Error(`--history failed, but not on the historical blob:\n${priv.stdout}`);
 });
 
 check("--history catches a word mnemonic that was committed and then deleted, and lets anvil's phrase through", () => {
