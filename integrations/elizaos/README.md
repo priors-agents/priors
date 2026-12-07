@@ -119,10 +119,18 @@ A payment message:
   ever borrow up to 5", "do not under any circumstances borrow 5", "refuse to borrow 5", "avoid borrowing 5", "Refuse to
   pay <url> at most 0.10" refuse);
 - names no loan, lending or repayment: one instruction per message;
-- does not say "USD" or "dollars": they are not plain USDG, so "at most 0.10 USD" or "borrow 5 dollars" refuses (`$`
-  and a bare amount are USDG);
+- does not say "USD" or "dollars": they are not plain USDG, so "at most 0.10 USD" or "borrow 5 dollars" refuses, and
+  so do "at most 1USD" and "borrow 5dollars" (`$` and a bare amount are USDG; USDG may be joined to any amount, as
+  "at most 0.05USDG" or "borrow up to 1USDG");
 - may give one JSON object as the request body, sent with POST: a balanced `{...}` standing apart from the URL, or the
-  only content of one ``` block (```json too). Nothing inside it is read.
+  only content of one ``` block (```json too). Nothing inside it is read, and a URL inside it ends with it: the words
+  after it are the message's own, with or without a space.
+
+The most to pay and the borrow paid are the ones this rule reads. (Corrected 2026-12-07: up to 0.4.3 both were read
+again from the whole message by readers that cut it differently, so a unit joined to its amount, "borrow up to 1USDG",
+was a borrow to the rule and none when paid, its "up to 1" read as the most to pay when it came first, and "1USD" or
+"1dollars" was not refused; and a URL inside the request body ran on past it, so the word joined to the body's end
+was lost, "don't" in `…},don't borrow` among them: GHSA-vww7-2cfg-4228 and GHSA-xrx8-9h8j-6p8c, fixed in 0.4.4.)
 
 A repayment message is plain text as above, with no braces and no URL; says "repay" or "pay back"; holds no negation
 or refusal ("Refuse to repay loan 50900" refuses);

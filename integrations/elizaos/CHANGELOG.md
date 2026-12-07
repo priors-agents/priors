@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.4 (2026-12-07)
+
+Security fixes (GHSA-xrx8-9h8j-6p8c and GHSA-vww7-2cfg-4228, reported by @z121245017-ai). 0.3.0 to 0.4.3 are affected
+and should be upgraded. Still on `@priors/mcp` 0.21.6. Each below is a message 0.4.3's plain-instruction rule passed
+whose most to pay or borrow was then read again, differently, from the whole message. The values paid are now the
+ones the rule read, and a message the plugin's other readers read differently is refused with nothing sent.
+
+- **A URL inside the request body ran past it** (GHSA-xrx8-9h8j-6p8c): the readers took the URLs out of the message
+  before its body, so a URL in the body ran on past its closing `"}` and took the word joined to it.
+  `{"u":"https://…"},borrow up to 1` paid up to 1 with no borrow named, and `…},don't borrow` named no borrow,
+  leaving it to `@priors/mcp`'s own setting (its auto-borrow, when on); since 0.3.1 for the borrow, 0.3.2 for the
+  most to pay. The body is now taken out first, so a URL inside it ends with it, and such a message pays what it names.
+- **A unit joined to its amount** (GHSA-vww7-2cfg-4228): the borrow reader wanted a word boundary after the number,
+  and there is none between a digit and a letter. "borrow up to 1USDG, at most 0.05" paid up to 1 with no borrow,
+  "at most 0.05, borrow up to 1USDG" dropped the borrow, and "borrow up to 0.50USDG" was a borrow of 0 (since 0.3.0).
+  "at most 1USD" and "at most 1dollars" were read as USDG instead of refused (since 0.4.0). A borrow now reads "1USDG"
+  as 1 USDG, as the rule does, and USD or dollars joined to an amount refuse as they do with a space.
+
 ## 0.4.3 (2026-12-04)
 
 Security fixes (GHSA-rx3r-692q-572q, reported by @startebessa12000-blip). 0.3.1 to 0.4.2 are affected and should be

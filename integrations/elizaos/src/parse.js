@@ -90,13 +90,17 @@ function without(t, spans) {
   return out + t.slice(at);
 }
 
-/** The message's own words: every URL taken out whole, so nothing in a seller's path, query or fragment
- * (/pay1/borrow5.json, #123, #)borrow$5) is ever read as an amount or an id (GHSA-rf6g, GHSA-62m7, GHSA-mc89), and every
- * object (a request body, an example, a template's {model}: objectsOf) taken out too, wherever it stands, so nothing
- * inside one is ever read either (GHSA-p87w, GHSA-8pvh). */
+/** The message's own words: every object (a request body, an example, a template's {model}: objectsOf) taken out,
+ * wherever it stands, so nothing inside one is ever read (GHSA-p87w, GHSA-8pvh), then every URL left taken out whole, so
+ * nothing in a seller's path, query or fragment (/pay1/borrow5.json, #123, #)borrow$5) is ever read as an amount or an id
+ * (GHSA-rf6g, GHSA-62m7, GHSA-mc89). Objects first, as urlOf and payInstructionOf read the message: a URL inside a body
+ * ends with the body. Taken out of the whole message, such a URL ran on past the body's closing "} up to the next space,
+ * so the word joined to the body was never read (`{"u":"https://b.example/y"},borrow up to 1` lost "borrow", and
+ * `…},don't borrow` lost "don't": GHSA-xrx8-9h8j-6p8c). */
 export const proseOf = (text) => {
   const t = String(text || "");
-  return without(t, [...urlSpans(t), ...objectsOf(t).map((o) => [o.start, o.end])]);
+  const outside = without(t, objectsOf(t).map((o) => [o.start, o.end]));
+  return without(outside, urlSpans(outside));
 };
 
 /** The first https URL in the text outside its objects (a URL inside a request body is the body's), or null. */
@@ -124,8 +128,11 @@ export function loanIdOf(text) {
 
 // The borrow phrase with its amount: "borrow up to 1", "borrow at most $0.50", "borrow 1" (whole words only), and an
 // aside right after it, after its unit too ("borrow 0.50 (up to 5)", "borrow 0.50 USDG (up to 5)"), which is the
-// borrow's (GHSA-p87w).
-const BORROW = /\bborrow(?:ing)?\s*(?:up to|at most|no more than|max(?:imum)?)?\s*\$?\s*(\d+(?:[.,]\d+)?)\b(?:\s*(?:usdg|usd|dollars?)\b)?(?:\s*\([^)]*\))?/i;
+// borrow's (GHSA-p87w). The amount ends where AMOUNT's does, and only a unit may be joined to it ("1USDG", "0.50USDG"; a
+// letter of another word is not: "5chargers"): 0.4.3 wanted a word boundary after the number, and there is none between
+// a digit and a letter, so "borrow up to 1USDG" was no borrow phrase here while the rule's BORROW_AMOUNT read a borrow
+// of 1, and "borrow up to 0.50USDG" was a borrow of 0 (GHSA-vww7-2cfg-4228).
+const BORROW = /\bborrow(?:ing)?\s*(?:up to|at most|no more than|max(?:imum)?)?\s*\$?\s*(\d+(?:[.,]\d+)?)(?!\d|[.,]\d)(?:\s*(?:usdg|usd|dollars?)\b|(?![a-z]))(?:\s*\([^)]*\))?/i;
 const AMOUNT = "\\$?\\s*(\\d+(?:[.,]\\d+)?)(?!\\d|[.,]\\d)";
 const UNIT = "(?:\\s*(?:usdg|usd|dollars?))?";
 // a cap phrase: "at most 0.10", "max $0.10", "up to 0.10", "no more than 0.10". Its number is an amount, not a count
@@ -136,14 +143,14 @@ const CAP = new RegExp(`\\b(?:at most|max(?:imum)?|up to|no more than)\\s*(?:\\$
 // a bare "pay 0.10": an amount (USDG, USD, dollars, or nothing more) before the end, punctuation or a preposition, not a
 // count ("pay 5 items")
 const PAY = new RegExp(`\\bpay\\s+${AMOUNT}${UNIT}(?=\\s*(?:$|[.,;:!?)]|(?:for|to|at|per|each|on)\\b))`, "i");
+/** The most to pay in words already free of URLs, objects and the borrow phrase: CAP's, else PAY's; null when none. */
+const priceIn = (words) => { const m = words.match(CAP) || words.match(PAY); return m ? num(m[1] ?? m[2]) : null; };
 
 /** The most to pay, from the message's own words (never its URL, its request body or another object of it): a cap
  * phrase ("at most 0.10", "max 0.10", "up to $0.10 for it"), else a bare "pay 0.10"; null when none. The borrow phrase,
  * wherever it stands, is taken out first, so its amount is never read as the price. */
 export function maxPriceOf(text) {
-  const t = proseOf(text).replace(new RegExp(BORROW.source, "gi"), " ");
-  const m = t.match(CAP) || t.match(PAY);
-  return m ? num(m[1] ?? m[2]) : null;
+  return priceIn(proseOf(text).replace(new RegExp(BORROW.source, "gi"), " "));
 }
 
 /** The most to borrow: "borrow up to 1", "borrow at most $0.50", "borrow 1"; 0 when the message names none. */
@@ -189,8 +196,9 @@ export function bodyOf(text) {
 // The readers above take out the shapes they know (URLs, braces, ``` blocks) and read the rest; each spelling they did
 // not know was read as the operator's words (RT-7, RT-14). The money actions now act only on a message that is one plain
 // instruction, read whole, and refuse any other, saying what was not clear: nothing in such a message is masked or
-// guessed. The readers give the values once the rule has found exactly one thing for each to read. The README's
-// "What the money actions accept" states the same rule.
+// guessed. The values paid are the ones the rule found, exactly one of each, in the words it read; the readers above,
+// on the whole message, must read the same (0.4.4: GHSA-vww7, GHSA-xrx8). The README's "What the money actions accept"
+// states the same rule.
 
 const APOSTROPHE_LIKE = "[\\u00B4\\u02B9\\u02BB-\\u02BE\\u02C8\\u02CA\\u02CB\\u02F4\\u0374\\u0384\\u055A\\u055D\\u05F3\\u07F4\\u07F5\\u1FBD\\u1FBF\\u1FEF\\u1FFD\\u1FFE\\u2018\\u201A\\u201B\\u2032\\u2035\\u2039\\u203A\\uA78B\\uA78C]";
 // markup a plain message never holds (outside its request body): what a reader of the message may not see as the
@@ -255,8 +263,9 @@ const NEGATION = new RegExp("\\b(?:" + [
 const NO_BORROW = /\b(?:(?:do\s+not|don['’]t|dont|never)\s+borrow|no\s+borrow(?:ing)?|without\s+borrowing)\b/i;
 // a borrow amount: the borrow phrase's number in USDG (after an optional "$", followed by USDG, the end, a line break,
 // punctuation or a joining word; USD and dollars are refused before it is read), never a count ("borrow up to 10 items")
-// or another unit. The value is then borrowOf's, whose no-borrow spellings are NO_BORROW's.
-const BORROW_AMOUNT = new RegExp(`\\bborrow(?:ing)?\\s+(?:(?:up to|at most|no more than|max(?:imum)?)\\s*)?(?:\\$\\s*)?\\d+(?:[.,]\\d+)?(?!\\d|[.,]\\d)${CAP_AFTER}`, "iy");
+// or another unit. Its number (the group) is the borrow paid; borrowOf, whose no-borrow spellings are NO_BORROW's, must
+// read the same.
+const BORROW_AMOUNT = new RegExp(`\\bborrow(?:ing)?\\s+(?:(?:up to|at most|no more than|max(?:imum)?)\\s*)?(?:\\$\\s*)?(\\d+(?:[.,]\\d+)?)(?!\\d|[.,]\\d)${CAP_AFTER}`, "iy");
 const PAY_VERB = /\b(?:pay|buy|call|fetch)\b/i;
 // the once-only count of the most to pay: every amount shaped like a price (after a cap phrase or "pay", after an
 // optional "$"), whatever word follows it, so "Pay 0.10 and <url>, at most 5" and "at most 0.10 today, pay 5" name it
@@ -302,12 +311,13 @@ export function payInstructionOf(text) {
   if (!PAY_VERB.test(words)) return { unclear: "it does not say to pay (pay, buy, call or fetch)", url };
   if (/\b(?:repay\w*|loans?|lend\w*)\b|\bpay\s+(?:it\s+)?back\b/i.test(words)) return { unclear: "it names a loan or a repayment too: one instruction per message", url };
   // USD and dollars are not plain USDG: an instruction naming them is refused, never read as USDG ("$" and a bare
-  // amount are USDG, as "USDG" itself)
-  const usd = words.match(/\b(?:usd|dollars?)\b/i);
+  // amount are USDG, as "USDG" itself), joined to its amount too ("at most 1USD", "1dollars"): there is no word boundary
+  // between a digit and a letter, so 0.4.3 read those as USDG (GHSA-vww7-2cfg-4228)
+  const usd = words.match(/(?:\b|(?<=\d))(?:usd|dollars?)\b/i);
   if (usd) return { unclear: `it names "${usd[0]}": amounts are in USDG; write "at most 0.10" or "borrow up to 5 USDG"`, url };
   const mentions = [...words.matchAll(/\bborrow\w*/gi)];
   if (mentions.length > 1) return { unclear: "it mentions borrowing more than once", url };
-  let rest = words;
+  let rest = words, borrow = null;
   if (mentions.length) {
     const at = mentions[0].index;
     // the no-borrow phrase (the one mention is its "borrow"), with no number after it in its clause: "never borrow 5"
@@ -318,14 +328,23 @@ export function payInstructionOf(text) {
     if (!plainNo && !amount) return { unclear: `"${firstWords(words, at)}" is not a borrow in USDG: write "borrow up to 5", or "don't borrow"`, url };
     const m = plainNo || amount;
     rest = without(words, [[m.index, m.index + m[0].length]]);
+    borrow = plainNo ? 0 : num(amount[1]);
   }
   const neg = rest.replace(/\bno more than\b/gi, "at most").match(NEGATION);
   if (neg) return { unclear: `it holds a negation ("${neg[0]}") other than "don't borrow": say plainly what to pay and whether to borrow`, url };
   const prices = priceShaped(rest);
   if (prices.length > 1) return { unclear: `it names the most to pay ${prices.length} times: name it once`, url };
-  const maxPrice = maxPriceOf(t);
+  // The values paid are the ones the rule read, in its own words (GHSA-vww7, GHSA-xrx8): the most to pay from the words
+  // less the borrow phrase it matched, the borrow from that phrase. 0.4.0 to 0.4.3 read both again from the whole message
+  // (maxPriceOf, borrowOf), whose cut differed: a borrow the rule counted was dropped, and its "up to 1" read as the most
+  // to pay. Those readers must still read the same values, or the message is not clear (as urlOf must agree on the URL,
+  // GHSA-rx3r).
+  const maxPrice = priceIn(rest);
   if (!prices.length || maxPrice === null || maxPrice <= 0) return { unclear: `it names no most to pay for ${url}: say it, for example "at most 0.10"`, url };
-  return { url, maxPrice, borrow: mentions.length ? borrowOf(t) : null, body: b ? b.body : null };
+  if (maxPriceOf(t) !== maxPrice || (mentions.length ? borrowOf(t) : null) !== borrow) {
+    return { unclear: "the most to pay or the borrow does not read the same way twice: put a space between each amount and the words around it, and after the request body", url };
+  }
+  return { url, maxPrice, borrow, body: b ? b.body : null };
 }
 
 /**

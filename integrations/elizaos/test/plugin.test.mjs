@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import plugin, { agentRecordAction, creditStatusAction, payX402Action, repayAction } from "../src/index.js";
 import { priorsOf, priorsFor, envOf, SETTINGS } from "../src/priors.js";
-import { urlOf, agentIdOf, loanIdOf, maxPriceOf, maxBorrowOf, borrowOf, bodyOf } from "../src/parse.js";
+import { urlOf, agentIdOf, loanIdOf, maxPriceOf, maxBorrowOf, borrowOf, bodyOf, proseOf } from "../src/parse.js";
 
 /** A runtime whose Priors calls are recorded and answered with `answers[tool]` (default: "ok"). */
 function fakeRuntime(settings = { PRIORS_OWNER_ENTITY_IDS: OWNER }, answers = {}) {
@@ -652,6 +652,86 @@ test("GHSA-rx3r: a URL standing apart pays as before, the prose's own closing ma
     { url: PATH, max_price_usd: 0.1 },
     { url: PROXY, max_price_usd: 0.1 },
   ]);
+});
+
+// ---- the private reports of 2026-12-07 (GHSA-vww7-2cfg-4228, GHSA-xrx8-9h8j-6p8c): what the rule read and what was paid
+// On 0.4.3 the plain-instruction rule read the message's words, but the most to pay and the borrow were then read again
+// from the whole message by readers that cut it differently. GHSA-vww7: the borrow reader wanted a word boundary after
+// the borrow's number, and there is none between a digit and a letter, so a unit joined to its amount ("borrow up to
+// 1USDG") was a borrow to the rule and none to the reader: the borrow was dropped (left to @priors/mcp's own setting),
+// its "up to 1" was read as the most to pay when it came first, and "0.50USDG" was a borrow of 0; the USD and dollars
+// rule missed "1USD" and "1dollars" the same way. GHSA-xrx8: the readers took the URLs out of the whole message before
+// its request body, so a URL inside the body ran on past its closing "} and took the first word after it:
+// `{"u":"https://b.example/y"},borrow up to 1` lost "borrow" and paid up to 1, and `…},don't borrow` lost "don't" and
+// named no borrow. The reporter's messages, and the same spellings in the other orders and forms the triage tried.
+const V7 = "https://seller.example/v1", XB = '{"u":"https://b.example/y"}';
+test("GHSA-vww7: a unit joined to its amount is read as the rule reads it: the borrow and the most to pay each as named (the reporter's messages)", async () => {
+  const { runtime, calls } = fakeRuntime();
+  for (const t of [
+    `Pay ${V7} borrow up to 1USDG, at most 0.05`,
+    `Pay ${V7} at most 0.05, borrow up to 1USDG`,
+    `Pay ${V7} at most 0.05, borrow up to 0.50USDG`,
+    `Pay ${V7} at most 0.05, borrow up to 1.50USDG`,
+    `Pay ${V7} borrow $1USDG, at most 0.05`,
+    `Pay ${V7} at most 0.05USDG, borrow up to 5usdg if short`,
+  ]) {
+    const { out } = await run(payX402Action, runtime, t);
+    assert.equal(out.success, true, t);
+  }
+  assert.deepEqual(calls.map((c) => c.args), [
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 1 },
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 1 },
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 0.5 },
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 1.5 },
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 1 },
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 5 },
+  ]);
+  // the readers on their own agree
+  assert.equal(maxPriceOf(`Pay ${V7} borrow up to 1USDG, at most 0.05`), 0.05);
+  assert.equal(borrowOf(`Pay ${V7} at most 0.05, borrow up to 1USDG`), 1);
+  assert.equal(borrowOf(`Pay ${V7} at most 0.05, borrow up to 0.50USDG`), 0.5);
+});
+const SPELLINGS_VWW7_USD = [
+  ["the reporter's: at most 1USD", `Pay ${V7} at most 1USD`],
+  ["the reporter's: at most 1dollars", `Pay ${V7} at most 1dollars`],
+  ["at most $1USD", `Pay ${V7} at most $1USD`],
+  ["at most 0.50dollar", `Pay ${V7} at most 0.50dollar`],
+  ["pay 0.10USD for", `Pay 0.10USD for ${V7}`],
+  ["borrow up to 5USD", `Pay ${V7} at most 0.05, borrow up to 5USD`],
+  ["borrow 5dollars", `Pay ${V7} at most 0.05, borrow 5dollars`],
+];
+assert.equal(SPELLINGS_VWW7_USD.length, 7);
+for (const [name, text] of SPELLINGS_VWW7_USD) {
+  test(`GHSA-vww7: USD or dollars joined to the amount refuses as with a space, "${name}": nothing sent`, () => refused(payX402Action, text, /it names "(?:USD|dollars?)": amounts are in USDG/));
+}
+test("GHSA-xrx8: a URL inside the request body ends with the body, so the words right after the body are read (the reporter's messages, a ``` block, the body before the price)", async () => {
+  const { runtime, calls } = fakeRuntime();
+  for (const t of [
+    `Pay ${V7} at most 0.05 ${XB},borrow up to 1`,
+    `Pay ${V7} at most 0.05 ${XB},don't borrow`,
+    `Pay ${V7} at most 0.05 ${XB},never borrow`,
+    `Pay ${V7} at most 0.05 ${XB},without borrowing`,
+    `Pay ${V7} at most 0.05 \`\`\`${XB}\`\`\`,borrow up to 1`,
+    `Pay ${V7} ${XB},borrow up to 1, at most 0.05`,
+    `Pay ${V7} ${XB},borrow 1, at most 0.05`,
+  ]) {
+    const { out } = await run(payX402Action, runtime, t);
+    assert.equal(out.success, true, t);
+  }
+  const post = { method: "POST", body: XB };
+  assert.deepEqual(calls.map((c) => c.args), [
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 1, ...post },
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 0, ...post },
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 0, ...post },
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 0, ...post },
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 1, ...post },
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 1, ...post },
+    { url: V7, max_price_usd: 0.05, max_borrow_usd: 1, ...post },
+  ]);
+  // the readers on their own agree: the body goes, the words after it stay
+  assert.match(proseOf(`Pay ${V7} at most 0.05 ${XB},borrow up to 1`), /at most 0\.05\s+,borrow up to 1$/);
+  assert.equal(borrowOf(`Pay ${V7} at most 0.05 ${XB},don't borrow`), 0);
+  assert.equal(maxPriceOf(`Pay ${V7} at most 0.05 ${XB},borrow up to 1`), 0.05);
 });
 
 test("the money actions answer only the operator's entities (PRIORS_OWNER_ENTITY_IDS): any other room member, or no setting, moves nothing", async () => {
