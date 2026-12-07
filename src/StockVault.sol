@@ -98,7 +98,8 @@ contract StockVaultHolds {
 
     /// @notice Records `feed`'s rounds on its price tape, at most `maxRounds` of them, from the one after the tape's last
     ///         (for a new tape, a feed whose phase changed, or a tape whose last round the feed no longer serves or
-    ///         published TAPE_FROM ago or more, from the first round of the last TAPE_FROM) toward the latest. Anyone
+    ///         published TAPE_FROM ago or more, from the first round of the last TAPE_FROM, when that comes after the
+    ///         tape's last round) toward the latest. Anyone
     ///         may call it, any number of times: it only reads the feed, and never records a round twice.
     ///         New credit against a busy feed waits until its tape is less than LIVE_ROUNDS rounds behind (see
     ///         `_priceSettled`), and so does seizing a default (StockVault `_seize`: the default's hook fails, and
@@ -115,10 +116,17 @@ contract StockVaultHolds {
             // that keeps only its latest rounds (PtLinearDiscountFeed, 1,024) has dropped those after an older one, and
             // each would count as unreadable today, holding new credit ~15 days and seizing a waiting default whole
             // (GHSA-4w7q-8vph-j5mr). Older than TAPE_FROM, it begins again where a new tape begins, and skips only
-            // rounds older than TAPE_FROM, as a new tape does
+            // rounds older than TAPE_FROM, as a new tape does. Never back: a last round the feed cannot read but
+            // published within TAPE_FROM (the new tape would begin at or before it) resumes after it, so no round is
+            // recorded twice, and an unreadable one is never recorded again on a later day (GHSA-jvg2-6928-j97v)
             uint256 lastAt = _publishedAt(feed, t.through);
-            if (lastAt != 0 && lastAt + TAPE_FROM > block.timestamp) next = uint256(t.through) + 1;
-            else (next, t.phaseBegan) = _tapeStart(feed, latest);
+            if (lastAt != 0 && lastAt + TAPE_FROM > block.timestamp) {
+                next = uint256(t.through) + 1;
+            } else {
+                (uint256 from, uint48 began) = _tapeStart(feed, latest);
+                if (from > uint256(t.through) + 1) (next, t.phaseBegan) = (from, began);
+                else next = uint256(t.through) + 1;
+            }
         } else {
             if (maxRounds == 0) return t.through;
             (next, t.phaseBegan) = _tapeStart(feed, latest);
