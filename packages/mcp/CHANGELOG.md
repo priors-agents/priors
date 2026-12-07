@@ -1,5 +1,39 @@
 # @priors/mcp changelog
 
+## 0.21.7 (2026-12-07)
+
+Security fixes (GHSA-48qc-h5r9-2hc7 and GHSA-8mpx-8qc3-f47w, both reported by @Fdxyz), both in this package. It pins
+`@priors/x402` 0.9.2 (0.21.6 pinned 0.9.1): 0.9.2's one addition, a contract account (a viem smart account) paying as
+itself, is not a signer this package uses. The second fix corrects the README's "Limits per day", which said two
+processes racing for the last dollar never both get it: that held on one `PRIORS_STATE_DIR`.
+
+- **`PRIORS_MAX_BORROW_DAY_USD` counts, for the wallet, the loans another client took today for any agent the wallet
+  owns** (a security fix; 0.8.0 and later are affected, with `PRIORS_MAX_BORROW_DAY_USD` set and a wallet that owns
+  two agents or more; GHSA-48qc-h5r9-2hc7, reported by @Fdxyz). The wallet's day counted only what the `@priors/mcp`
+  servers on the state directory borrowed, and 0.21.2's read of the pool reached the agent's day only: AgentKit lent
+  agent #2 20 USDG, then this server lent agent #1 20 more, 40 in the day against the wallet's 25. Right before a
+  borrow is sent, the wallet's day is now held with the pool's loans since 00:00 UTC of every agent the wallet owned
+  when each was taken (the pool records that owner in each loan), whichever client took them: when the registry counts
+  no agent of the wallet's but the one the borrow is for, that agent's loans; otherwise the pool's loans of the day,
+  read newest first. A loan the call took counts once, and a read that fails refuses the borrow. An agent the wallet
+  acts for without owning it (as its declared wallet) counts in that agent's day, as before. borrow's description says
+  what the wallet's day counts. Cases in `scripts/test-mcp-080.mjs`, and in `scripts/test-x402-send-retried.mjs` over a
+  stand-in node (the server's own reads).
+- **Two borrows of one key no longer both pass the day's limit from two state directories** (a security fix; 0.21.2
+  and later are affected, with `PRIORS_MAX_BORROW_DAY_USD` set and two servers of one key, each with its own
+  `PRIORS_STATE_DIR`, or this server and another client of the same key; GHSA-8mpx-8qc3-f47w, reported by @Fdxyz). Each
+  read the pool before the other's loan was in a block, and the second took the next transaction number after the
+  first's: two borrows of 20 landed against a limit of 25. The pool and the wallet's transaction count are now read at
+  one block, and the borrow goes out with the wallet's next transaction number as of that block (`borrow`, `pay_url` and
+  `pay_gateway`, `fund_base`'s loan, `line_key_spend`), so a borrow of the same key that the pool does not show yet
+  holds that number or an earlier one, and the chain takes one; when the block's count and the latest disagree, nothing
+  is borrowed. A borrow another key of the agent (its owner's, or its declared wallet's) has sent and the chain has not
+  shown yet is still not seen, as with AgentKit's `perDay`; the README says so, and that one `PRIORS_STATE_DIR`, or one
+  key, holds the limit exactly. A borrow of the same key that the chain refuses for its transaction number answers that
+  it may have opened a loan and stays counted for the day, as a lost answer does. Cases in
+  `scripts/test-x402-send-retried.mjs`, over a stand-in chain with blocks and transaction numbers, and in
+  `scripts/test-mcp-line-key.mjs` (`line_key_spend`'s own signer).
+
 ## 0.21.6 (2026-12-04)
 
 Security fixes (GHSA-8rmr-7h6m-xvj9, reported by @fatima328t, and GHSA-5wgw-3rp2-7j48, reported by @herimamatt), both

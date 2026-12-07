@@ -453,6 +453,40 @@ const AUTO_BASE_MIN = 500_000n;
 
 class ToolError extends Error {}
 
+/** CreditPoolV2's Loan, as getLoan answers it. */
+const LOAN_TUPLE = "tuple(uint256 agentId, uint256 sponsorId, uint256 principal, uint256 fee, uint256 sponsorCut, uint256 reserveCut, uint256 premium, address owner, uint64 issuedAt, uint64 dueAt, uint64 defaultableAt, uint64 minScoreTerm, uint64 closedAt, uint8 status)";
+/** The pool's loans of the day read at once (credit.poolLoansSince): requests in flight together, not one batch. */
+const DAY_WINDOW = 25;
+
+/**
+ * The server's wallet (GHSA-8mpx-8qc3-f47w): an ethers Wallet whose transactions, once a borrow's check has read the
+ * pool at a block (poolHolds, credit.turn), take this wallet's transaction count in that block as their nonce, one after
+ * another, until the money call ends (unpin). A borrow another server or client of the same key sent, and that the pool
+ * did not show in that block, holds that nonce or a later one only after it: the chain takes one transaction per nonce,
+ * so the two never both land. Unpinned, it is a plain Wallet (ethers asks the node for the "pending" count). One money
+ * call runs at a time (moneyQueue), so one pin at a time. `pinnedWith`: the server's wallet, whose pin another signer of
+ * the same key shares (line_key_spend's, with its own gas limit). A transaction sent through sendTransaction moves the
+ * pin on to the next nonce once the node took it; one signed here and broadcast raw (pt-usdg.mjs sendCalls, which
+ * line_key_spend's one step uses) leaves it, so a second such step in the same call would reuse the nonce and be refused.
+ */
+class TurnWallet extends ethers.Wallet {
+  #box;
+  constructor(key, provider, pinnedWith = null) {
+    super(key, provider);
+    this.#box = pinnedWith ? pinnedWith.#box : { turn: null };
+  }
+  pin(nonce) { this.#box.turn = { next: Number(nonce) }; }
+  unpin() { this.#box.turn = null; }
+  async getNonce(blockTag) { return this.#box.turn ? this.#box.turn.next : super.getNonce(blockTag); }
+  // the next nonce only once the node took this one: a transaction refused before it left reuses it
+  async sendTransaction(tx) {
+    const t = this.#box.turn;
+    const sent = await super.sendTransaction(tx);
+    if (t && this.#box.turn === t) t.next = sent.nonce + 1;
+    return sent;
+  }
+}
+
 /**
  * Build the MCP server (not connected). `deps` replaces parts for tests: `provider` (an ethers provider),
  * `credit` (the chain facade below), `addresses`.
@@ -658,24 +692,63 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
    * the ledger holds that the pool does not show yet; a loan on both counts once (daily.mjs holdsWithPool). The ledger is
    * PRIORS_AGENT_ID's, where every borrow of this server is counted, a payment through another agent's key too: for that
    * agent its entries count beside the agent's own loans, too much, never too little. The loans are read within a
-   * request's time (credit.loansSince); a read that fails refuses the borrow, never counted as none. `nothing`: what was
-   * not done; `lead`: the words before "what was borrowed today".
+   * request's time (credit.loansSince); a read that fails refuses the borrow, never counted as none.
+   * GHSA-48qc: the wallet's ledger is held the same way, with the pool's loans since 00:00 UTC of every agent this
+   * wallet owned when each was taken (the pool's Loan.owner), whichever client took them: when the registry counts no
+   * agent of the wallet's but the borrowing one, that agent's own read; otherwise the pool's whole day
+   * (credit.poolLoansSince). An agent the wallet acts for without owning it (as its declared wallet) counts in the
+   * agent's ledger only, as before.
+   * GHSA-8mpx: every read is at one block (credit.turn), and once both ledgers hold, the call's transactions take this
+   * wallet's transaction count in that block as their nonce (TurnWallet.pin, until the call ends): a borrow of this key
+   * that another server or client sent and the pool did not show in that block takes that nonce or one before it, and
+   * the chain takes one transaction per nonce. `nothing`: what was not done; `lead`: the words before "what was
+   * borrowed today".
    */
   async function poolHolds(r, nothing, lead = "this could bring", agent = dayAgent) {
     if (!ledger || !r || dayBorrowCap === null || !(r.borrowed > 0n)) return;
-    const who = `agent #${agent}`;
+    const who = `agent #${agent}`, me = wallet.address.toLowerCase();
     const files = (more) => (agent === dayAgent ? `this server's count holds ${more} more that the pool does not show yet`
       : `the day's count of agent #${dayAgent} in PRIORS_STATE_DIR, where this server counts a payment through any agent's key, holds ${more} more that the pool does not show as ${who}'s`);
+    let at = null, stage = "turn";
     try {
-      await ledger.holdsWithPool(r, `agent-${dayAgent}`, (since) => {
+      // one block for every read, and this wallet's transaction count in it; a facade with no such read reads the latest
+      if (typeof credit.turn === "function") {
+        try { at = await withinTime(credit.turn(wallet.address), requestTimeoutMs); } catch (e) {
+          throw Object.assign(new Error(`the chain could not be read: ${e?.message ?? e}`), { code: "POOL_UNREAD", cause: e });
+        }
+      }
+      const block = at?.block;
+      let agentLoans = null; // the agent's loans, read once for both ledgers
+      const loansOfAgent = (since) => {
         if (typeof credit.loansSince !== "function") throw new Error("this server's chain reader has no read of the agent's loans");
-        return withinTime(credit.loansSince(agent, since), requestTimeoutMs);
+        return (agentLoans ??= withinTime(credit.loansSince(agent, since, block), requestTimeoutMs));
+      };
+      stage = "agent";
+      await ledger.holdsWithPool(r, `agent-${dayAgent}`, loansOfAgent);
+      stage = "wallet";
+      await ledger.holdsWithPool(r, `wallet-${me}`, async (since) => {
+        if (typeof credit.walletAgents !== "function") throw new Error("this server's chain reader has no read of the agents a wallet owns");
+        const owned = BigInt(await withinTime(credit.walletAgents(wallet.address, block), requestTimeoutMs));
+        const ownsAgent = owned > 0n && String(await withinTime(credit.agentOwner(agent), requestTimeoutMs)).toLowerCase() === me;
+        // a loan whose owner was not read counts as the wallet's: too much, never too little
+        const ours = (l) => l?.owner === undefined || String(l.owner).toLowerCase() === me;
+        if (owned <= (ownsAgent ? 1n : 0n)) return ownsAgent ? (await loansOfAgent(since)).filter(ours) : [];
+        if (typeof credit.poolLoansSince !== "function") throw new Error("this server's chain reader has no read of the pool's loans of the day");
+        return (await withinTime(credit.poolLoansSince(since, block), requestTimeoutMs)).filter(ours);
       });
     } catch (e) {
+      const forWallet = stage === "wallet";
+      if (e?.code === "DAY_LIMIT" && forWallet) throw new ToolError(`${lead} what was borrowed today (UTC) for this wallet (every agent it owns) to ${usd(e.used + e.want)}, above its limit of ${usd(e.cap)} a day (PRIORS_MAX_BORROW_DAY_USD). ${usd(e.used)} was borrowed today: the pool lent the agents this wallet owns ${usd(e.pool)} since 00:00 UTC (every loan of each counts, whichever client took it), and this server's count for the wallet holds ${usd(e.used > e.pool ? e.used - e.pool : 0n)} more that the pool does not show yet; the limit starts again at 00:00 UTC. ${nothing}`);
       if (e?.code === "DAY_LIMIT") throw new ToolError(`${lead} what was borrowed today (UTC) for ${who} to ${usd(e.used + e.want)}, above its limit of ${usd(e.cap)} a day (PRIORS_MAX_BORROW_DAY_USD). ${usd(e.used)} was borrowed today: the pool lent ${who} ${usd(e.pool)} since 00:00 UTC (every loan of the agent counts, whichever client took it), and ${files(usd(e.used > e.pool ? e.used - e.pool : 0n))}; the limit starts again at 00:00 UTC. ${nothing}`);
-      if (e?.code === "POOL_UNREAD") throw new ToolError(`today's borrow limit (${usd(dayBorrowCap)} a day for ${who}, PRIORS_MAX_BORROW_DAY_USD) counts every loan the pool made the agent today, whichever client took it, and those loans could not be read from the pool (${explain(e.cause ?? e)}): try again in a minute. ${nothing}`);
+      if (e?.code === "POOL_UNREAD") {
+        const why = `(${explain(e.cause ?? e)}): try again in a minute. ${nothing}`;
+        if (forWallet) throw new ToolError(`today's borrow limit (${usd(dayBorrowCap)} a day for this wallet, PRIORS_MAX_BORROW_DAY_USD) counts every loan the pool made today of the agents this wallet owns, whichever client took it, and those loans could not be read from the pool ${why}`);
+        if (stage === "turn") throw new ToolError(`today's borrow limit (${usd(dayBorrowCap)} a day, PRIORS_MAX_BORROW_DAY_USD) counts every loan the pool made today, whichever client took it, and the chain's block and this wallet's transaction count in it could not be read ${why}`);
+        throw new ToolError(`today's borrow limit (${usd(dayBorrowCap)} a day for ${who}, PRIORS_MAX_BORROW_DAY_USD) counts every loan the pool made the agent today, whichever client took it, and those loans could not be read from the pool ${why}`);
+      }
       throw new ToolError(`today's count could not be read in PRIORS_STATE_DIR (${explain(e)}). ${nothing}`);
     }
+    if (at) wallet.pin(at.nonce);
   }
   const serial = (fn) => (args) => {
     const deadline = Date.now() + callBudgetMs;
@@ -722,6 +795,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       // Right before this call's borrow is sent: the day's borrow limit with the pool's record of the agent's loans.
       const poolDay = (nothing) => poolHolds(day, nothing);
       const p = fn(args, deadline, count, { add, reserveDay, landed, poolDay }).finally(() => {
+        wallet?.unpin(); // the nonce a borrow's check pinned (poolHolds) holds for this call only
         for (const k of Object.keys(kept)) session[k] -= kept[k];
         if (day) ledger.settle(day, did.spent, did.borrowed, loans);
       });
@@ -804,7 +878,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   // answers a batch that size with HTTP 429, which ethers retries until its 5-minute timeout (stock_assets' ~140 reads).
   // A signed transaction is sent once (sendOnce): no copy after a 429 (GHSA-rh27-m4c4-p2c7).
   const provider = deps.provider || new ethers.JsonRpcProvider(sendOnce(rpc), ethers.Network.from(X.robinhood.chainId), { staticNetwork: true, cacheTimeout: -1, batchMaxCount: 1 });
-  const wallet = key ? new ethers.Wallet(key, provider) : null;
+  const wallet = key ? new TurnWallet(key, provider) : null;
   // Base, read only (the Base float's balance; USDC's authorization state): payments there are signatures, and the way
   // back is Relay's gasless route, so this server never sends a transaction on Base.
   const baseProvider = !baseOn ? null : deps.baseProvider || new ethers.JsonRpcProvider(env.PRIORS_BASE_RPC || X.BASE_USDC.rpcUrl, ethers.Network.from(X.BASE_USDC.chainId), { staticNetwork: true, cacheTimeout: -1, batchMaxCount: 1 });
@@ -1314,6 +1388,12 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   const money = (units, network) => (network === X.BASE_USDC.network ? `${X.formatUsdg(units)} USDC on Base` : usd(units));
 
   const contracts = C.creditContracts({ runner: provider, addresses: { pool: addresses.pool, lens: addresses.lens, usdg: addresses.usdg, registry: addresses.registry, stockVault: addresses.stockVault || null, seatVaultV5: v5.v5, seatVaultV5AgentId: v5.v5Root } });
+  // the day's borrow limit's reads of the wallet's agents (GHSA-48qc): the pool's loan count and loans, the registry's
+  // count of an address's agents
+  const dayReads = {
+    pool: new ethers.Contract(addresses.pool, ["function loanCount() view returns (uint256)", `function getLoan(uint256 loanId) view returns (${LOAN_TUPLE})`], provider),
+    registry: new ethers.Contract(addresses.registry, ["function balanceOf(address owner) view returns (uint256)"], provider),
+  };
 
   // The chain, behind one facade (tests replace it).
   const credit = deps.credit || {
@@ -1388,15 +1468,51 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     },
     // the agent's loans issued at or after `since` (unix seconds), whoever took them: loansOf, then getLoan from the
     // newest back to the first issued before it (the pool appends each loan as it lends it), as AgentKit's perDay reads
-    // them; the day's borrow limit counts them (poolHolds)
-    loansSince: async (id, since) => {
-      const ids = await contracts.pool.loansOf(id), out = [];
+    // them, with who held the agent when each was taken (Loan.owner); at block `blockTag` when one is given (credit.turn).
+    // The day's borrow limit counts them (poolHolds)
+    loansSince: async (id, since, blockTag) => {
+      const at = blockTag === undefined ? {} : { blockTag };
+      const ids = await contracts.pool.loansOf(id, at), out = [];
       for (let i = ids.length - 1; i >= 0; i--) {
-        const l = await contracts.pool.getLoan(ids[i]);
+        const l = await contracts.pool.getLoan(ids[i], at);
         if (BigInt(l.issuedAt) < BigInt(since)) break;
-        out.push({ loanId: BigInt(ids[i]), principal: BigInt(l.principal), issuedAt: Number(l.issuedAt) });
+        out.push({ loanId: BigInt(ids[i]), principal: BigInt(l.principal), issuedAt: Number(l.issuedAt), owner: String(l.owner) });
       }
       return out;
+    },
+    // GHSA-48qc: how many agents `addr` owns (the registry's balanceOf), at block `blockTag`
+    walletAgents: async (addr, blockTag) => BigInt(await dayReads.registry.balanceOf(addr, blockTag === undefined ? {} : { blockTag })),
+    // GHSA-48qc: every loan the pool made at or after `since`, of any agent: loanCount, then getLoan from the newest
+    // back to the first issued before it, DAY_WINDOW at a time (each loan's agent, principal, owner and time), at block
+    // `blockTag`. Read only for a wallet that owns an agent besides the borrowing one (poolHolds).
+    // SHORTCUT: every such borrow reads the pool's whole day again (124 loans by 17:00 UTC on 2026-12-07, ~5 s on the
+    // public RPC). Ceiling: the day's loans read within a request's time (requestTimeoutMs; over it, the borrow is
+    // refused, never counted as none). Upgrade trigger: a refusal for that time, or the pool lending thousands a day.
+    poolLoansSince: async (since, blockTag) => {
+      const at = blockTag === undefined ? {} : { blockTag };
+      const out = [];
+      for (let next = BigInt(await dayReads.pool.loanCount(at)); next >= 1n;) {
+        const ids = [];
+        for (let k = 0; k < DAY_WINDOW && next >= 1n; k++) ids.push(next--);
+        const ls = await Promise.all(ids.map((id) => dayReads.pool.getLoan(id, at)));
+        for (let k = 0; k < ids.length; k++) {
+          const l = ls[k];
+          if (BigInt(l.issuedAt) < BigInt(since)) return out;
+          out.push({ loanId: ids[k], agentId: BigInt(l.agentId), principal: BigInt(l.principal), issuedAt: Number(l.issuedAt), owner: String(l.owner) });
+        }
+      }
+      return out;
+    },
+    // GHSA-8mpx: one block for a borrow's reads, and `addr`'s transaction count in it, which the borrow's transactions
+    // then take (TurnWallet). The count in that block and the latest count must agree (read twice at most): a transaction
+    // of this wallet that lands while they are read, or a node behind another, would make the block's count stale.
+    turn: async (addr) => {
+      for (let i = 0; i < 2; i++) {
+        const block = await provider.getBlockNumber();
+        const [nonce, latest] = await Promise.all([provider.getTransactionCount(addr, block), provider.getTransactionCount(addr, "latest")]);
+        if (nonce === latest) return { block, nonce };
+      }
+      throw new Error("this wallet's transaction count moved while it was read");
     },
     // savings: the vault is checked (a contract, asset = USDG) once, on first use
     savingsOf: async (addr) => S.savingsOf(await savingsC(), addr),
@@ -2406,7 +2522,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   tool("borrow", {
     title: "Borrow USDG from the Priors line",
     description: "Borrow USDG from the agent's Priors credit line into the configured wallet. Moves real money and opens a loan with a fee that must be repaid (principal + fee) before the due date, or the agent's record is burnt and its backer pays. Always state the amount, term and fee to the user and get their go-ahead first; use dry_run: true to get the fee without borrowing."
-      + (dayBorrowCap !== null ? ` At most ${usd(dayBorrowCap)} is borrowed per UTC day for ${ledgerWho} and this wallet, across restarts (PRIORS_MAX_BORROW_DAY_USD).` : ""),
+      + (dayBorrowCap !== null ? ` At most ${usd(dayBorrowCap)} is borrowed per UTC day for ${ledgerWho} and for this wallet (every agent it owns), across restarts, counting what the pool lent them through any client (PRIORS_MAX_BORROW_DAY_USD).` : ""),
     inputSchema: {
       amount_usd: z.number().positive().describe("How much to borrow, in US dollars of USDG (required, no default)."),
       days: z.number().positive().max(365).describe("Loan term in days (required); the pool accepts only its own range, which an error will state."),
@@ -3205,7 +3321,8 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     // estimate made now could fall under what the payment needs once mined (the windows it rolls may hold more by then)
     const GAS = BigInt(LK.STAGE.spendGas);
     const gasText = LK.STAGE.spendGas.toLocaleString("en-US");
-    const spender = wallet ? new (class extends ethers.Wallet { populateTransaction(tx) { return super.populateTransaction({ ...tx, gasLimit: GAS }); } })(key, provider) : null;
+    // ...and shares the server wallet's pin (GHSA-8mpx): a payment after the day's check takes the nonce it pinned
+    const spender = wallet ? new (class extends TurnWallet { populateTransaction(tx) { return super.populateTransaction({ ...tx, gasLimit: GAS }); } })(key, provider, wallet) : null;
     const sameAddr = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
     const noAddr = (a) => !a || /^0x0{40}$/i.test(String(a));
     const span = (s) => (s % 86_400 === 0 ? `${s / 86_400} day${s === 86_400 ? "" : "s"}` : s % 3_600 === 0 ? `${s / 3_600} hour${s === 3_600 ? "" : "s"}` : `${s} s`);

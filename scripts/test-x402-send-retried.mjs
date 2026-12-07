@@ -68,8 +68,9 @@ const TMP = mkdtempSync(join(tmpdir(), "priors-rh27-"));
 process.on("exit", () => rmSync(TMP, { recursive: true, force: true }));
 const stateDir = () => mkdtempSync(join(TMP, "state-"));
 
-const poolI = new ethers.Interface(POOL_ABI);
-const regI = new ethers.Interface(["function ownerOf(uint256) view returns (address)", "function getAgentWallet(uint256) view returns (address)"]);
+const STRANGER = "0x2222222222222222222222222222222222222222"; // another owner
+const poolI = new ethers.Interface([...POOL_ABI, "function loanCount() view returns (uint256)"]);
+const regI = new ethers.Interface(["function ownerOf(uint256) view returns (address)", "function getAgentWallet(uint256) view returns (address)", "function balanceOf(address) view returns (uint256)"]);
 const erc20I = new ethers.Interface(["function balanceOf(address) view returns (uint256)", "function allowance(address,address) view returns (uint256)"]);
 const spokeI = new ethers.Interface(B.ACROSS_SPOKE_ABI);
 const vaultI = new ethers.Interface(S.VAULT_ABI);
@@ -85,16 +86,31 @@ const vaultI = new ethers.Interface(S.VAULT_ABI);
  *   lookup: "fail"        eth_getTransactionByHash answers an in-band error
  *   throttleFirstRead     the first eth_call is answered HTTP 429 (a throttled read, which ethers retries)
  *   usdg                  OWNER's USDG (allowances are unlimited)
- * `copies` holds the hash of every eth_sendRawTransaction request that reached it, `taken` what it took. `provider` is
- * ethers' own transport on it (a 429 is retried), as an embedder, a script or the SDK's callers use it.
+ *   chain                 (GHSA-48qc, GHSA-8mpx) blocks: a transaction taken goes into a block of its own `inclusionMs`
+ *                         later; eth_blockNumber is the last block, a read names the block it is at (the loans in
+ *                         blocks up to it), eth_getTransactionCount counts a sender's transactions in blocks up to the
+ *                         one named ("pending": every one taken), a receipt answers once in a block, and a transaction
+ *                         whose nonce is not its sender's next one is refused ("nonce too low" / "nonce too high");
+ *                         `owners` names an agent's owner (OWNER otherwise; the registry's balanceOf counts AGENT and
+ *                         the agents named), which is also each of its loans' Loan.owner
+ * `copies` holds the hash of every eth_sendRawTransaction request that reached it, `taken` what it took, `calls` the
+ * contract functions read. `provider` is ethers' own transport on it (a 429 is retried), as an embedder, a script or the
+ * SDK's callers use it.
  */
-async function node({ send = "retried", lookup = "ok", throttleFirstRead = false, usdg = 0n } = {}) {
-  const st = { copies: [], taken: [], methods: [], throttled: false };
+async function node({ send = "retried", lookup = "ok", throttleFirstRead = false, usdg = 0n, chain = null } = {}) {
+  const st = { copies: [], taken: [], methods: [], calls: [], throttled: false, height: 0x100 };
   const byHash = new Map();
+  const owners = chain?.owners ?? {};
+  const ownerOf = (id) => ethers.getAddress(owners[String(id)] ?? OWNER);
+  /** A block for each transaction whose time has come, in the order taken (chain only). */
+  const tick = () => { if (chain) for (const x of st.taken) if (x.block === null && x.includeAt <= Date.now()) x.block = ++st.height; };
+  const upTo = (tag) => (tag === undefined || tag === null || ["latest", "pending", "safe", "finalized"].includes(tag) ? st.height : Number(BigInt(tag)));
+  const inBlock = (x, tag) => !chain || (x.block !== null && x.block <= upTo(tag));
+  const from = (addr) => st.taken.filter((x) => x.t.from === ethers.getAddress(addr));
   const take = (raw) => {
     const t = ethers.Transaction.from(raw);
     const to = t.to ? ethers.getAddress(t.to) : null;
-    const x = { hash: t.hash, t, logs: [], kind: to === POOL ? "borrow" : to === SPOKE ? "deposit" : to === VAULT ? "withdrawal" : "other" };
+    const x = { hash: t.hash, t, logs: [], kind: to === POOL ? "borrow" : to === SPOKE ? "deposit" : to === VAULT ? "withdrawal" : "other", block: chain ? null : 0x100, includeAt: Date.now() + (chain?.inclusionMs ?? 0) };
     if (x.kind === "borrow") {
       const a = poolI.parseTransaction({ data: t.data }).args;
       const loanId = BigInt(st.taken.filter((y) => y.kind === "borrow").length + 1);
@@ -105,19 +121,28 @@ async function node({ send = "retried", lookup = "ok", throttleFirstRead = false
     byHash.set(x.hash, x);
     return x;
   };
-  const block = () => ({ hash: BLOCK_HASH, parentHash: ethers.id("block 0xff"), number: "0x100", timestamp: H(NOW()), nonce: "0x0000000000000000", difficulty: "0x0", gasLimit: H(30_000_000), gasUsed: "0x0", miner: ethers.ZeroAddress, extraData: "0x", baseFeePerGas: H(10_000_000), transactions: [], stateRoot: ethers.ZeroHash, receiptsRoot: ethers.ZeroHash, logsBloom: "0x" + "00".repeat(256), sha3Uncles: ethers.ZeroHash, transactionsRoot: ethers.ZeroHash, mixHash: ethers.ZeroHash, size: "0x0", uncles: [] });
-  const receiptOf = (x) => ({ transactionHash: x.hash, transactionIndex: "0x0", blockHash: BLOCK_HASH, blockNumber: "0x100", from: x.t.from, to: x.t.to, cumulativeGasUsed: "0x30000", gasUsed: "0x30000", contractAddress: null, logsBloom: "0x" + "00".repeat(256), status: "0x1", effectiveGasPrice: H(10_000_000), type: "0x2",
-    logs: x.logs.map((l, i) => ({ ...l, logIndex: H(i), transactionIndex: "0x0", transactionHash: x.hash, blockHash: BLOCK_HASH, blockNumber: "0x100", removed: false })) });
-  const txOf = ({ t }) => ({ hash: t.hash, from: t.from, to: t.to, nonce: H(t.nonce), gas: H(t.gasLimit), input: t.data, value: H(t.value), type: H(t.type), chainId: H(t.chainId), maxFeePerGas: H(t.maxFeePerGas ?? 0n), maxPriorityFeePerGas: H(t.maxPriorityFeePerGas ?? 0n), gasPrice: H(t.maxFeePerGas ?? t.gasPrice ?? 0n), accessList: [],
-    r: t.signature.r, s: t.signature.s, v: H(t.signature.v), yParity: H(t.signature.yParity), blockHash: BLOCK_HASH, blockNumber: "0x100", transactionIndex: "0x0" });
-  const call = ({ to, data }) => {
+  const block = () => ({ hash: BLOCK_HASH, parentHash: ethers.id("block 0xff"), number: H(st.height), timestamp: H(NOW()), nonce: "0x0000000000000000", difficulty: "0x0", gasLimit: H(30_000_000), gasUsed: "0x0", miner: ethers.ZeroAddress, extraData: "0x", baseFeePerGas: H(10_000_000), transactions: [], stateRoot: ethers.ZeroHash, receiptsRoot: ethers.ZeroHash, logsBloom: "0x" + "00".repeat(256), sha3Uncles: ethers.ZeroHash, transactionsRoot: ethers.ZeroHash, mixHash: ethers.ZeroHash, size: "0x0", uncles: [] });
+  const receiptOf = (x) => ({ transactionHash: x.hash, transactionIndex: "0x0", blockHash: BLOCK_HASH, blockNumber: H(x.block), from: x.t.from, to: x.t.to, cumulativeGasUsed: "0x30000", gasUsed: "0x30000", contractAddress: null, logsBloom: "0x" + "00".repeat(256), status: "0x1", effectiveGasPrice: H(10_000_000), type: "0x2",
+    logs: x.logs.map((l, i) => ({ ...l, logIndex: H(i), transactionIndex: "0x0", transactionHash: x.hash, blockHash: BLOCK_HASH, blockNumber: H(x.block), removed: false })) });
+  const txOf = (x, { t } = x) => ({ hash: t.hash, from: t.from, to: t.to, nonce: H(t.nonce), gas: H(t.gasLimit), input: t.data, value: H(t.value), type: H(t.type), chainId: H(t.chainId), maxFeePerGas: H(t.maxFeePerGas ?? 0n), maxPriorityFeePerGas: H(t.maxPriorityFeePerGas ?? 0n), gasPrice: H(t.maxFeePerGas ?? t.gasPrice ?? 0n), accessList: [],
+    r: t.signature.r, s: t.signature.s, v: H(t.signature.v), yParity: H(t.signature.yParity), ...(x.block === null ? { blockHash: null, blockNumber: null, transactionIndex: null } : { blockHash: BLOCK_HASH, blockNumber: H(x.block), transactionIndex: "0x0" }) });
+  const call = ({ to, data }, tag) => {
     const at = ethers.getAddress(to);
-    if (at === REGISTRY) return regI.encodeFunctionResult(regI.parseTransaction({ data }).name, [OWNER]);
+    if (at === REGISTRY) {
+      const f = regI.parseTransaction({ data });
+      st.calls.push(f.name);
+      if (f.name === "ownerOf") return regI.encodeFunctionResult("ownerOf", [ownerOf(f.args[0])]);
+      if (f.name === "balanceOf") return regI.encodeFunctionResult("balanceOf", [BigInt([...new Set([String(AGENT), ...Object.keys(owners)])].filter((id) => ownerOf(id) === ethers.getAddress(f.args[0])).length)]);
+      return regI.encodeFunctionResult(f.name, [OWNER]); // the agent's declared wallet
+    }
     if (at === USDG) { const f = erc20I.parseTransaction({ data }); return erc20I.encodeFunctionResult(f.name, [f.name === "balanceOf" ? usdg : ethers.MaxUint256]); }
     if (at === SPOKE) { spokeI.parseTransaction({ data }); return "0x"; } // depositV3, simulated
     if (at === VAULT) { const f = vaultI.parseTransaction({ data }); return vaultI.encodeFunctionResult(f.name, [LOAN]); } // shares, their value, withdraw
     if (at !== POOL) throw new Error(`node: no contract at ${to}`);
     const f = poolI.parseTransaction({ data });
+    st.calls.push(f.name);
+    const loans = st.loans().filter((y) => inBlock(y, tag)); // the pool at the block read
+    if (f.name === "loanCount") return poolI.encodeFunctionResult("loanCount", [BigInt(loans.length)]);
     if (f.name === "usdg") return poolI.encodeFunctionResult("usdg", [USDG]);
     if (f.name === "registry") return poolI.encodeFunctionResult("registry", [REGISTRY]);
     if (f.name === "getParams") return poolI.encodeFunctionResult("getParams", [[1_000000n, 500_000000n, 86_400n, 30n * 86_400n, 3n * 86_400n, WEEK, 100n, 0n, 0n, 0n, 9000n, 0n]]);
@@ -125,11 +150,11 @@ async function node({ send = "retried", lookup = "ok", throttleFirstRead = false
     if (f.name === "isController") return poolI.encodeFunctionResult("isController", [true]);
     if (f.name === "borrow") return poolI.encodeFunctionResult("borrow", [BigInt(st.taken.length + 1)]);
     // the loans the node took, oldest first, as CreditPoolV2 appends them; each issued when it was taken
-    if (f.name === "loansOf") return poolI.encodeFunctionResult("loansOf", [st.loans().filter((y) => y.agentId === BigInt(f.args[0])).map((y) => y.loanId)]);
+    if (f.name === "loansOf") return poolI.encodeFunctionResult("loansOf", [loans.filter((y) => y.agentId === BigInt(f.args[0])).map((y) => y.loanId)]);
     if (f.name === "getLoan") {
-      const y = st.loans().find((l) => l.loanId === BigInt(f.args[0]));
+      const y = loans.find((l) => l.loanId === BigInt(f.args[0]));
       if (!y) throw new Error(`node: no loan #${f.args[0]}`);
-      return poolI.encodeFunctionResult("getLoan", [[y.agentId, 6228n, y.principal, 50_000n, 0n, 0n, 0n, OWNER, y.issuedAt, y.issuedAt + WEEK, y.issuedAt + WEEK + 3n * 86_400n, WEEK, 0n, 1]]);
+      return poolI.encodeFunctionResult("getLoan", [[y.agentId, 6228n, y.principal, 50_000n, 0n, 0n, 0n, ownerOf(y.agentId), y.issuedAt, y.issuedAt + WEEK, y.issuedAt + WEEK + 3n * 86_400n, WEEK, 0n, 1]]);
     }
     if (f.name === "getAgent") { // a treasury line (root #6228), not SeatVaultV5's
       const a = poolI.getFunction("getAgent").outputs[0].components.map((c) => (c.type === "bool" ? c.name === "enrolled" : c.name === "sponsor" ? 6228n : c.name === "delegatedIn" ? 100_000000n : 0n));
@@ -140,25 +165,35 @@ async function node({ send = "retried", lookup = "ok", throttleFirstRead = false
   const answer = (q) => {
     const ok = (result) => ({ jsonrpc: "2.0", id: q.id, result });
     const no = (code, message) => ({ jsonrpc: "2.0", id: q.id, error: { code, message } });
+    tick();
     switch (q.method) {
       case "eth_chainId": return ok("0x1237");
-      case "eth_blockNumber": return ok("0x100");
+      case "eth_blockNumber": return ok(H(st.behind ? st.height - 1 : st.height)); // `behind`: a node a block behind the one answering the rest
       case "eth_getBlockByNumber": return ok(block());
       case "eth_gasPrice": return ok(H(10_000_000));
       case "eth_maxPriorityFeePerGas": return ok("0x0");
       case "eth_estimateGas": return ok(H(300_000));
       case "eth_getBalance": return ok(H(10n ** 18n));
-      case "eth_getTransactionCount": return ok(H(st.taken.length));
-      case "eth_call": try { return ok(call(q.params[0])); } catch (e) { return no(-32000, e.message); }
+      case "eth_getTransactionCount": {
+        if (!chain) return ok(H(st.taken.length));
+        const tag = q.params[1];
+        return ok(H(from(q.params[0]).filter((x) => tag === "pending" || inBlock(x, tag)).length));
+      }
+      case "eth_call": try { return ok(call(q.params[0], q.params[1])); } catch (e) { return no(-32000, e.message); }
       case "eth_sendRawTransaction": {
         const raw = q.params[0];
         if (send === "noGas" || byHash.has(ethers.keccak256(raw))) return no(-32000, FUNDS);
+        if (chain) { // one transaction per nonce: its sender's next
+          const t = ethers.Transaction.from(raw), next = from(t.from).length;
+          if (t.nonce < next) return no(-32000, "nonce too low");
+          if (t.nonce > next) return no(-32000, "nonce too high");
+        }
         return ok(take(raw).hash);
       }
       case "eth_getTransactionReceipt": {
         const x = byHash.get(q.params[0]);
         if (x && send === "receiptError") return no(-32603, "execution reverted: the receipt could not be read");
-        return ok(x ? receiptOf(x) : null);
+        return ok(x && x.block !== null ? receiptOf(x) : null);
       }
       case "eth_getTransactionByHash": {
         if (lookup === "fail") return no(-32603, "internal error");
@@ -196,7 +231,10 @@ async function node({ send = "retried", lookup = "ok", throttleFirstRead = false
   await new Promise((ok) => srv.listen(0, "127.0.0.1", ok));
   st.url = `http://127.0.0.1:${srv.address().port}`;
   st.provider = new ethers.JsonRpcProvider(st.url, ethers.Network.from(4663), { staticNetwork: true, cacheTimeout: -1, batchMaxCount: 1 });
+  if (chain) st.provider.pollingInterval = 50; // a receipt waited for is asked again every 50 ms, not every 4 s
   st.loans = () => st.taken.filter((x) => x.kind === "borrow");
+  /** The loans in a block now (chain), or every loan taken. */
+  st.landed = () => { tick(); return st.loans().filter((x) => inBlock(x)); };
   st.close = () => new Promise((ok) => { st.provider.destroy(); srv.closeAllConnections?.(); srv.close(ok); });
   return st;
 }
@@ -399,6 +437,78 @@ await check("12. @priors/mcp borrow with PRIORS_MAX_BORROW_DAY_USD (25) on a fre
     const r = await call("borrow", { amount_usd: 1, days: 7 });
     assert.ok(r.error && /PRIORS_MAX_BORROW_DAY_USD/.test(r.text) && /the pool lent agent #7 25\.00 USDG since 00:00 UTC/.test(r.text) && /Nothing was borrowed\./.test(r.text), r.text);
     assert.equal(n.loans().length, 1, "the node holds the other client's loan only");
+  } finally { await n.close(); }
+});
+
+// GHSA-48qc-h5r9-2hc7: the server's own reads (the registry's balanceOf and ownerOf, CreditPoolV2's loanCount and
+// getLoan's Loan.owner, through real ethers) give the wallet's day the pool's loans of every agent the wallet owns.
+await check("13. GHSA-48qc: another client's 20 for agent #8 of the same owner (the SDK's borrowGap on the same node) is read from the pool's loans of the day, so @priors/mcp for agent #7 borrows nothing more against a 25 day limit; with agent #8 another owner's, it borrows, and reads only the registry's count", async () => {
+  const n = await node({ send: "taken", chain: { owners: { 8: OWNER } } });
+  try {
+    const other = await borrowGap({ signer: new ethers.Wallet(KEY, n.provider), pool: POOL, agentId: 8n, price: 20_000000n, balance: 0n, maxBorrow: 20_000000n, me: OWNER });
+    assert.equal(other.borrowed, 20_000000n);
+    const call = await mcp({ PRIORS_STATE_DIR: stateDir(), PRIORS_MAX_BORROW_DAY_USD: "25" }, { provider: n.provider });
+    const r = await call("borrow", { amount_usd: 20, days: 7 });
+    assert.ok(r.error && /for this wallet \(every agent it owns\) to 40\.00 USDG/.test(r.text) && /the pool lent the agents this wallet owns 20\.00 USDG since 00:00 UTC/.test(r.text) && /Nothing was borrowed\./.test(r.text), r.text);
+    assert.equal(n.landed().length, 1, "the node holds agent #8's loan only");
+    assert.ok(n.calls.includes("balanceOf") && n.calls.includes("loanCount"), `reads: ${[...new Set(n.calls)].join(", ")}`);
+  } finally { await n.close(); }
+  const m = await node({ send: "taken", chain: { owners: { 8: STRANGER } } });
+  try {
+    await borrowGap({ signer: new ethers.Wallet(KEY, m.provider), pool: POOL, agentId: 8n, price: 20_000000n, balance: 0n, maxBorrow: 20_000000n, me: OWNER }); // as agent #8's declared wallet
+    const call = await mcp({ PRIORS_STATE_DIR: stateDir(), PRIORS_MAX_BORROW_DAY_USD: "25" }, { provider: m.provider });
+    const r = await call("borrow", { amount_usd: 20, days: 7 });
+    assert.ok(!r.error && /Borrowed 20\.00 USDG for agent #7/.test(r.text), r.text);
+    assert.equal(m.landed().length, 2);
+    assert.ok(m.calls.includes("balanceOf") && !m.calls.includes("loanCount"), `the wallet owns agent #7 alone: no read of the pool's whole day (${[...new Set(m.calls)].join(", ")})`);
+  } finally { await m.close(); }
+});
+
+// GHSA-8mpx-8qc3-f47w: two servers of one key with their own state directories each read the pool before either loan
+// was in a block, and the second took the next nonce after the first's, so both landed. A borrow is now sent with the
+// wallet's nonce as of the block its check read the pool at: the second holds the first's nonce, and the chain takes one.
+await check("14. GHSA-8mpx: two @priors/mcp servers of one key, each with its own PRIORS_STATE_DIR, borrow 20 each for agent #7 against a 25 day limit while the first borrow is still on its way into a block: the chain takes one, never both", async () => {
+  const n = await node({ send: "taken", chain: { inclusionMs: 1500 } });
+  try {
+    const env = { PRIORS_MAX_BORROW_DAY_USD: "25", PRIORS_MAX_BORROW_TOTAL_USD: "100" };
+    const A = await mcp({ ...env, PRIORS_STATE_DIR: stateDir() }, { provider: n.provider });
+    const B = await mcp({ ...env, PRIORS_STATE_DIR: stateDir() }, { provider: n.provider });
+    const pa = A("borrow", { amount_usd: 20, days: 7 });
+    for (const t0 = Date.now(); n.taken.length < 1 && Date.now() - t0 < 5000;) await new Promise((ok) => setTimeout(ok, 5));
+    assert.equal(n.taken.length, 1, "A's borrow was sent");
+    assert.equal(n.landed().length, 0, "and is not in a block yet");
+    const [a, b] = await Promise.all([pa, B("borrow", { amount_usd: 20, days: 7 })]);
+    assert.equal(n.landed().length, 1, `the chain holds ${n.landed().length} loans of 20 against a 25 day limit (answers: ${a.text} | ${b.text})`);
+    assert.ok(!a.error && /Borrowed 20\.00 USDG for agent #7/.test(a.text), a.text);
+    assert.ok(b.error, b.text);
+    // once A's loan is in a block, B's next borrow reads it there
+    const again = await B("borrow", { amount_usd: 5, days: 7 });
+    assert.ok(again.error && /PRIORS_MAX_BORROW_DAY_USD/.test(again.text), again.text);
+    assert.equal(n.landed().length, 1);
+  } finally { await n.close(); }
+});
+
+await check("15. GHSA-8mpx: when the block a borrow's check reads at and this wallet's latest transaction count disagree (a node a block behind, just after another client's transaction of this key landed), the borrow is refused and says why; nothing is sent", async () => {
+  const n = await node({ send: "taken", chain: {} });
+  try {
+    await borrowGap({ signer: new ethers.Wallet(KEY, n.provider), pool: POOL, agentId: AGENT, price: 5_000000n, balance: 0n, maxBorrow: 5_000000n, me: OWNER }); // another client: 5, in the last block
+    n.behind = true;
+    const call = await mcp({ PRIORS_STATE_DIR: stateDir(), PRIORS_MAX_BORROW_DAY_USD: "25" }, { provider: n.provider });
+    const r = await call("borrow", { amount_usd: 5, days: 7 });
+    assert.ok(r.error && /PRIORS_MAX_BORROW_DAY_USD/.test(r.text) && /this wallet's transaction count in it could not be read/.test(r.text) && /moved while it was read/.test(r.text) && /Nothing was borrowed\./.test(r.text), r.text);
+    assert.equal(n.taken.length, 1, "nothing sent");
+  } finally { await n.close(); }
+});
+
+await check("16. control: one server's borrows one after another each land with the wallet's next nonce (5, then 5, against a 25 day limit)", async () => {
+  const n = await node({ send: "taken", chain: { inclusionMs: 100 } });
+  try {
+    const call = await mcp({ PRIORS_STATE_DIR: stateDir(), PRIORS_MAX_BORROW_DAY_USD: "25" }, { provider: n.provider });
+    for (const k of [1, 2]) {
+      const r = await call("borrow", { amount_usd: 5, days: 7 });
+      assert.ok(!r.error && /Borrowed 5\.00 USDG for agent #7/.test(r.text), `borrow ${k}: ${r.text}`);
+    }
+    assert.deepEqual(n.landed().map((x) => x.t.nonce), [0, 1]);
   } finally { await n.close(); }
 });
 

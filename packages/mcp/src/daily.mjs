@@ -40,11 +40,21 @@
 // the pool lent the agent since 00:00 UTC, whichever client took it, as AgentKit's perDay does. Before a borrow this
 // ledger reserved is sent, holdsWithPool reads the agent's loans issued in each UTC day the reservation counts in (by
 // the block's time), and that day's borrowed total is at least what the pool lent the agent that day plus what this
-// ledger holds that the pool does not show yet (calls still in flight, a borrow whose answer was lost). A call that ends
-// with a loan the pool knows by its id files it beside its entry, in the agent's ledger (`loan-<id>-<amount>.l`), so a
-// loan both on file and on the pool counts once. A read of the pool that fails refuses the borrow: loans unread never
-// count as none. Borrows only: payments made through another client of the agent's key have no such record and are not
-// counted.
+// ledger holds that the pool does not show yet (calls still in flight, a borrow whose answer was lost). The wallet's
+// ledger is held the same way with the pool's loans of the day of every agent the wallet owned when each was taken (the
+// pool records that owner in each loan), whichever client took them, so a borrow through another client for another
+// agent of the same wallet counts in the wallet's day (GHSA-48qc). A call that ends with a loan the pool knows by its
+// id files it beside its entry, in both ledgers (`loan-<id>-<amount>.l`), so a loan both on file and on the pool counts
+// once. A read of the pool that fails refuses the borrow: loans unread never count as none. Borrows only: payments made
+// through another client of the agent's key have no such record and are not counted.
+// The server reads all of it at one block, and the borrow then goes out with the wallet's transaction count in that
+// block as its nonce (server.mjs TurnWallet), so a borrow of the same key that another server or client sent, and that
+// the pool did not show yet, can never land beside it: the chain takes one transaction per nonce (GHSA-8mpx).
+// SHORTCUT: a borrow another key of the agent has sent and the chain has not shown yet is not seen (the agent's owner
+// and its declared wallet are two keys, with two nonces), so two clients on two keys borrowing at the same moment can
+// each pass the limit once; AgentKit's perDay has the same residual (docs/SECURITY-v2.md RT-15). Ceiling: one borrow
+// per such client, each within that client's own limits. Upgrade trigger: a record of borrows in flight that every
+// client of the agent can read, such as a pool that holds a day limit itself.
 // SHORTCUT: a loan counts twice, on file and on the pool, while the call that took it is still in flight (another
 // process reads the pool before that call files the loan) and for the rest of the day when its answer was lost (no id
 // to file). Ceiling: an over-count of that one loan, never an under-count. Upgrade trigger: a report of a borrow refused
@@ -214,9 +224,10 @@ export function dailyLedger({ stateDir, owners, owner, caps, now = () => Date.no
       return { files, signed, borrowed };
     },
     /**
-     * Before the borrow that reservation `r` holds is sent: the borrow limit in `owner`'s ledger (the agent's) with the
-     * pool's record of the agent's loans, whichever client took them. `loansSince(seconds)` answers the agent's loans
-     * issued at or after that time, [{ loanId, principal, issuedAt }] (issuedAt in unix seconds); it is asked from
+     * Before the borrow that reservation `r` holds is sent: the borrow limit in `owner`'s ledger with the pool's record
+     * of the loans that count there, whichever client took them (the agent's, or for the wallet's ledger those of every
+     * agent it owned when each was taken). `loansSince(seconds)` answers those loans issued at or after that time,
+     * [{ loanId, principal, issuedAt }] (issuedAt in unix seconds); it is asked from
      * 00:00 UTC of the first day checked. In each UTC day the reservation counts in (the day it was made, and today), the
      * borrowed total is the ledger's (this reservation included), plus what the pool lent the agent that day, less each
      * of those loans a call filed as its own that day (settle's `loans`), so a loan on file and on the pool counts once.
@@ -261,7 +272,7 @@ export function dailyLedger({ stateDir, owners, owner, caps, now = () => Date.no
      *  nothing; then its in-flight marker goes. Best effort: an entry that cannot be moved stays at its most, and its
      *  marker stays too, so the days after still count it.
      *  `loans` ([{ loanId, amount }], bigints): the loans the call took that the pool knows by their id, each with what
-     *  `borrowed` counts for it; once the entry is in place, each is filed beside it in the agent's ledger, so
+     *  `borrowed` counts for it; once the entry is in place, each is filed beside it in every owner's ledger, so
      *  holdsWithPool counts it once (best effort: one not filed counts on file and on the pool, too much, never too
      *  little). */
     settle(r, signed, borrowed, loans = []) {
@@ -282,8 +293,9 @@ export function dailyLedger({ stateDir, owners, owner, caps, now = () => Date.no
             fs.renameSync(join(entry.dir, entry.name), join(dir, entryName(s, b)));
           }
         } catch (_) { done = false; /* stays counted at its most */ }
-        // its loans, beside the entry now in place (never more than it counts), before the marker goes
-        if (done && b > 0n && o.startsWith("agent-")) {
+        // its loans, beside the entry now in place (never more than it counts), before the marker goes: in the agent's
+        // ledger and in the wallet's, each held with the pool (GHSA-48qc)
+        if (done && b > 0n) {
           let left = b;
           for (const l of loans) {
             if (typeof l?.loanId !== "bigint" || typeof l.amount !== "bigint" || l.loanId < 0n || l.amount <= 0n || left === 0n) continue;
