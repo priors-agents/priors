@@ -2,7 +2,9 @@
 // The v1 CLI (bin/priors.mjs) refuses a private key anywhere on its command line, as the v2 CLI does (GHSA-w247 there,
 // GHSA-h9vj here): `priors register --uri <pasted key>` wrote the key on chain as the identity's URI, readable by anyone.
 // A 64-hex run that is not part of a longer one, in any argument, glued to other text too, as @priors/mcp's looksLikeKey
-// reads it. The refusal comes before anything runs: exit 2, no RPC request, no transaction, and the key never repeated.
+// reads it; and a recovery phrase, or the key written in groups, in any argument or spread over several (GHSA-6rm6;
+// bin/secret-args.mjs, shared with the v2 CLI). The refusal comes before anything runs: exit 2, no RPC request, no
+// transaction, and the secret never repeated.
 // Local only: an anvil this test starts on 127.0.0.1 and stops by its own pid, behind a proxy that counts the CLI's
 // requests; the keys are generated here and never printed.
 //   node scripts/test-cli-v1-key-guard.mjs
@@ -86,6 +88,45 @@ for (const [name, args] of Object.entries(keyed)) {
     assert.equal(await chain.getBlockNumber(), block, "no transaction on the chain");
   });
 }
+
+// GHSA-6rm6: a recovery phrase, or the pasted key written in groups, passed the 64-hex rule, and `register --uri` wrote
+// it on chain as the identity's URI. Generated here, never printed.
+const phrase12 = ethers.Wallet.createRandom().mnemonic.phrase;
+const phrase24 = ethers.Mnemonic.fromEntropy(ethers.randomBytes(32)).phrase;
+const pairs = K.match(/../g);
+const REFUSED_PHRASE = /a recovery phrase was passed on the command line: refused\. Nothing was sent; move what its wallet holds to a new wallet \(the phrase is now in your shell history\)/;
+const secrets = {
+  "register --uri <12-word phrase> (the report)": [["register", "--uri", phrase12], REFUSED_PHRASE],
+  "register --uri <24-word phrase>": [["register", "--uri", phrase24], REFUSED_PHRASE],
+  "register --uri <12-word phrase, unquoted: the shell splits it>": [["register", "--uri", ...phrase12.split(" ")], REFUSED_PHRASE],
+  "first-line 1 --invite <phrase>: another field": [["first-line", "1", "--invite", phrase12], REFUSED_PHRASE],
+  "register --uri <hex pairs, spaces> (the report)": [["register", "--uri", pairs.join(" ")], REFUSED],
+  "register --uri <xxd's groups of four>": [["register", "--uri", K.match(/.{4}/g).join(" ")], REFUSED],
+  "register --uri <0x11, 0x22, … (a C array)>": [["register", "--uri", pairs.map((p) => "0x" + p).join(", ")], REFUSED],
+  "register --uri <hex pairs, unquoted>": [["register", "--uri", ...pairs], REFUSED],
+};
+for (const [name, [args, refusal]] of Object.entries(secrets)) {
+  await test(`refused before anything runs (GHSA-6rm6): ${name}`, async () => {
+    const block = await chain.getBlockNumber();
+    const r = await run(args);
+    assert.equal(r.code, 2, `exit ${r.code}`);
+    assert.match(r.out, refusal, "not refused as it should be (output not shown: it may hold the secret)");
+    for (const s of [phrase12, phrase24]) assert.ok(!r.out.includes(s.split(" ").slice(0, 3).join(" ")), "the phrase is not repeated");
+    assert.ok(!r.out.toLowerCase().includes(K.slice(0, 16).toLowerCase()) && !r.out.includes(pairs.slice(0, 4).join(" ")), "the key is not repeated");
+    assert.equal(r.rpcRequests, 0, "no RPC request");
+    assert.equal(await chain.getBlockNumber(), block, "no transaction on the chain");
+  });
+}
+
+await test("not a secret: anvil's public test phrase, eleven list words, a numbered list: register goes on to the chain", async () => {
+  const decimals = Array.from({ length: 40 }, (_, i) => i + 1).join(",");
+  for (const uri of ["test test test test test test test test test test test junk", phrase12.split(" ").slice(0, 11).join(" "), `https://agent.example/?ids=${decimals}`]) {
+    const r = await run(["register", "--uri", uri]);
+    assert.doesNotMatch(r.out, REFUSED, "refused as a key");
+    assert.doesNotMatch(r.out, REFUSED_PHRASE, "refused as a phrase");
+    assert.ok(r.rpcRequests > 0, `did not get as far as the RPC (exit ${r.code})`);
+  }
+});
 
 await test("not a key: a URI with a short hex id, an address, a 65-byte invite signature: the CLI goes on to the chain", async () => {
   const sig = "0x" + "ab".repeat(65);

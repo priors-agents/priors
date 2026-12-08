@@ -86,6 +86,7 @@ import { fmtUsdg, sendRawOnce, toUnits, termNote } from "../sdk/priors-v2.mjs";
 import { resolveV2 } from "../sdk/env.mjs";
 import { claimSending, intentAbandoned, keyJournal, listUnconfirmed, loadObservation, lockKey, recordDir, releaseResend, removeIntent, saveObservation, saveUnconfirmed, settleRecord, sweepTombs } from "../sdk/tx-record.mjs";
 import { BLOCKSCOUT_API, blockscoutLookup } from "../sdk/explorer.mjs";
+import { secretOnCommandLine } from "./secret-args.mjs";
 
 const USAGE = `usage:
   priors-v2 join [--invite <code> | --seat <staker>] [--uri <agentURI>]
@@ -120,9 +121,9 @@ function parseArgs(argv) {
   return { cmd: pos[0], pos: pos.slice(1), flags };
 }
 
-// A private key on the command line lands in shell history and `ps`: refuse it outright, glued to other text too
-// (PRIORS_KEY=0x…, key:0x…, a URL; GHSA-w247): 64 hex digits not part of a longer run, as @priors/mcp's looksLikeKey.
-const looksLikeKey = (s) => /(^|[^0-9a-fA-F])(0x)?[0-9a-fA-F]{64}($|[^0-9a-fA-F])/.test(String(s));
+// A secret on the command line lands in shell history and `ps`, and `join --uri` writes its text on chain: refuse it
+// outright, before anything runs. A private key (glued to other text too, GHSA-w247, or written in groups), or a
+// recovery phrase (GHSA-6rm6), in any argument: bin/secret-args.mjs. A guard that could not load its phrase rule refuses.
 
 async function config() {
   const key = process.env.PRIORS_KEY || process.env.PRIVATE_KEY;
@@ -603,7 +604,10 @@ async function forget(sdk, wallet, addresses, rec, seen) {
 let ran = null; // the command running, for exit 4's advice
 async function main() {
   const argv = process.argv.slice(2);
-  if (argv.some(looksLikeKey)) throw new UsageError("a private key was passed on the command line: refused. Put it in PRIORS_KEY instead (and rotate it; it is now in your shell history)");
+  const secret = secretOnCommandLine(argv);
+  if (secret === "key") throw new UsageError("a private key was passed on the command line: refused. Put it in PRIORS_KEY instead (and rotate it; it is now in your shell history)");
+  if (secret === "phrase") throw new UsageError("a recovery phrase was passed on the command line: refused. Nothing was sent; move what its wallet holds to a new wallet (the phrase is now in your shell history)");
+  if (secret === "unchecked") throw new UsageError("the command line could not be checked for a key or a recovery phrase (scripts/phrase-shape.mjs did not load): refused, nothing was sent");
   const { cmd, pos, flags } = parseArgs(argv);
   ran = cmd;
   if (flags.help || !cmd) { console.log(USAGE); return; }
