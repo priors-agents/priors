@@ -92,16 +92,27 @@ const vaultI = new ethers.Interface(S.VAULT_ABI);
  *                         one named ("pending": every one taken), a receipt answers once in a block, and a transaction
  *                         whose nonce is not its sender's next one is refused ("nonce too low" / "nonce too high");
  *                         `owners` names an agent's owner (OWNER otherwise; the registry's balanceOf counts AGENT and
- *                         the agents named), which is also each of its loans' Loan.owner
+ *                         the agents named); `st.transfer(id, to)` sends an agent to `to` in a block of its own (its
+ *                         owner's key, not OWNER's: OWNER's transaction count does not move), and the registry answers
+ *                         ownerOf and balanceOf as of the block named; each loan's Loan.owner is its agent's owner in
+ *                         the loan's block (CreditPoolV2 records it at the borrow)
+ *   st.after              { when(request), then(st) }: run once, right after the node answers the first request `when`
+ *                         picks (a transfer landing between two of the server's reads)
  * `copies` holds the hash of every eth_sendRawTransaction request that reached it, `taken` what it took, `calls` the
  * contract functions read. `provider` is ethers' own transport on it (a 429 is retried), as an embedder, a script or the
  * SDK's callers use it.
  */
 async function node({ send = "retried", lookup = "ok", throttleFirstRead = false, usdg = 0n, chain = null } = {}) {
-  const st = { copies: [], taken: [], methods: [], calls: [], throttled: false, height: 0x100 };
+  const st = { copies: [], taken: [], methods: [], calls: [], tagged: [], throttled: false, height: 0x100, transfers: [], after: null };
   const byHash = new Map();
   const owners = chain?.owners ?? {};
-  const ownerOf = (id) => ethers.getAddress(owners[String(id)] ?? OWNER);
+  /** The agent's owner in block `h` (the last one by default): `owners`, then each transfer from the block it landed in. */
+  const ownerOf = (id, h = Infinity) => {
+    let o = owners[String(id)] ?? OWNER;
+    for (const x of st.transfers) if (x.id === String(id) && x.block <= h) o = x.to;
+    return ethers.getAddress(o);
+  };
+  st.transfer = (id, to) => { st.transfers.push({ id: String(id), to: ethers.getAddress(to), block: ++st.height }); };
   /** A block for each transaction whose time has come, in the order taken (chain only). */
   const tick = () => { if (chain) for (const x of st.taken) if (x.block === null && x.includeAt <= Date.now()) x.block = ++st.height; };
   const upTo = (tag) => (tag === undefined || tag === null || ["latest", "pending", "safe", "finalized"].includes(tag) ? st.height : Number(BigInt(tag)));
@@ -131,8 +142,9 @@ async function node({ send = "retried", lookup = "ok", throttleFirstRead = false
     if (at === REGISTRY) {
       const f = regI.parseTransaction({ data });
       st.calls.push(f.name);
-      if (f.name === "ownerOf") return regI.encodeFunctionResult("ownerOf", [ownerOf(f.args[0])]);
-      if (f.name === "balanceOf") return regI.encodeFunctionResult("balanceOf", [BigInt([...new Set([String(AGENT), ...Object.keys(owners)])].filter((id) => ownerOf(id) === ethers.getAddress(f.args[0])).length)]);
+      st.tagged.push([f.name, tag ?? "latest"]);
+      if (f.name === "ownerOf") return regI.encodeFunctionResult("ownerOf", [ownerOf(f.args[0], upTo(tag))]);
+      if (f.name === "balanceOf") return regI.encodeFunctionResult("balanceOf", [BigInt([...new Set([String(AGENT), ...Object.keys(owners), ...st.transfers.map((x) => x.id)])].filter((id) => ownerOf(id, upTo(tag)) === ethers.getAddress(f.args[0])).length)]);
       return regI.encodeFunctionResult(f.name, [OWNER]); // the agent's declared wallet
     }
     if (at === USDG) { const f = erc20I.parseTransaction({ data }); return erc20I.encodeFunctionResult(f.name, [f.name === "balanceOf" ? usdg : ethers.MaxUint256]); }
@@ -141,6 +153,7 @@ async function node({ send = "retried", lookup = "ok", throttleFirstRead = false
     if (at !== POOL) throw new Error(`node: no contract at ${to}`);
     const f = poolI.parseTransaction({ data });
     st.calls.push(f.name);
+    st.tagged.push([f.name, tag ?? "latest"]);
     const loans = st.loans().filter((y) => inBlock(y, tag)); // the pool at the block read
     if (f.name === "loanCount") return poolI.encodeFunctionResult("loanCount", [BigInt(loans.length)]);
     if (f.name === "usdg") return poolI.encodeFunctionResult("usdg", [USDG]);
@@ -154,7 +167,7 @@ async function node({ send = "retried", lookup = "ok", throttleFirstRead = false
     if (f.name === "getLoan") {
       const y = loans.find((l) => l.loanId === BigInt(f.args[0]));
       if (!y) throw new Error(`node: no loan #${f.args[0]}`);
-      return poolI.encodeFunctionResult("getLoan", [[y.agentId, 6228n, y.principal, 50_000n, 0n, 0n, 0n, ownerOf(y.agentId), y.issuedAt, y.issuedAt + WEEK, y.issuedAt + WEEK + 3n * 86_400n, WEEK, 0n, 1]]);
+      return poolI.encodeFunctionResult("getLoan", [[y.agentId, 6228n, y.principal, 50_000n, 0n, 0n, 0n, ownerOf(y.agentId, y.block), y.issuedAt, y.issuedAt + WEEK, y.issuedAt + WEEK + 3n * 86_400n, WEEK, 0n, 1]]);
     }
     if (f.name === "getAgent") { // a treasury line (root #6228), not SeatVaultV5's
       const a = poolI.getFunction("getAgent").outputs[0].components.map((c) => (c.type === "bool" ? c.name === "enrolled" : c.name === "sponsor" ? 6228n : c.name === "delegatedIn" ? 100_000000n : 0n));
@@ -225,6 +238,8 @@ async function node({ send = "retried", lookup = "ok", throttleFirstRead = false
         return;
       }
       const out = list.map(answer);
+      const then = st.after && list.some(st.after.when) ? st.after.then : null;
+      if (then) { st.after = null; then(st); }
       reply(200, Array.isArray(p) ? out : out[0]);
     });
   });
@@ -442,7 +457,7 @@ await check("12. @priors/mcp borrow with PRIORS_MAX_BORROW_DAY_USD (25) on a fre
 
 // GHSA-48qc-h5r9-2hc7: the server's own reads (the registry's balanceOf and ownerOf, CreditPoolV2's loanCount and
 // getLoan's Loan.owner, through real ethers) give the wallet's day the pool's loans of every agent the wallet owns.
-await check("13. GHSA-48qc: another client's 20 for agent #8 of the same owner (the SDK's borrowGap on the same node) is read from the pool's loans of the day, so @priors/mcp for agent #7 borrows nothing more against a 25 day limit; with agent #8 another owner's, it borrows, and reads only the registry's count", async () => {
+await check("13. GHSA-48qc: another client's 20 for agent #8 of the same owner (the SDK's borrowGap on the same node) is read from the pool's loans of the day, so @priors/mcp for agent #7 borrows nothing more against a 25 day limit; with agent #8 another owner's, it borrows (the pool's loans of the day hold none of this wallet's)", async () => {
   const n = await node({ send: "taken", chain: { owners: { 8: OWNER } } });
   try {
     const other = await borrowGap({ signer: new ethers.Wallet(KEY, n.provider), pool: POOL, agentId: 8n, price: 20_000000n, balance: 0n, maxBorrow: 20_000000n, me: OWNER });
@@ -451,7 +466,7 @@ await check("13. GHSA-48qc: another client's 20 for agent #8 of the same owner (
     const r = await call("borrow", { amount_usd: 20, days: 7 });
     assert.ok(r.error && /for this wallet \(every agent it owns\) to 40\.00 USDG/.test(r.text) && /the pool lent the agents this wallet owns 20\.00 USDG since 00:00 UTC/.test(r.text) && /Nothing was borrowed\./.test(r.text), r.text);
     assert.equal(n.landed().length, 1, "the node holds agent #8's loan only");
-    assert.ok(n.calls.includes("balanceOf") && n.calls.includes("loanCount"), `reads: ${[...new Set(n.calls)].join(", ")}`);
+    assert.ok(n.calls.includes("loanCount"), `reads: ${[...new Set(n.calls)].join(", ")}`);
   } finally { await n.close(); }
   const m = await node({ send: "taken", chain: { owners: { 8: STRANGER } } });
   try {
@@ -460,7 +475,7 @@ await check("13. GHSA-48qc: another client's 20 for agent #8 of the same owner (
     const r = await call("borrow", { amount_usd: 20, days: 7 });
     assert.ok(!r.error && /Borrowed 20\.00 USDG for agent #7/.test(r.text), r.text);
     assert.equal(m.landed().length, 2);
-    assert.ok(m.calls.includes("balanceOf") && !m.calls.includes("loanCount"), `the wallet owns agent #7 alone: no read of the pool's whole day (${[...new Set(m.calls)].join(", ")})`);
+    assert.ok(m.calls.includes("loanCount"), `the pool's loans of the day are read whatever the wallet owns (GHSA-5hff): ${[...new Set(m.calls)].join(", ")}`);
   } finally { await m.close(); }
 });
 
@@ -509,6 +524,56 @@ await check("16. control: one server's borrows one after another each land with 
       assert.ok(!r.error && /Borrowed 5\.00 USDG for agent #7/.test(r.text), `borrow ${k}: ${r.text}`);
     }
     assert.deepEqual(n.landed().map((x) => x.t.nonce), [0, 1]);
+  } finally { await n.close(); }
+});
+
+// GHSA-5hff-6w5h-qxrv (yayanjatni): 0.21.7 decided whose loans the wallet's day reads from what the wallet held: when the
+// registry counted no agent of the wallet's but the borrowing one, it read that agent's loans alone. What a wallet owns
+// at one moment says nothing of what it owned when each loan was taken: agent #7 sent to it between the check's read of
+// the registry's count (at the turn's block) and of #7's owner (at the latest), or agent #8 sent away after its loan,
+// and another client's loan for #8 of this wallet was in no count. The wallet's day is now the pool's loans of the day
+// whose Loan.owner is the wallet, at the turn's block, whatever the wallet holds.
+/** Every read of the pool's loans a borrow's check made after `from` (st.tagged's index), with the block each named. */
+const dayReadsOf = (n, from) => n.tagged.slice(from).filter(([f]) => ["loanCount", "loansOf", "getLoan"].includes(f));
+
+await check("17. GHSA-5hff: agent #7 (STRANGER's; this wallet its declared wallet and a controller) is sent to this wallet right after the check takes its block; another client's 20 for agent #8 of this wallet still counts, so @priors/mcp for agent #7 borrows nothing more against a 25 day limit, and the pool's loans are read at that block", async () => {
+  const n = await node({ send: "taken", chain: { owners: { 7: STRANGER, 8: OWNER } } });
+  try {
+    const other = await borrowGap({ signer: new ethers.Wallet(KEY, n.provider), pool: POOL, agentId: 8n, price: 20_000000n, balance: 0n, maxBorrow: 20_000000n, me: OWNER });
+    assert.equal(other.borrowed, 20_000000n);
+    const call = await mcp({ PRIORS_STATE_DIR: stateDir(), PRIORS_MAX_BORROW_DAY_USD: "25" }, { provider: n.provider });
+    const from = n.tagged.length;
+    // the turn's second read (this wallet's count at the latest block): #7 lands in the next block, by STRANGER's key
+    n.after = { when: (q) => q.method === "eth_getTransactionCount" && q.params[1] === "latest", then: (st) => st.transfer(7, OWNER) };
+    const r = await call("borrow", { amount_usd: 20, days: 7 });
+    assert.equal(n.transfers.length, 1, "agent #7 was sent to this wallet during the call");
+    assert.ok(r.error && /PRIORS_MAX_BORROW_DAY_USD/.test(r.text) && /for this wallet \(every agent it owns\) to 40\.00 USDG/.test(r.text) && /the pool lent the agents this wallet owns 20\.00 USDG since 00:00 UTC/.test(r.text) && /Nothing was borrowed\./.test(r.text), r.text);
+    assert.equal(n.landed().length, 1, "the node holds agent #8's loan only");
+    const reads = dayReadsOf(n, from);
+    assert.ok(reads.length > 0 && reads.every(([, tag]) => tag !== "latest" && tag === reads[0][1]), `the pool's loans read at one block: ${reads.map((x) => x.join("@")).join(", ")}`);
+    assert.ok(Number(BigInt(reads[0][1])) < n.transfers[0].block, "the block before #7 was sent");
+  } finally { await n.close(); }
+});
+
+await check("18. GHSA-5hff: agent #8 of this wallet borrowed 20 through another client, then was sent to STRANGER before the call (every read agrees, no race): that loan is still the wallet's, so @priors/mcp for agent #7, the one agent the wallet owns now, borrows nothing more against a 25 day limit", async () => {
+  const n = await node({ send: "taken", chain: { owners: { 8: OWNER } } });
+  try {
+    const other = await borrowGap({ signer: new ethers.Wallet(KEY, n.provider), pool: POOL, agentId: 8n, price: 20_000000n, balance: 0n, maxBorrow: 20_000000n, me: OWNER });
+    assert.equal(other.borrowed, 20_000000n);
+    n.transfer(8, STRANGER);
+    const call = await mcp({ PRIORS_STATE_DIR: stateDir(), PRIORS_MAX_BORROW_DAY_USD: "25" }, { provider: n.provider });
+    const r = await call("borrow", { amount_usd: 20, days: 7 });
+    assert.ok(r.error && /PRIORS_MAX_BORROW_DAY_USD/.test(r.text) && /for this wallet \(every agent it owns\) to 40\.00 USDG/.test(r.text) && /the pool lent the agents this wallet owns 20\.00 USDG since 00:00 UTC/.test(r.text) && /Nothing was borrowed\./.test(r.text), r.text);
+    assert.equal(n.landed().length, 1, "the node holds agent #8's loan only");
+    // control: a loan agent #8 took while STRANGER owned it is not this wallet's, and agent #7 borrows
+    const m = await node({ send: "taken", chain: { owners: { 8: STRANGER } } });
+    try {
+      await borrowGap({ signer: new ethers.Wallet(KEY, m.provider), pool: POOL, agentId: 8n, price: 20_000000n, balance: 0n, maxBorrow: 20_000000n, me: OWNER }); // as agent #8's declared wallet
+      m.transfer(8, OWNER); // then sent to this wallet: its earlier loan stays STRANGER's
+      const ok = await (await mcp({ PRIORS_STATE_DIR: stateDir(), PRIORS_MAX_BORROW_DAY_USD: "25" }, { provider: m.provider }))("borrow", { amount_usd: 20, days: 7 });
+      assert.ok(!ok.error && /Borrowed 20\.00 USDG for agent #7/.test(ok.text), ok.text);
+      assert.equal(m.landed().length, 2);
+    } finally { await m.close(); }
   } finally { await n.close(); }
 });
 

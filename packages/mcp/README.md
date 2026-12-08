@@ -574,7 +574,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_MAX_SPEND_USD` | `5` | most `pay_url` (with `pay_gateway`) may sign in total while the server runs (counted when signed) |
 | `PRIORS_MAX_BORROW_TOTAL_USD` | `25` | most `borrow`, `pay_url` (and `pay_gateway`) and `line_key_spend` may borrow in total while the server runs (a borrow sent whose answer was lost counts: it may have opened a loan) |
 | `PRIORS_MAX_SPEND_DAY_USD` | none | (0.8.0) most `pay_url` (with `pay_gateway`) may sign per UTC day for the agent and for its wallet, across restarts and every process sharing `PRIORS_STATE_DIR`; needs `PRIORS_AGENT_ID` and a state directory, or the server does not start; (0.12.0) `first_line`'s bond counts against it too, and so does a `line_key_spend` payment |
-| `PRIORS_MAX_BORROW_DAY_USD` | none | (0.8.0) most `borrow`, `pay_url`, `pay_gateway`, `fund_base` and `line_key_spend` may borrow per UTC day for the agent and for its wallet, the same way; `0` turns borrowing off. It also counts the pool's record of today's loans, whichever client took them: the agent's, and for the wallet those of every agent it owns (see "Limits per day") |
+| `PRIORS_MAX_BORROW_DAY_USD` | none | (0.8.0) most `borrow`, `pay_url`, `pay_gateway`, `fund_base` and `line_key_spend` may borrow per UTC day for the agent and for its wallet, the same way; `0` turns borrowing off. It also counts the pool's record of today's loans, whichever client took them: the agent's, and for the wallet those of every agent it owned when each was taken (see "Limits per day") |
 | `PRIORS_PAY_HOSTS` | any public https host | (0.8.0) the only hosts `pay_url` (and `pay_gateway`, at `keyring.vantis.sh`) pays, comma-separated, matched exactly (no wildcard; a port only when named) |
 | `PRIORS_AUTO_BORROW_USD` | off | (0.15.0) auto-borrow: `pay_url` (and `pay_gateway`) borrow the gap on their own, up to this amount a call, when the call names no `max_borrow_usd` and the wallet and savings are short; only while this wallet's Autopay covers the new loan, for 14 days. Needs `PRIORS_MAX_BORROW_DAY_USD` above 0 and `PRIORS_PAY_HOSTS`, and at most `PRIORS_MAX_BORROW_USD` and `PRIORS_MAX_BORROW_TOTAL_USD`, or the server does not start. See "Inference on credit" below |
 | `PRIORS_ALLOW_LOCAL` | off | `1` lets `pay_url` reach `http://localhost` and private addresses (local testing only) |
@@ -630,7 +630,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.21.7"],
+      "args": ["-y", "@priors/mcp@0.21.8"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -652,7 +652,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.21.7"],
+      "args": ["-y", "@priors/mcp@0.21.8"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -665,7 +665,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.21.7' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.21.8' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -712,10 +712,10 @@ the day's borrowed total is at least what they come to, plus what these files ho
 call still in flight, a borrow whose answer was lost); a loan both on file and on the pool counts once. For the wallet
 it also counts the pool's loans since 00:00 UTC of every agent the wallet owned when each was taken (the pool records
 that owner in each loan), whichever client took them: a borrow through AgentKit for a second agent of the wallet counts
-in the wallet's day. When the wallet owns no agent but the one the borrow is for, that agent's loans are all there is
-to read; otherwise the pool's loans of the day are read, newest first. An agent the wallet acts for without owning it
-(as its declared wallet) counts in that agent's day, not the wallet's. If any of those can't be read, nothing is
-borrowed.
+in the wallet's day. Those are read from the pool's loans of the day, newest first, whatever the wallet owns when it
+borrows: an agent it sent away after the agent's loan still counts, and one sent to it while the borrow is checked
+adds nothing (its earlier loans are its earlier owner's). An agent the wallet acts for without owning it (as its
+declared wallet) counts in that agent's day, not the wallet's. If any of those can't be read, nothing is borrowed.
 A call counts at the most it may sign or borrow (`max_price_usd`,
 `max_borrow_usd`) while it runs, then at what it did, in the UTC day it ended (a borrow sent just before 00:00 UTC that
 lands after counts in the new day). A call still in flight at 00:00 UTC counts in the new day too, however long its
@@ -768,7 +768,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.21.7"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.21.8"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -780,7 +780,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.21.7"]
+    args: ["-y", "@priors/mcp@0.21.8"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -807,7 +807,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.21.7 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.21.8 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

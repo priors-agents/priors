@@ -1,5 +1,25 @@
 # @priors/mcp changelog
 
+## 0.21.8 (2026-12-08)
+
+Security fix (GHSA-5hff-6w5h-qxrv, reported anonymously), in this package. It still pins `@priors/x402` 0.9.2. It
+corrects 0.21.7's fix for GHSA-48qc-h5r9-2hc7, whose wallet's day depended on what the wallet owned when it borrowed.
+
+- **`PRIORS_MAX_BORROW_DAY_USD` counts, for the wallet, the loans of the day of every agent it owned when each was
+  taken, whatever it owns when it borrows** (a security fix; 0.21.7 is affected, with `PRIORS_MAX_BORROW_DAY_USD` set;
+  GHSA-5hff-6w5h-qxrv, reported anonymously). When the registry counted no agent of the wallet's but the one the borrow
+  is for, 0.21.7 read that agent's loans alone for the wallet's day, so another client's loan for another agent of the
+  wallet was in no count: after that agent was sent away (AgentKit lent agent #8 20, #8 went to another address, then
+  this server lent agent #7 20 more, 40 in the day against the wallet's 25), or when the agent the borrow is for was
+  sent to the wallet between two of the check's reads (the registry's count at the check's block, the agent's owner at
+  the latest block: that read was not at the check's block). The wallet's day is now the pool's loans since 00:00 UTC
+  that it records under the wallet's address, read at the check's block for every borrow under a day limit, whatever
+  the wallet owns; the registry is not read for it, and a read that fails refuses the borrow, as before. Every borrow
+  under a day limit now reads the pool's loans of the day, as 0.21.7 did for a wallet owning several agents (50 loans
+  by 07:43 UTC on 2026-12-08, read in under a second on the public RPC). The README's "Limits per day" says so. Cases
+  in `scripts/test-x402-send-retried.mjs`, over a stand-in chain whose agents change hands, and in
+  `scripts/test-mcp-080.mjs`.
+
 ## 0.21.7 (2026-12-07)
 
 Security fixes (GHSA-48qc-h5r9-2hc7 and GHSA-8mpx-8qc3-f47w, both reported by @Fdxyz), both in this package. It pins

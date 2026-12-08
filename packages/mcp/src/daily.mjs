@@ -43,7 +43,8 @@
 // ledger holds that the pool does not show yet (calls still in flight, a borrow whose answer was lost). The wallet's
 // ledger is held the same way with the pool's loans of the day of every agent the wallet owned when each was taken (the
 // pool records that owner in each loan), whichever client took them, so a borrow through another client for another
-// agent of the same wallet counts in the wallet's day (GHSA-48qc). A call that ends with a loan the pool knows by its
+// agent of the same wallet counts in the wallet's day (GHSA-48qc); the server reads them from the pool's whole day,
+// whatever the wallet owns when it borrows (GHSA-5hff). A call that ends with a loan the pool knows by its
 // id files it beside its entry, in both ledgers (`loan-<id>-<amount>.l`), so a loan both on file and on the pool counts
 // once. A read of the pool that fails refuses the borrow: loans unread never count as none. Borrows only: payments made
 // through another client of the agent's key have no such record and are not counted.

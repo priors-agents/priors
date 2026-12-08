@@ -694,10 +694,12 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
    * agent its entries count beside the agent's own loans, too much, never too little. The loans are read within a
    * request's time (credit.loansSince); a read that fails refuses the borrow, never counted as none.
    * GHSA-48qc: the wallet's ledger is held the same way, with the pool's loans since 00:00 UTC of every agent this
-   * wallet owned when each was taken (the pool's Loan.owner), whichever client took them: when the registry counts no
-   * agent of the wallet's but the borrowing one, that agent's own read; otherwise the pool's whole day
-   * (credit.poolLoansSince). An agent the wallet acts for without owning it (as its declared wallet) counts in the
-   * agent's ledger only, as before.
+   * wallet owned when each was taken (the pool's Loan.owner), whichever client took them: the pool's whole day
+   * (credit.poolLoansSince), whatever the wallet holds when it borrows (GHSA-5hff: 0.21.7 read the borrowing agent's
+   * loans alone when the registry counted no other agent of the wallet's, and what a wallet owns at one moment says
+   * nothing of what it owned when each loan was taken: an agent sent away after its loan, or one sent to it between two
+   * reads). An agent the wallet acts for without owning it (as its declared wallet) counts in the agent's ledger only,
+   * as before.
    * GHSA-8mpx: every read is at one block (credit.turn), and once both ledgers hold, the call's transactions take this
    * wallet's transaction count in that block as their nonce (TurnWallet.pin, until the call ends): a borrow of this key
    * that another server or client sent and the pool did not show in that block takes that nonce or one before it, and
@@ -718,22 +720,16 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         }
       }
       const block = at?.block;
-      let agentLoans = null; // the agent's loans, read once for both ledgers
-      const loansOfAgent = (since) => {
-        if (typeof credit.loansSince !== "function") throw new Error("this server's chain reader has no read of the agent's loans");
-        return (agentLoans ??= withinTime(credit.loansSince(agent, since, block), requestTimeoutMs));
-      };
       stage = "agent";
-      await ledger.holdsWithPool(r, `agent-${dayAgent}`, loansOfAgent);
+      await ledger.holdsWithPool(r, `agent-${dayAgent}`, (since) => {
+        if (typeof credit.loansSince !== "function") throw new Error("this server's chain reader has no read of the agent's loans");
+        return withinTime(credit.loansSince(agent, since, block), requestTimeoutMs);
+      });
       stage = "wallet";
       await ledger.holdsWithPool(r, `wallet-${me}`, async (since) => {
-        if (typeof credit.walletAgents !== "function") throw new Error("this server's chain reader has no read of the agents a wallet owns");
-        const owned = BigInt(await withinTime(credit.walletAgents(wallet.address, block), requestTimeoutMs));
-        const ownsAgent = owned > 0n && String(await withinTime(credit.agentOwner(agent), requestTimeoutMs)).toLowerCase() === me;
+        if (typeof credit.poolLoansSince !== "function") throw new Error("this server's chain reader has no read of the pool's loans of the day");
         // a loan whose owner was not read counts as the wallet's: too much, never too little
         const ours = (l) => l?.owner === undefined || String(l.owner).toLowerCase() === me;
-        if (owned <= (ownsAgent ? 1n : 0n)) return ownsAgent ? (await loansOfAgent(since)).filter(ours) : [];
-        if (typeof credit.poolLoansSince !== "function") throw new Error("this server's chain reader has no read of the pool's loans of the day");
         return (await withinTime(credit.poolLoansSince(since, block), requestTimeoutMs)).filter(ours);
       });
     } catch (e) {
@@ -1388,11 +1384,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   const money = (units, network) => (network === X.BASE_USDC.network ? `${X.formatUsdg(units)} USDC on Base` : usd(units));
 
   const contracts = C.creditContracts({ runner: provider, addresses: { pool: addresses.pool, lens: addresses.lens, usdg: addresses.usdg, registry: addresses.registry, stockVault: addresses.stockVault || null, seatVaultV5: v5.v5, seatVaultV5AgentId: v5.v5Root } });
-  // the day's borrow limit's reads of the wallet's agents (GHSA-48qc): the pool's loan count and loans, the registry's
-  // count of an address's agents
+  // the day's borrow limit's reads of the wallet's loans (GHSA-48qc): the pool's loan count and loans
   const dayReads = {
     pool: new ethers.Contract(addresses.pool, ["function loanCount() view returns (uint256)", `function getLoan(uint256 loanId) view returns (${LOAN_TUPLE})`], provider),
-    registry: new ethers.Contract(addresses.registry, ["function balanceOf(address owner) view returns (uint256)"], provider),
   };
 
   // The chain, behind one facade (tests replace it).
@@ -1480,11 +1474,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       }
       return out;
     },
-    // GHSA-48qc: how many agents `addr` owns (the registry's balanceOf), at block `blockTag`
-    walletAgents: async (addr, blockTag) => BigInt(await dayReads.registry.balanceOf(addr, blockTag === undefined ? {} : { blockTag })),
     // GHSA-48qc: every loan the pool made at or after `since`, of any agent: loanCount, then getLoan from the newest
     // back to the first issued before it, DAY_WINDOW at a time (each loan's agent, principal, owner and time), at block
-    // `blockTag`. Read only for a wallet that owns an agent besides the borrowing one (poolHolds).
+    // `blockTag`. Read for every borrow under a day limit, whatever the wallet holds (poolHolds, GHSA-5hff).
     // SHORTCUT: every such borrow reads the pool's whole day again (124 loans by 17:00 UTC on 2026-12-07, ~5 s on the
     // public RPC). Ceiling: the day's loans read within a request's time (requestTimeoutMs; over it, the borrow is
     // refused, never counted as none). Upgrade trigger: a refusal for that time, or the pool lending thousands a day.

@@ -185,7 +185,7 @@ async function check(name, over, fn) {
 const noKey = (r) => assert.ok(!r.out.toLowerCase().includes(owner.privateKey.slice(2).toLowerCase()), "the key is not printed");
 const walletPart = (r) => r.out.slice(r.out.indexOf("  wallet    "));
 const DECLARED = `  wallet    20.0 USDG at ${owner.address} (declared: x402 income paid to it counts toward Score v2)\n`;
-const FIX = (id) => `            to declare this key: \`npx -y @priors/mcp@0.21.7 link-wallet --agent ${id}\` (priors-mcp link-wallet) signs with PRIORS_KEY; send the setAgentWallet call it prints from this key, the owner, within 4 minutes\n`;
+const FIX = (id) => `            to declare this key: \`npx -y @priors/mcp@0.21.8 link-wallet --agent ${id}\` (priors-mcp link-wallet) signs with PRIORS_KEY; send the setAgentWallet call it prints from this key, the owner, within 4 minutes\n`;
 const NONE = (id) => `  wallet    20.0 USDG at ${owner.address} (no wallet declared, a transfer clears it: x402 income does not count toward Score v2 until one is)\n${FIX(id)}`;
 
 console.log("priors-v2 status: the agent's declared wallet (ERC-8004 getAgentWallet)");
