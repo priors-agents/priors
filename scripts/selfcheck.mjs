@@ -10,6 +10,7 @@
 // The end-to-end check needs Foundry and starts a throwaway anvil on port 8547 so it cannot collide with a devnet
 // you are already using. Skip it with `--no-chain` if Foundry is not installed.
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,7 +52,7 @@ const sh = (cmd, args, opts = {}) => spawnSync(cmd, args, { cwd: ROOT, encoding:
 
 /** The publish guard's files, copied into a throwaway repository for its --history checks. */
 const copyGuard = (dir) => {
-  for (const f of ["check-public.sh", "phrase-shape.mjs"]) {
+  for (const f of ["check-public.sh", "phrase-shape.mjs", "secret-shape.mjs"]) {
     if (existsSync(join(ROOT, "scripts", f))) writeFileSync(join(dir, "scripts", f), readFileSync(join(ROOT, "scripts", f), "utf8"));
   }
 };
@@ -253,6 +254,120 @@ check("check-public.sh lets through anvil's public phrase in any layout, eleven 
   for (const [what, ext, text] of passes) {
     const r = guardWithPlant(ext, text);
     if (r.status !== 0) throw new Error(`guard refused ${what}:\n${r.stdout}`);
+  }
+});
+
+// GHSA-2r2h and GHSA-f77h: the credential rule read one line, with nothing allowed between the opening quote and the
+// value, and knew eight formats. One plant per layout and per format, so a rule that catches one cannot hide a miss of
+// another; each made here from random bytes and its names written in pieces, so this file holds no credential.
+const pick = (set, n) => Array.from(randomBytes(n), (b) => set[b % set.length]).join("");
+const B62 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const hexKey = () => "0x" + randomBytes(32).toString("hex");
+const b64url = (s) => Buffer.from(s).toString("base64url");
+const CREDENTIAL_PLANTS = [
+  // [what, extension, text, the label the guard must name]
+  ["a key on the line after its name (JS)", "mjs", () => `const PRIVATE_KEY =\n  "${hexKey()}";\n`, "assigned EVM private key"],
+  ["a key on the line after its name (YAML)", "yml", () => `deployer:\n  private_key:\n    ${hexKey()}\n`, "assigned EVM private key"],
+  ["a key on the line after its name (JSON)", "json", () => `{\n  "privateKey":\n    "${hexKey()}"\n}\n`, "assigned EVM private key"],
+  ["a space between the quote and the key (.env)", "env", () => `PRIVATE_KEY=" ${hexKey()}"\n`, "assigned EVM private key"],
+  ["a tab between the quote and the key", "env", () => `PRIORS_KEY='\t${hexKey()}'\n`, "assigned EVM private key"],
+  ["a YAML block scalar", "yml", () => `private_key: |\n  ${hexKey()}\n`, "assigned EVM private key"],
+  ["a YAML folded block scalar", "yml", () => `private_key: >\n  ${hexKey()}\n`, "assigned EVM private key"],
+  ["a YAML block scalar with chomping", "yml", () => `private_key: |-\n  ${hexKey()}\n`, "assigned EVM private key"],
+  ["a shell line continuation", "sh", () => `export PRIVATE_KEY=\\\n${hexKey()}\n`, "assigned EVM private key"],
+  ["JSON escaped inside a string", "json", () => `{"env": "{\\"privateKey\\":\\"${hexKey()}\\"}"}\n`, "assigned EVM private key"],
+  ["a JS template literal", "mjs", () => "const privateKey = `" + hexKey() + "`;\n", "assigned EVM private key"],
+  ["a hex mnemonic on the next line", "yml", () => `MNEMONIC:\n  "${hexKey()}"\n`, "assigned hex mnemonic"],
+  ["an AWS secret access key", "env", () => `AWS_SECRET_` + `ACCESS_KEY=${pick(B62 + "/+", 40)}\n`, "AWS secret access key"],
+  ["a GitHub classic token (40 hex)", "env", () => `GITHUB_TOKEN=${randomBytes(20).toString("hex")}\n`, "GitHub classic token"],
+  ["a GitHub fine-grained token", "env", () => `GH_PAT=github_` + `pat_${pick(B62, 22)}_${pick(B62, 59)}\n`, "GitHub token"],
+  ["a Cloudflare Global API Key (37 hex)", "env", () => `CLOUDFLARE_API_KEY=${randomBytes(19).toString("hex").slice(0, 37)}\n`, "Cloudflare Global API Key"],
+  ["a Telegram bot token", "env", () => `TELEGRAM_BOT_TOKEN=${7000000000 + (randomBytes(3).readUIntBE(0, 3) % 999999)}:` + `AA${pick(B62 + "_-", 33)}\n`, "Telegram bot token"],
+  ["a JSON Web Token", "env", () => `SESSION=${b64url('{"alg":"HS256","typ":"JWT"}')}.${b64url(JSON.stringify({ sub: pick(B62, 8), iat: 1765000000 }))}.${randomBytes(32).toString("base64url")}\n`, "JSON Web Token"],
+  ["a base64 32-byte key", "env", () => `PRIVATE_KEY="${randomBytes(32).toString("base64")}"\n`, "base64 private key"],
+  ["a base64 64-byte key (WireGuard-style name)", "conf", () => `PrivateKey = ${randomBytes(64).toString("base64")}\n`, "base64 private key"],
+];
+// Shapes beside those that are not credentials, and must stay clean.
+const NOT_CREDENTIALS = [
+  ["a transaction hash on the line after a name that is not a key's", "mjs", () => `const txHash =\n  "${hexKey()}";\n`],
+  ["a public key on the line after its name", "json", () => `{\n  "publicKey":\n    "${hexKey()}"\n}\n`],
+  ["a public key with a space after the quote", "env", () => `PQ_PUBKEY=" ${hexKey()}"\n`],
+  ["a base64 public key under a public-key name", "conf", () => `PublicKey = ${randomBytes(32).toString("base64")}\n`],
+  ["a token's address under a *Token name", "mjs", () => `const usdgToken = "${"0x" + randomBytes(20).toString("hex")}";\ntoken: ${"0x" + randomBytes(20).toString("hex")}\n`],
+  ["a commit hash under a name that is not a token's", "yml", () => `commit: ${randomBytes(20).toString("hex")}\n`],
+  ["a cache key and an idempotency key that are not hex", "mjs", () => `const cacheKey = "priors:agent:0x1234";\nconst idempotencyKey = "${crypto.randomUUID()}";\n`],
+];
+for (const [what, ext, make, label] of CREDENTIAL_PLANTS) {
+  check(`check-public.sh fails on ${what} in a tracked file (GHSA-2r2h, GHSA-f77h)`, () => {
+    const text = make();
+    const r = guardWithPlant(ext, text);
+    if (r.status !== 1) throw new Error(`guard exited ${r.status} on ${what} (output not shown)`);
+    if (!r.stdout.includes("selfcheck-planted") || !r.stdout.includes(label)) throw new Error(`guard failed, but not on ${what} as ${label}`);
+    const value = text.match(/[A-Za-z0-9+/_-]{24,}/g).sort((a, b) => b.length - a.length)[0];
+    if (r.stdout.includes(value.slice(-16))) throw new Error(`guard printed the value of ${what}`);
+  });
+}
+check("check-public.sh lets through transaction hashes, public keys, token addresses, commit hashes and non-hex keys in any layout", () => {
+  for (const [what, ext, make] of NOT_CREDENTIALS) {
+    const r = guardWithPlant(ext, make());
+    if (r.status !== 0) throw new Error(`guard refused ${what}:\n${r.stdout}`);
+  }
+});
+check("--history catches each layout and format committed and then deleted (GHSA-2r2h, GHSA-f77h)", () => {
+  for (const [what, , make, label] of CREDENTIAL_PLANTS) {
+    const dir = mkdtempSync(join(tmpdir(), "priors-history-cred-"));
+    const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8" });
+    try {
+      spawnSync("mkdir", ["-p", join(dir, "scripts"), join(dir, "docs")]);
+      copyGuard(dir);
+      git("init", "-q", "-b", "main");
+      git("config", "user.email", "selfcheck@example.invalid");
+      git("config", "user.name", "selfcheck");
+      git("add", "-A");
+      git("commit", "-q", "-m", "base");
+      writeFileSync(join(dir, "docs", "leak.txt"), make());
+      git("add", "-f", "docs/leak.txt");
+      git("commit", "-q", "-m", "oops");
+      git("rm", "-q", "docs/leak.txt");
+      git("commit", "-q", "-m", "remove");
+      const r = spawnSync("bash", ["scripts/check-public.sh", "--history"], { cwd: dir, encoding: "utf8" });
+      if (r.status === 0) throw new Error(`--history exited 0 with ${what} in history`);
+      if (!/historical blob/.test(r.stdout) || !r.stdout.includes(label)) throw new Error(`--history failed, but not on ${what}'s blob as ${label}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+await checkAsync("the credential rule reads 300 KB of a JSON Web Token's prefix, repeated, in under 2 s", async () => {
+  // Its rules are JavaScript expressions, which backtrack: a JWT rule free to start anywhere took 17 s on 150 KB of
+  // "eyJ" and went quadratic past it, which one such blob in history would make of every --history run.
+  const { secretHits } = await import("./secret-shape.mjs");
+  for (const text of ["eyJ".repeat(100000), "eyJ" + "a".repeat(300000), "PRIVATE_KEY" + " ".repeat(300000) + "x"]) {
+    const t = Date.now();
+    secretHits(text);
+    if (Date.now() - t > 2000) throw new Error(`${Date.now() - t} ms on ${text.length} characters starting ${JSON.stringify(text.slice(0, 12))}`);
+  }
+});
+check("the guard fails as \"could not run\" without scripts/secret-shape.mjs, or with a broken one", () => {
+  for (const [what, prepare] of [
+    ["no secret-shape.mjs", (mod) => rmSync(mod, { force: true })],
+    ["a broken secret-shape.mjs", (mod) => writeFileSync(mod, "export const RULES = ;\n")],
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), "priors-secret-broken-"));
+    const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8" });
+    try {
+      spawnSync("mkdir", ["-p", join(dir, "scripts")]);
+      copyGuard(dir);
+      prepare(join(dir, "scripts", "secret-shape.mjs"));
+      git("init", "-q", "-b", "main");
+      git("add", "-A");
+      const r = spawnSync("bash", ["scripts/check-public.sh"], { cwd: dir, encoding: "utf8" });
+      if (r.status === 0) throw new Error(`the guard exited 0 with ${what}:\n${r.stdout}`);
+      if (!/the credential rule could not run/.test(r.stdout)) throw new Error(`the guard failed with ${what}, but not as "could not run":\n${r.stdout}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 
