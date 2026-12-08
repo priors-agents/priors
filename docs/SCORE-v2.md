@@ -4,7 +4,8 @@
 In this repo: the scoring engine (`sdk/score-v2.mjs`), its inputs (`sdk/score-v2-inputs.mjs`), the weights
 (`sdk/score-weights.v2.json`; 2.0.1 in `sdk/score-weights.v2.0.1.json`, 2.0.2 in `sdk/score-weights.v2.0.2.json`,
 2.0.3 in `sdk/score-weights.v2.0.3.json`, 2.0.4 in `sdk/score-weights.v2.0.4.json`, 2.0.5 in
-`sdk/score-weights.v2.0.5.json`, 2.0.7 in `sdk/score-weights.v2.0.7.json`), x402 income read from the chain
+`sdk/score-weights.v2.0.5.json`, 2.0.7 in `sdk/score-weights.v2.0.7.json`, 2.0.8 in `sdk/score-weights.v2.0.8.json`),
+x402 income read from the chain
 (`sdk/x402-income.mjs`) and the tests
 (`scripts/test-score-v2.mjs`, `scripts/test-x402-income.mjs`, `scripts/test-stocks.mjs`,
 `scripts/test-score-v2-priors-stake.mjs`, `scripts/test-score-v2-late-window.mjs`). Priors' clusters list is not
@@ -319,6 +320,57 @@ Robinhood Chain do:
   without it. A run that reads no window narrows the next one's. The day's two block searches by time never hold the
   index: yesterday's blocks serve until today's are found, a search cut short going on in the next run.
 
+## Contract creators (2.0.8)
+
+*Built 2026-12-07: weights `2.0.8` (`sdk/score-weights.v2.0.8.json`, `contractCreators`), a read of who deployed each
+registry owner that is a contract, the rule that joins them, Priors' publisher's read, and tests, each rule a case that
+fails without it. Published on the dev log (priors.trade/updates) on 2026-12-09, at the owner's go; the default from
+2026-12-17 00:00 UTC, 8 days after that date ("Changing it"). 2.0.8 is 2.0.7 plus this rule. Only its weights are in
+this repo: the read and the rule that apply them are not, so a score they touch can't be recomputed from this repo
+alone (the engine here knows 2.0.0 to 2.0.5; with no payment on Base and no registry owner deployed directly by a key
+in another cluster, 2.0.8 scores every agent as 2.0.5 does, but the version). Measured on the live record of
+2026-12-09: no loan and no current line runs between the agents the rule joins, and no published score changes.*
+
+Score v2 joins an agent's owner and the payment wallet it declared: the wallet signs to accept it, so both are one
+party's. A registry owner can also be a contract (a desk, a vault, a treasury), and under every earlier version a
+contract is a party of its own, whoever deployed it: a key that deploys a contract, makes it a root and stakes it can
+back its own agents from it as someone else's risk once the root is 30 days old. Under 2.0.8:
+
+- **Who joins.** A registry owner that is a contract joins the key that deployed it directly: a transaction that key
+  signed, with no `to`, created it, so the contract sits at the address CREATE gives for that key and the transaction's
+  nonce. That is checked on the transaction itself: its signer is recovered from its own signature, its hash must be the
+  one found, and that address must be the contract's, so no node is trusted for who signed or what was created (a node
+  that answers wrongly can hide a creation, never make one up). The transaction is found through the contract's
+  constructor: OpenZeppelin Ownable's first `OwnershipTransferred` from the zero address, read on the contract's own
+  address. A contract created through another contract (a factory: its transaction has a `to`), one whose first such
+  event is in a later transaction, one with no such event and one that answers no `owner()` join nothing.
+- **Only the key's own signature joins.** What a contract names as its owner (`owner()`, or the event's new owner) is
+  never read for a link. A contract can name any address, without that address's consent, and a union built on it would
+  let anyone join a stranger's cluster to anyone else's (Priors' own, say, so that the stranger's loans backed by the
+  treasury stop counting). The deploy transaction is the key's own act. Pushing an agent onto someone's contract joins
+  that agent to the contract's deployer, no more than pushing it onto the deployer's own address does under every
+  version.
+- **A deploy service links nobody.** A key that deployed registry owners in 5 or more otherwise separate clusters
+  (`contractCreators.hubClusters`, counted on the clusters before these links) is a service, not one party: it joins
+  none of them. The line cuts both ways: a key can deploy registry owners for 5 or more parties of its own to become a
+  "service" and join none of them, and a service with 2 to 4 clients joins those clients to each other.
+- **What joining does.** The same as any cluster: a loan or a line one side's root backs for the other side's agent is
+  the agent's own money, and a payment between them is no income. A default stays with its own wallet. A creation never
+  changes, so neither does the link, whatever the contract names as its owner later.
+- **Fails closed.** Every registry owner must be read (a key, or a contract whose creation is read) before 2.0.8
+  scores: until then the scores are held.
+- **Unchanged.** Every number of 2.0.7. Under every other version the read is ignored, so no score of theirs changes.
+- **What is read.** Nothing while no version that joins creators is in force or scheduled. From the moment 2.0.8 is
+  scheduled, each step reads each registry owner's code, whether a contract answers `owner()` (one that does not has no
+  Ownable constructor and is not scanned), each other contract's constructor events from block 0, and the creation
+  transaction, checked on its own signature. Each answer is kept, and an address read as a key is read again now and
+  then (an address can own an agent before code is deployed at it). Ahead the read never holds the scores, so it is done
+  before the instant; in force, the scores are held until every registry owner is read.
+- **Not seen.** A contract deployed through a factory, an account (Go mode's smart accounts, a Safe), a contract without
+  OpenZeppelin's constructor event, a contract deployed from a key in no agent's cluster, and a key that made itself a
+  "service": they join nothing. A root deployed from a fresh key is apart from that key's owner's other agents under
+  every version.
+
 ## How x402 income is read
 
 An x402 `exact` payment in USDG is an EIP-3009 `transferWithAuthorization`: the payer signs, a facilitator submits,
@@ -429,8 +481,8 @@ When a v2 result is not available, each of them answers without it (`v2: null`) 
 - **Pinned outputs.** Every published score names its version; apps can pin a version. The engine computes with
   the version it is given (`weightsFor` in `sdk/score-v2.mjs`: 2.0.0, 2.0.1, 2.0.2, 2.0.3, 2.0.4 or 2.0.5; 2.0.0 when
   none is given). Priors' published scores use 2.0.1, 2.0.3 from 2026-11-02 00:00 UTC (in place of 2.0.2 from
-  2026-11-01), 2.0.4 from 2026-11-05 00:00 UTC, 2.0.5 from 2026-11-10 00:00 UTC, and 2.0.7 from 2026-12-11 00:00 UTC: a
-  score's version follows from its own timestamp.
+  2026-11-01), 2.0.4 from 2026-11-05 00:00 UTC, 2.0.5 from 2026-11-10 00:00 UTC, 2.0.7 from 2026-12-11 00:00 UTC, and
+  2.0.8 from 2026-12-17 00:00 UTC: a score's version follows from its own timestamp.
 - **Dated by its notice (2.0.5).** Weights that never count what a lease brings are refused, named directly or as the
   version scheduled next, while their `published` is null (no dev log notice yet), and for a snapshot timed less than 8
   days after the first second of that date (7 full days after a notice posted at its last second); a schedule set
@@ -445,6 +497,13 @@ When a v2 result is not available, each of them answers without it (`v2: null`) 
   their own notices. The notice was posted at the owner's go on 2026-12-03: `published` in
   `sdk/score-weights.v2.0.7.json` is "2026-12-03", and the instant is 2026-12-11 00:00 UTC, exactly 8 days after that
   date, so Priors' scores use 2.0.7 from then.
+- **Dated by a constant (2.0.8).** Weights that join a contract to the key that deployed it are refused before a fixed
+  instant, named directly or as the version scheduled next, and so is a schedule to them set earlier: the scores are
+  held. The instant was unset until the owner's go and is set at it, at least 8 days after the first second of the
+  notice's date (7 full days after a notice posted at its last second). 2.0.8 carries 2.0.7's Base rule, held to
+  2.0.7's own notice and instant, and 2.0.5's renting rule, held to 2.0.8's notice. The notice was posted at the
+  owner's go on 2026-12-09: `published` in `sdk/score-weights.v2.0.8.json` is "2026-12-09", and the instant is
+  2026-12-17 00:00 UTC, exactly 8 days after that date, so Priors' scores use 2.0.8 from then.
 - **No per-agent levers.** No per-agent overrides. Protecting the pool from a bad actor uses the existing on-chain tools
   (freeze, pause), which are public events.
 - **The clusters list changes only by commit** (in Priors' own repository; it is not published, so a score it touches
@@ -465,6 +524,17 @@ When a v2 result is not available, each of them answers without it (`v2: null`) 
 
 ## Changelog
 
+- **2.0.8** (built 2026-12-07; published on the dev log, priors.trade/updates, on 2026-12-09; the default from
+  2026-12-17 00:00 UTC): 2.0.7 plus contract creators (`sdk/score-weights.v2.0.8.json`, `contractCreators`; rules in
+  "Contract creators (2.0.8)"). A registry owner that is a contract a key deployed directly (the key signed its creation
+  transaction, which has no `to` and at whose CREATE address the contract sits, checked on its own signature, found
+  through the constructor's first OwnershipTransferred from the zero address) is in one cluster with that key: a loan
+  or a line one side's root backs for the other side's agent is the agent's own money, and a payment between them is
+  no income. What a contract names as its owner joins nothing. A key that deployed registry owners in 5 or more
+  otherwise separate clusters joins none of them. No weight, rung or penalty number changes, and every other version
+  ignores the read. Priors' publisher reads the creators only while 2.0.8 is in force or scheduled, holds the scores in
+  force until every registry owner is read, and refuses 2.0.8 before 2026-12-17 00:00 UTC, 8 days after its dev log
+  notice of 2026-12-09 ("Changing it").
 - **2.0.7** (built 2026-11-23; published on the dev log, priors.trade/updates, on 2026-12-03; the default from
   2026-12-11 00:00 UTC): 2.0.5 plus income on Base (`sdk/score-weights.v2.0.7.json`, `baseIncome`; rules in "Income on
   Base (2.0.7)"). An x402 payment in USDC on Base (EIP-3009, or Permit2 by an x402 proxy) to an agent's declared payment
