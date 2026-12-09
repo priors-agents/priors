@@ -49,7 +49,7 @@ loans" while the pool is paused or the line's backer would refuse, a payment ano
 a move or a save in progress, a Base payment refused by the float recheck stays counted, and a Relay return's fee cap
 holds on the quote's minimum out. No change to this plugin's own reading of messages.
 
-## 0.4.1
+## 0.4.1 (2026-12-03)
 
 Security fixes (GHSA-65vj-5jm2-g33p, reported by @Franzbrauws; the follow-ups to GHSA-5ffx-743f-prg3 and
 GHSA-936h-5gqm-mjxm, reported by @fleuriea; GHSA-9fph-r7h5-fjcv, reported by @Franzbrauws). 0.4.0 and earlier are
@@ -88,6 +88,9 @@ loans another client of the agent took today.
 Security fixes from the private reports of 2026-11-26 to 2026-11-30 (GHSA-x6mv-mg3m-653r, GHSA-6pm6-mrw2-rh79,
 GHSA-g77h-2w49-rv5q, GHSA-cpvg-wqcx-pvqr, GHSA-5ffx-743f-prg3, GHSA-4m7c-8prx-4rv8, GHSA-936h-5gqm-mjxm). 0.3.3 and
 earlier are affected and should be upgraded.
+
+GHSA-cx78-96vm-cgw6 (reported by @Puteri910 on 2026-12-01, after this release) is fixed here too: an indented block,
+or HTML such as `<details>`, `<script>` or `<style>`, before the instruction now refuses the message with nothing sent.
 
 **Breaking: the money actions act only on a plain instruction.** Each report since 0.1.0 found a spelling the parser
 read as the operator's own words, and each was fixed by masking that spelling. `PRIORS_PAY_X402` and `PRIORS_REPAY` now
