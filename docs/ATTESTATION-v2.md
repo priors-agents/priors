@@ -208,6 +208,30 @@ are public and the engine is `sdk/score-v2.mjs`, see [SCORE-v2.md](SCORE-v2.md))
 figures beside them). So the score and the totals are the attester's word: a note with a false score or false totals
 that cites nothing passes the script, while every repayment or payment a note does cite must be on the record.
 
+## ERC-8373 companions
+
+Since 2026-12-07, each note the attester posts also gets a detached SLH-DSA signature (FIPS 205, SLH-DSA-SHA2-128f,
+17,088 bytes) over its `feedbackHash`, under the attester's binding of ERC-8373 ("Post-Quantum Anchored Key-Binding",
+Draft). The binding was anchored from the attester's address on 2026-12-04 (block 129,431,226, transaction
+`0xe8af1de324bb3262f1c2ac90899b9bb2e01d062c3415457f38a82734ab8fa0db`) on PqBindingAnchor
+(`0x02Ed6acadB906D45b163Ffdcac2439EE20428b65`, `src/PqBindingAnchor.sol`); its record, with the statement and its
+genesis possession signature, is `deployments/4663.pq-binding.attester.json`. The credit writer's binding is anchored
+the same way (block 129,429,127, `deployments/4663.pq-binding.credit-writer.json`); its ERC-8458 statements carry no
+companion. The note, its file and its transaction are the same bytes with or without a companion: ERC-8373 signs the
+artifact's existing content-address and forbids a field inside it. The companion is made and published before the note
+is sent; if either fails, that agent gets no note that pass.
+
+- The data Worker serves it: `GET /api/attest-companion?hash=<feedbackHash>` (400 for a malformed hash, 404 for a note
+  with no companion).
+- A reader checks it offline: `node scripts/verify-pq-companion.mjs --binding
+  deployments/4663.pq-binding.attester.json --companion <its answer> --file <the note's file>` (or `--feedback-hash`),
+  and with `--cutoff` and `--note-time` applies ERC-8373's cutoff rule for one binding.
+- What it does not protect: money (the pool, the lines, USDG, the Safe, the timelock, spending keys and the facilitator
+  stay on ECDSA keys); an owner's control of an agent; a reader who sets no cutoff (ERC-8004's `getSummary` does not
+  check companions); replays (a companion authenticates a note's file, not when it was posted: compare the file's
+  `priors.block` with the block the note was posted at); the chain's own keys. A lost SLH-DSA key can be neither
+  rotated nor revoked under ERC-8373.
+
 ## Schema versioning
 
 `priors.v` is the schema of the `priors` object. Readers of the spec's fields can ignore it. Rules:

@@ -1,0 +1,32 @@
+{
+ "v": 1,
+ "chainId": 4663,
+ "anchor": {
+  "address": "0x02Ed6acadB906D45b163Ffdcac2439EE20428b65",
+  "deployTx": "0xe15a131e29d162a023365a49b36b16d16b976bae818ee80891dc9556382b6c24",
+  "deployBlock": 129428991,
+  "deployedAt": "2026-12-04T01:07:47.000Z",
+  "sentFrom": "0x613854463BB854225306b9b18bdb451A78430a73"
+ },
+ "bindings": [
+  {
+   "role": "credit-writer",
+   "address": "0x03af41aEb1EEa4DA0572bbb6AB1B4c5331F17aC7",
+   "record": "deployments/4663.pq-binding.credit-writer.json",
+   "contentAddress": "0x7a20edd9f5fa7612933ab057990a58b11698a9f0a419c3250e265d8e36adcb06",
+   "tx": "0xfa6b25df39ad31452e9a5688a716334b113c1ea58b7e2a2d947c72b1fb3c5663",
+   "block": 129429127,
+   "anchoredAt": "2026-12-04T01:08:00.000Z"
+  },
+  {
+   "role": "attester",
+   "address": "0x613854463BB854225306b9b18bdb451A78430a73",
+   "record": "deployments/4663.pq-binding.attester.json",
+   "contentAddress": "0xb0cfa2ee85876dab3d25da5edbd0161030a508faa2b6b15723daa01508ceb469",
+   "tx": "0xe8af1de324bb3262f1c2ac90899b9bb2e01d062c3415457f38a82734ab8fa0db",
+   "block": 129431226,
+   "anchoredAt": "2026-12-04T01:11:34.000Z"
+  }
+ ],
+ "keys": "SLH-DSA-SHA2-128f secret keys kept in the owner's .launch/pq/ (mode 600), never in git; owner decision 2026-12-04"
+}
