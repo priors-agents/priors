@@ -233,13 +233,19 @@ test("GHSA-q4cg: an auto-borrow that fails before anything is sent (a read the n
   const after = wallet(covered());
   await p.payX402WithCredit(after, { url: CHAT, agentId: 437, maxPrice: "0.02" });
   assert.equal(after.sent.length, 1, "the day's 6 USDG came back twice: this borrow of 5 fits");
-  // a borrow whose sending failed may have gone out: it stays counted (the safe direction)
+  // a borrow whose sending failed may have gone out: it stays counted (the safe direction). On a wallet of its own:
+  // the process keeps such a borrow for its wallet, for every provider object (GHSA-cfm7), and the other tests pay from ME
   const q = priorsActionProvider(ask402("20000"), { autoBorrow: { perCall: "6", perDay: "6", hosts: ["models.example"], agents: [437] } });
-  const lost = wallet(covered());
+  const own = privateKeyToAccount(generatePrivateKey());
+  const lost = wallet(covered({ getAgentWallet: own.address }), { account: own });
   lost.sendTransaction = async () => { throw new Error("socket hang up"); };
   assert.match(await q.payX402WithCredit(lost, { url: CHAT, agentId: 437, maxPrice: "0.02" }), /socket hang up/);
-  const next = wallet(covered());
+  const next = wallet(covered({ getAgentWallet: own.address }), { account: own });
   assert.match(await q.payX402WithCredit(next, { url: CHAT, agentId: 437, maxPrice: "0.02" }), /limit of 6 USDG a day has 1 left/);
+  assert.deepEqual(next.sent, []);
+  // and another provider object of the process counts it too, beside the pool's day
+  const other = await priorsActionProvider(ask402("20000"), { autoBorrow: { perCall: "6", perDay: "6", hosts: ["models.example"], agents: [437] } }).payX402WithCredit(next, { url: CHAT, agentId: 437, maxPrice: "0.02" });
+  assert.match(other, /limit of 6 USDG a day has 1 left: the pool lent agent #437 0 USDG since 00:00 UTC, and 5 USDG more of this process's own borrows is not mined yet/, other);
   assert.deepEqual(next.sent, []);
 });
 
@@ -563,8 +569,8 @@ test("GHSA-87h5: with autoBorrow the loan's term is the owner's 14 days, whateve
 // ---- the private report of 2026-11-08 (GHSA-j679): auto-borrow's day limit across a restart ----
 /** A wallet over a pool that lists the agent's loans oldest first, as CreditPoolV2's loansOf does (`loans`: principal
  *  and issuedAt, in seconds); each borrow mined lists a new 5 USDG loan issued now. */
-function pool(reads, loans = []) {
-  const w = wallet(reads);
+function pool(reads, loans = [], opts = {}) {
+  const w = wallet(reads, opts);
   const read = w.readContract;
   w.readContract = async (q) => {
     if (q.functionName === "loansOf") return loans.map((_, i) => BigInt(i + 1));
@@ -611,6 +617,98 @@ test("GHSA-j679: auto-borrow's day limit holds across a restart (what the pool l
   const good = pool(covered());
   await q.payX402WithCredit(good, { url: `${CHAT}?u=2`, agentId: 437, maxPrice: "0.02" });
   assert.equal(good.sent.length, 1, "the refused borrow's room came back");
+});
+
+// ---- the private report of 2026-12-03 (GHSA-cfm7): perDay with this process's own borrow not mined yet ----
+// The day's limit was held twice, apart: the provider's own count (borrowedToday, which a restart or another provider
+// object starts at 0) and the pool's loans of the day (dayRoom). A borrow of this process whose receipt was lost and
+// which the chain had not mined was in the first and not the second, the pool's earlier loans of the day in the second
+// and not the first, so after a restart the two together passed perDay. The record of this process's own borrows the
+// pool does not show yet is now per wallet for the process, and the pool's check adds it.
+test("GHSA-cfm7: auto-borrow's day limit adds this process's own borrows the pool does not show yet (sent, the receipt lost, not mined) to the pool's loans of the day, after a restart and from a second provider object: past perDay nothing is borrowed; once the chain shows the borrow mined it counts once, on the pool; one shown reverted gives its room back", async () => {
+  paid.length = 0;
+  // a wallet of its own: the record is kept per wallet for the whole process
+  const account = privateKeyToAccount(generatePrivateKey());
+  const me = account.address;
+  // the pool: 5 USDG lent agent #437 earlier today, before the process restarted
+  const loans = [{ principal: 5000000n, issuedAt: BigInt(Math.floor(Date.now() / 1000) - 600) }];
+  const w = pool(covered({ getAgentWallet: me }), loans, { account });
+  // the chain as a receipt read finds it: by hash, "success" or "reverted" once mined, none before
+  const chain = new Map();
+  w.getPublicClient = () => ({ getTransactionReceipt: async ({ hash }) => { if (!chain.has(hash)) throw new Error(`Transaction receipt with hash "${hash}" could not be found. The Transaction may not be processed on a block yet.`); return { status: chain.get(hash) }; } });
+  const wait = w.waitForTransactionReceipt;
+  const lostReceipt = async () => { throw new Error("Timed out while waiting for transaction"); };
+  const after = priorsActionProvider(ask402("20000"), AUTO); // perCall 6, perDay 10; it starts its own count at 0
+  // its first auto-borrow: 5 lent today + 5 fits the 10; sent, its receipt lost, not mined
+  w.waitForTransactionReceipt = lostReceipt;
+  const first = await after.payX402WithCredit(w, { url: `${CHAT}?c=1`, agentId: 437, maxPrice: "0.02" });
+  assert.match(first, /borrow of 5 USDG was sent \(transaction 0x0{63}1\).*may have opened a loan/s, first);
+  assert.equal(w.sent.length, 1);
+  w.waitForTransactionReceipt = wait;
+  // the next call, from this provider and from a second one: the pool still shows 5, this process's own borrow 5 more
+  for (const p of [after, priorsActionProvider(ask402("20000"), AUTO)]) {
+    const out = await p.payX402WithCredit(w, { url: `${CHAT}?c=2`, agentId: 437, maxPrice: "0.02" });
+    assert.equal(w.sent.length, 1, `nothing borrowed past the day's 10 USDG: ${out}`);
+    assert.match(out, /limit of 10 USDG a day has 0 left: the pool lent agent #437 5 USDG since 00:00 UTC, and 5 USDG more of this process's own borrows is not mined yet/, out);
+    assert.match(out, /Nothing was borrowed or paid/, out);
+  }
+  assert.equal(paid.length, 0, "nothing paid");
+  // the borrow mined: the pool lists it, the chain shows its receipt, and it counts once (10 + 5 fits a perDay of 15)
+  loans.push({ principal: 5000000n, issuedAt: BigInt(Math.floor(Date.now() / 1000)) });
+  chain.set(`0x${"1".padStart(64, "0")}`, "success");
+  const fifteen = priorsActionProvider(ask402("20000"), { autoBorrow: { perCall: "6", perDay: "15", hosts: ["models.example"], agents: [437] } });
+  const ok = await fifteen.payX402WithCredit(w, { url: `${CHAT}?c=3`, agentId: 437, maxPrice: "0.02" });
+  assert.equal(w.sent.length, 2, `the mined borrow counts once, on the pool: ${ok}`);
+  // one sent and shown reverted (it moved nothing): its room comes back
+  const v = pool(covered({ getAgentWallet: me }), [], { account });
+  const vchain = new Map();
+  v.getPublicClient = () => ({ getTransactionReceipt: async ({ hash }) => { if (!vchain.has(hash)) throw new Error("not found"); return { status: vchain.get(hash) }; } });
+  const six = { autoBorrow: { perCall: "6", perDay: "6", hosts: ["models.example"], agents: [437] } };
+  v.waitForTransactionReceipt = lostReceipt;
+  await priorsActionProvider(ask402("20000"), six).payX402WithCredit(v, { url: `${CHAT}?v=1`, agentId: 437, maxPrice: "0.02" });
+  v.waitForTransactionReceipt = wait;
+  vchain.set(`0x${"1".padStart(64, "0")}`, "reverted");
+  await priorsActionProvider(ask402("20000"), six).payX402WithCredit(v, { url: `${CHAT}?v=2`, agentId: 437, maxPrice: "0.02" });
+  assert.equal(v.sent.length, 2, "the reverted borrow's room came back");
+});
+
+// GHSA-cfm7's record is kept per wallet for the whole process: a wallet that borrowed once and never again must not keep
+// its entries for good (a host serving many wallets would grow without bound). Every borrow sweeps every wallet's
+// entries sent before the day before today, as unsettled's expired payments are swept. Seen here with the clock: B's
+// unmined borrow, two days later A's borrow, then the clock back on B's day: B's entry is gone, so it counts no more.
+test("GHSA-cfm7: the record of borrows the pool does not show yet keeps no wallet's entries past the day after they were sent: another wallet's borrow sweeps them", async () => {
+  const RealDate = Date;
+  let shift = 0;
+  global.Date = class extends RealDate {
+    constructor(...a) { super(...(a.length ? a : [RealDate.now() + shift])); }
+    static now() { return RealDate.now() + shift; }
+  };
+  try {
+    const six = { autoBorrow: { perCall: "6", perDay: "6", hosts: ["models.example"], agents: [437] } };
+    const notFound = () => ({ getTransactionReceipt: async () => { throw new Error("not found"); } });
+    // wallet B: one auto-borrow sent, its receipt lost, never seen mined
+    const b = privateKeyToAccount(generatePrivateKey());
+    const wb = wallet(covered({ getAgentWallet: b.address }), { account: b });
+    wb.getPublicClient = notFound;
+    const wait = wb.waitForTransactionReceipt;
+    wb.waitForTransactionReceipt = async () => { throw new Error("Timed out while waiting for transaction"); };
+    await priorsActionProvider(ask402("20000"), six).payX402WithCredit(wb, { url: `${CHAT}?sweep=b1`, agentId: 437, maxPrice: "0.02" });
+    assert.equal(wb.sent.length, 1);
+    wb.waitForTransactionReceipt = wait;
+    // two days later, wallet A borrows once
+    shift = 2 * 86_400_000;
+    const a = privateKeyToAccount(generatePrivateKey());
+    const wa = wallet(covered({ getAgentWallet: a.address }), { account: a });
+    wa.getPublicClient = notFound;
+    await priorsActionProvider(ask402("20000"), six).payX402WithCredit(wa, { url: `${CHAT}?sweep=a1`, agentId: 437, maxPrice: "0.02" });
+    assert.equal(wa.sent.length, 1);
+    // the clock back on B's day: B's entry was swept, so a new provider object of B has the day's 6 again
+    shift = 0;
+    const out = await priorsActionProvider(ask402("20000"), six).payX402WithCredit(wb, { url: `${CHAT}?sweep=b2`, agentId: 437, maxPrice: "0.02" });
+    assert.equal(wb.sent.length, 2, `B's entry of two days before was swept by A's borrow: ${out}`);
+  } finally {
+    global.Date = RealDate;
+  }
 });
 
 // ---- the private reports of 2026-11-17 and 11-19 (GHSA-jgxm, GHSA-hwr4, GHSA-75gx) --------------------------------

@@ -50,10 +50,14 @@ that wallet's one USDG approval, so the Autopay check below counts the open loan
 wallet holds, and auto-borrow borrows only for a listed agent. Without `agents` it borrows nothing: an `autoBorrow`
 written before `agents` existed borrows nothing until it lists its agent. The limits are `perCall` USDG a call and `perDay` USDG a UTC day (each read
 exactly, at most 6 decimals), for 14 days whatever term the model names (or the pool's maximum term, and 10 days on a
-SeatVaultV5 line, below). The day counts what the pool lent the agent since 00:00 UTC,
-every loan of the agent whoever took it, as well as this provider's own auto-borrows, so a restart does not start the
-day again (0.2.5); if those loans cannot be read, nothing is borrowed. A borrow another process sent that is not mined
-yet is not seen, and after a restart a provider that auto-borrows for several agents counts each agent's loans only. It borrows only while this wallet's Autopay
+SeatVaultV5 line, below). Before each borrow under `autoBorrow`, the day counts what the pool lent the agent since
+00:00 UTC, every loan of the agent whoever took it, plus this process's own borrows under `autoBorrow` that the pool
+does not show yet (sent, and not yet seen mined or reverted, from any provider object of the wallet), so a restart does
+not start the day again (0.2.5) and a borrow whose answer was lost still counts until the chain shows it; if those
+loans cannot be read, nothing is borrowed. The provider also keeps its own count of what it borrowed today, held to
+`perDay` apart. A borrow another process sent (or this one before a restart) that is not mined yet is not seen; one of
+this process whose sending failed, or whose receipt cannot be read, counts the day it was sent and the next; and after
+a restart a provider that auto-borrows for several agents counts each agent's loans only. It borrows only while this wallet's Autopay
 (AutoRepay v2) covers the new loan: the wallet is the agent's
 declared wallet, the plan is on under the agent's current owner, not held or paused, its limit per loan and its USDG
 approval cover the loan's due, with the open loans of every agent in `agents` whose plan the wallet holds. Otherwise

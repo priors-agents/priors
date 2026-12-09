@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.1 (2026-12-03)
+
+Security fix from the private report of 2026-12-03 by @animus3d (GHSA-cfm7-32fv-f286; 0.2.5 to 0.3.0 are affected):
+
+- **Auto-borrow's `perDay` adds this process's own borrows not mined yet to the pool's day.** Before a borrow under
+  `autoBorrow` (auto-borrow's, and `borrow_from_priors`'s while `autoBorrow` is set), the day was held twice, apart: the
+  provider's own count, which a restart or another provider object starts at 0, and what the pool lent the agent since
+  00:00 UTC (0.2.5). A borrow of this process whose answer was lost and which the chain had not mined yet was in the
+  first and not the second, so after a restart the pool's earlier loans of the day and that borrow together could pass
+  `perDay`, by that borrow (at most `perCall` each). This process's borrows under `autoBorrow` are now kept per wallet
+  for every provider object, from right before each is sent until the chain shows it mined or reverted, and the pool's
+  check adds those of the agent it does not show yet; one whose sending failed, or whose receipt cannot be read, counts
+  in the day it was sent and the next. A borrow another process sent, or this one before a restart, and not mined yet
+  is still not seen. The README says what the day counts.
+
 ## 0.3.0 (2026-12-01)
 
 Security fixes from the private reports of 2026-11-17 to 2026-11-29 (GHSA-jgxm-2r33-h9hf, GHSA-hwr4-6gh2-4vhx,
