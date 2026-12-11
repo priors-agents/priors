@@ -246,7 +246,7 @@ function walletLines(s, declared) {
   if (declared !== ethers.ZeroAddress) return [`  wallet    ${at} (not the declared wallet, which is ${declared}: x402 income counts toward Score v2 only when paid to that address)`];
   return [
     `  wallet    ${at} (no wallet declared, a transfer clears it: x402 income does not count toward Score v2 until one is)`,
-    `            to declare this key: \`npx -y @priors/mcp@0.21.8 link-wallet --agent ${s.agentId}\` (priors-mcp link-wallet) signs with PRIORS_KEY; send the setAgentWallet call it prints from this key, the owner, within 4 minutes`,
+    `            to declare this key: \`npx -y @priors/mcp@0.22.0 link-wallet --agent ${s.agentId}\` (priors-mcp link-wallet) signs with PRIORS_KEY; send the setAgentWallet call it prints from this key, the owner, within 4 minutes`,
   ];
 }
 

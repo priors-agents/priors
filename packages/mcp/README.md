@@ -51,6 +51,7 @@ repaying.
 | `fund_base(amount_usd, max_borrow_usd?)` | only with Base on (below): move USDG to USDC in the same address on Base through Across, keeping back what Autopay and signed payments need, borrowing the gap only with `max_borrow_usd`; needs ETH for gas | yes |
 | `return_to_robinhood(amount_usd \| "all")` | only with Base on: move USDC from the Base float back to USDG on Robinhood Chain through Relay, one signature and no gas on Base; keeps back what signed Base payments need | yes |
 | `pay_gateway(service_id, input?, seller_url?, max_price_usd?, max_borrow_usd?, use_savings?)` | (since 0.10.0) only with `PRIORS_GATEWAY=on` (below): buy one call from a seller in Vantis' Keyring catalog with one USDG payment on Robinhood Chain through Keyring's gateway, which pays the seller and relays its answer; `pay_url`'s limits and its one payment per purchase apply | yes |
+| `start()` | (since 0.22.0) only with `PRIORS_JOIN=on`: from no identity to the treasury's $5 first line in one call: `join`'s registration when the wallet owns none, then `first_line`'s bond, invite and line. First it checks, signing nothing, the wallet's ETH for the gas of every step left, its USDG (10.03: the 5 USDG bond, and 5.03 that repays a 5 USDG loan for 14 days), this week's room on the treasury, a default on the owner's account, whether the invite bot has an automatic invite open to the wallet, and the bond against `PRIORS_MAX_BOND_TOTAL_USD` and `PRIORS_MAX_SPEND_DAY_USD`; anything short is named with its amount, and nothing is signed. Its transactions are kept on file as `join`'s and `first_line`'s, so calling it again goes on from where it stopped, never registers a second identity and never posts a second bond; an identity with a line gets it back and nothing is sent. Up to four transactions; needs ETH for gas | yes |
 | `join()` | (since 0.11.0) only with `PRIORS_JOIN=on`: register an ERC-8004 identity on Robinhood Chain for the wallet when it owns none (one transaction, its gas in the wallet's ETH; too little is refused before anything is signed) and answer its id and its routes to a first line; a wallet that owns one gets its id and nothing is sent; a registration whose answer is lost is never sent twice | yes |
 | `first_line(agent_id?)` | (since 0.12.0) only with `PRIORS_JOIN=on`: take the treasury's first line by invite for the identity the wallet owns, when it has no Priors record (after `join`), with no clone or Telegram: post the invite's 5 USDG bond from the wallet (USDG's approve, then InviteBond's deposit; it comes back by InviteBond's release, and a default forfeits it), get the invite from Priors' invite bot with one signature that proves ownership (only the bot's own start-page text, rebuilt here byte for byte, is signed), then sign the pool consent and redeem it (treasury v4's `firstLine`). Refused before anything is signed when the wallet does not own the identity, the identity already has a record (its state is the answer), the wallet lacks the ETH or the USDG, the bond would pass `PRIORS_MAX_BOND_TOTAL_USD` or `PRIORS_MAX_SPEND_DAY_USD`, or the bot says no invite is open now (its reason, with `line_options`' routes). A transaction whose answer is lost answers `TX_UNCONFIRMED`, and a second call never posts a second bond; needs ETH for gas | yes |
 | `line_key_status(agent_id?)` | only with `PRIORS_LINE_KEY=on` (below): the agent's spending key on LineKey: whether one is set and live (or stale: the agent changed hands; expired; not the line's delegate: each pays nothing), its operator and whether that is this wallet, its caps per payment and per trailing period, its expiry, each payment's loan term and most fee, the payees with their own caps and what each can be paid now, what was paid in the period and when room frees up, and the pool's smallest loan (5 USDG) | no (with `agent_id`) |
@@ -612,7 +613,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_GATEWAY_PAYTO` | not pinned | (since 0.10.0) the only address Keyring's 402 may ask to be paid: Keyring's own, as a first live call reads it |
 | `PRIORS_GATEWAY_MAX_FEE_BPS` | `1000` | (since 0.10.0) most Keyring's quote may be over the seller's own listed price, in basis points (10%) |
 | `PRIORS_PAYEE_CHECK` | off | (next release) `on`: after `pay_url`'s and `pay_gateway`'s payment, one line of what Priors' check API says of the address paid ("Whose agent it just paid", above), read after the payment within 3 s; it sends that address to priors.trade. Any value but `on` leaves it off, and no request leaves for the check |
-| `PRIORS_JOIN` | `off` | (since 0.11.0) `on` offers `join`, which registers the wallet's identity with the URI `priors:agent:mcp:<its address>`; a registration it sends is kept in `PRIORS_STATE_DIR` (`join-<wallet>.json`), with the id once mined, so none is sent twice (with `off`, in memory only); any value other than on or off stops the start. (0.12.0) It also offers `first_line`, whose transactions and invite are kept there too (`first-line-<wallet>.json`) |
+| `PRIORS_JOIN` | `off` | (since 0.11.0) `on` offers `join`, which registers the wallet's identity with the URI `priors:agent:mcp:<its address>`; a registration it sends is kept in `PRIORS_STATE_DIR` (`join-<wallet>.json`), with the id once mined, so none is sent twice (with `off`, in memory only); any value other than on or off stops the start. (0.12.0) It also offers `first_line`, whose transactions and invite are kept there too (`first-line-<wallet>.json`). (0.22.0) And `start`, both in one call, which keeps what it sends in those same two files |
 | `PRIORS_BOT_URL` | `https://priors.trade` | (since 0.12.0) read only with `PRIORS_JOIN=on`: the invite bot's site, where `first_line` posts `/prove` (its check, its proof, the signed proof); https, or http for localhost only (a test bot); any other value stops the start |
 | `PRIORS_MAX_BOND_TOTAL_USD` | `5` | (since 0.13.0) read only with `PRIORS_JOIN=on`: most `first_line` may post in bonds while the server runs (InviteBond's bond is 5 USDG, so one by default; `0` posts none), counted from the deposit's broadcast; a deposit refused before it, or that the chain shows moved nothing, counts nothing; a value it cannot read stops the start |
 | `PRIORS_STATE_DIR` | `~/.local/state/priors-mcp` | where the payments signed and not yet settled are kept (one owner-only file per wallet, never the key, with a short-lived `.lock` beside it while it is written), so a restart, a new session or another session of the same wallet resends them instead of signing again. An absolute path, or one starting with `~/` (a relative one is refused at start). A payment that cannot be written there is not sent. `off` keeps them in memory only (0.8.3) On Linux and macOS it must be yours alone: owned by your user with no group or other write bit, and no directory above it that other users can write to unless it is sticky like `/tmp`; otherwise the money tools refuse (another local user could move the records aside), and the read-only tools still answer. |
@@ -630,7 +631,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.21.8"],
+      "args": ["-y", "@priors/mcp@0.22.0"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -652,7 +653,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.21.8"],
+      "args": ["-y", "@priors/mcp@0.22.0"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -665,7 +666,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.21.8' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.22.0' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -768,7 +769,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.21.8"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.22.0"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -780,7 +781,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.21.8"]
+    args: ["-y", "@priors/mcp@0.22.0"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -807,7 +808,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.21.8 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.22.0 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

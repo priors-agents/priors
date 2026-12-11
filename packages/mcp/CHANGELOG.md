@@ -1,5 +1,32 @@
 # @priors/mcp changelog
 
+## 0.22.0 (2026-12-11)
+
+One new tool, `start`, offered only with `PRIORS_JOIN=on` (off by default). With `PRIORS_JOIN` off or unset, every
+tool, answer and instruction is 0.21.8's, byte for byte: only the version the server gives a client when it connects
+moves. It still pins `@priors/x402` 0.9.2.
+
+- **`start`: from no identity to the treasury's first line in one call** (with `PRIORS_JOIN=on`;
+  `docs/growth/mcp-first-line.md` "start", in the repository). It does `join`'s registration when the wallet owns no
+  identity, then `first_line`'s bond, invite and line. Before it signs anything, it checks what the whole start needs
+  and names each shortfall with its amount: the ETH for the gas of every step left, at the chain's fee ceiling now;
+  10.03 USDG (the 5 USDG bond, and 5.03 that repays a 5 USDG loan for 14 days, as Go mode's Start page asks); this
+  week's room on treasury v4; a default marked on the owner's account; the invite bot's check (its limits per owner and
+  per day); and the bond against `PRIORS_MAX_BOND_TOTAL_USD` and `PRIORS_MAX_SPEND_DAY_USD`. What it sends is kept on
+  file as `join`'s and `first_line`'s records, so a second call goes on from where one stopped: it never registers a
+  second identity and never posts a second bond. An identity that already has a line gets it back, and nothing is sent.
+  Its answer names the new id, the 5 USDG line, the bond's transaction and the next steps (`borrow`, `autopay_on`). It
+  is listed before `join`, every other tool as before, and the instructions gain one sentence after `join`'s and
+  `first_line`'s. Cases in `scripts/test-mcp-first-line.mjs` and, on an anvil fork, `scripts/test-mcp-first-line-fork.mjs`
+  and `scripts/test-mcp-join-fork.mjs`.
+- **Two shared files brought in line with their copies in the repository; this server's tools, answers and
+  instructions do not change with them.** `src/line-options.mjs`, the routes-to-a-line computation the hosted server
+  runs too, adds a reading of the treasury's first lines left this week (`readFirstLines`, `firstLinesAnswer`), and a
+  wording of route 1 that names `start`, given only to a caller that asks for it (this server does not).
+  `src/line-market.mjs`, the line board's signed messages, adds a fourth one, LineWithdraw, by which an agent's owner
+  takes back its own line request (`verifyWithdraw`, `withdrawOf`, `withdrawTypedData`, `WITHDRAW_TYPES`,
+  `WITHDRAW_S`). Neither file is among the package's exports, and this server calls none of the additions.
+
 ## 0.21.8 (2026-12-08)
 
 Security fix (GHSA-5hff-6w5h-qxrv, reported anonymously), in this package. It still pins `@priors/x402` 0.9.2. It

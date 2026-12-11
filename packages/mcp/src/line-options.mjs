@@ -156,8 +156,8 @@ const RECORD_UNREAD = "its Priors record could not be read just now; agent_recor
  *   next (growth loop batch 11's AN, the hosted LINE_OPTIONS_NEXT and the data Worker's): null or absent, the words as
  *     before; { firstLine }, for an identity with no Priors record, route 3's next step names the two paths open to it
  *     (Go mode's Stocks for its account's agents with a record or a new one; the stock vault's own open from its owner's
- *     key) and, with firstLine (LOCAL_FIRST_LINE), route 1's names the local @priors/mcp's first_line. The data is the
- *     same either way.
+ *     key) and, with firstLine (LOCAL_FIRST_LINE), route 1's names the local @priors/mcp's first_line, or with start too
+ *     (the hosted LOCAL_START, growth loop batch 27's DQ) its start, in one call. The data is the same either way.
  */
 export function lineOptions(o) {
   const id = o.agentId, rec = o.recordRead ? o.record : null, ch = o.chain && o.chain.read ? o.chain : { read: false }, L = o.links, now = o.now;
@@ -206,8 +206,10 @@ export function lineOptions(o) {
       } else {
         r.open = true; r.bond = ch.bond != null ? usd(ch.bond) : null; r.next = { url: L.invite, builder: L.builder };
         // AN: from a runtime, the local @priors/mcp's first_line takes it from the owner's key (an identity with no record:
-        // first_line refuses one with a record)
-        const runtime = o.next && o.next.firstLine && !rec ? `from a runtime that holds the key of the wallet that owns agent #${id}, the local @priors/mcp's first_line (PRIORS_JOIN=on in its env) takes this line with no clone (it posts the bond, proves the key owns the identity to Priors' invite bot and signs the pool consent); or that wallet` : null;
+        // first_line refuses one with a record); [mcp-start] with next.start (the hosted LOCAL_START), its start, in one call
+        const runtime = o.next && o.next.firstLine && !rec ? (o.next.start
+          ? `from a runtime that holds the key of the wallet that owns agent #${id}, the local @priors/mcp's start (PRIORS_JOIN=on in its env) takes this line in one call with no clone (it checks the wallet's ETH for the gas and its USDG first, then posts the bond, proves the key owns the identity to Priors' invite bot and signs the pool consent); or that wallet`
+          : `from a runtime that holds the key of the wallet that owns agent #${id}, the local @priors/mcp's first_line (PRIORS_JOIN=on in its env) takes this line with no clone (it posts the bond, proves the key owns the identity to Priors' invite bot and signs the pool consent); or that wallet`) : null;
         body = `A ${r.line} USDG line, for ${r.bond ? `a ${r.bond} USDG bond` : "a bond (its amount could not be read just now)"} its owner posts first: it comes back once the line is closed with no loan open, or 4 days after it was posted if the agent never takes a line, and a default forfeits it. This week's room: ${r.room} USDG, ${plural(r.firstLines, "first line")}. The invite service applies its own limits too (first lines per owner, a daily cap). Next: ${runtime || `the wallet that owns agent #${id}`} asks at ${L.invite} (it proves it owns it, posts the bond and gets an invite), then takes the line in Builder mode with its pool consent: ${L.builder}`;
       }
     }
@@ -446,3 +448,71 @@ export async function lineOptionsAnswer({ agentId, reg, snap, agent, stocks, lan
     }),
   };
 }
+
+// ---- [first-lines] this week's first lines left, with no agent id (growth loop batch 27's DO) ----------------------------
+// ops/research-b27/BATCH27-SHORTLIST.md "1. DO"; docs/growth/first-lines-left.md. The treasury's first lines left this
+// week, read as route 1 reads them for an identity with no record (epochRoom over rules().firstLine), the week's cap, the
+// line's bond, and when the room fills again: the epoch's end (epochStart + epochLength) while the week runs. The
+// treasury's epoch starts at its first spend after the last one ended (src/TreasurySponsorV4.sol _spend): once a week has
+// ended, epochRoom reads the whole cap and no date is known, so none is given. Beside it, the Ethos lane's lines left
+// today, from its status as route 2 reads it. Two servers give it, from this one computation: the hosted MCP's
+// line_options with no agent_id (tools.mjs, FIRST_LINES: { text, data }) and the data Worker's GET /api/first-lines
+// (data-worker/first-lines.mjs, FIRST_LINES_API: the data, with the last 24 h's repayments beside it). Read-only.
+
+/** The treasury's week through `client` (an EIP-1193 `request`; null: no RPC on this server): { read, room, rules,
+ *  epochStart, bond }, each null when not read; { read: false } when nothing could be. One eth_call to Multicall3. */
+export async function readFirstLines(client) {
+  if (!client) return { read: false };
+  const c = (key, to, fn) => ({ key, to, fn, args: [] });
+  try {
+    const f = await aggregate(client, [c("room", A.treasury, "epochRoom"), c("rules", A.treasury, "rules"), c("epochStart", A.treasury, "epochStart"), c("bond", A.bond, "amount")]);
+    return { ...f, read: true };
+  } catch (_) { return { read: false }; } // the node's own text can carry its URL (a secret): never shown
+}
+
+export const FIRST_LINES_UNREAD = "The treasury's room for first lines could not be read from the chain just now: try again in a minute.";
+
+/** The Ethos lane's lines today from its status `lane` (null: not read; { off: true }: its site answered 404), by route
+ *  2's reading of it (lineOptions above): { data: { open, today, cap } (today and cap null with the lane off) or null
+ *  (not read), text }. */
+function laneToday(lane, start) {
+  const laneLine = lane ? count(lane.line, 1000) : null, free = lane && Number.isFinite(Number(lane.freeBacking)) && Number(lane.freeBacking) >= 0 ? BigInt(Math.floor(Number(lane.freeBacking) * 1e6)) : null;
+  const shape = lane && !lane.off && laneLine && count(lane.rootId) && count(lane.minScore, 2800) && count(lane.dailyCap) && count(lane.today) != null && free != null;
+  if (lane && (lane.off || lane.on === false)) return { data: { open: false, today: null, cap: null }, text: "The Ethos lane is not open on this site right now." };
+  if (!shape || lane.on !== true) return { data: null, text: `The Ethos lane's status could not be read just now; Go mode's Start page shows it: ${start}` };
+  const units = BigInt(laneLine) * 1_000_000n, line = usd(units), today = Number(lane.today), cap = Number(lane.dailyCap);
+  if (free < units) return { data: { open: false, today, cap }, text: `The Ethos lane: the Ethos root has no room for another ${line} USDG line right now.` };
+  if (today >= cap) return { data: { open: false, today, cap }, text: `The Ethos lane, today: its ${cap} lines are taken; it opens again after 00:00 UTC.` };
+  return { data: { open: true, today, cap }, text: `The Ethos lane, today: ${cap - today} of its ${cap} lines left: a ${line} USDG line from Priors' Ethos root (#${Number(lane.rootId)}), with no bond, for a new agent whose owner shows a wallet linked to an Ethos profile that scores ${Number(lane.minScore)} or more. Next: Go mode's Start page: ${start}` };
+}
+
+/**
+ * line_options' answer with no agent_id, { answer: { text, data } }, or { status: 503, error } when the treasury's room
+ * could not be read (never a figure). In: chain (readFirstLines'), lane (the Ethos lane's status: null when not read,
+ * { off: true } when its site answered 404), now (seconds: the clock the week's end is held to), links: { start } (Go
+ * mode's Start page). data: { lines, cap, line, bond, room, refillsAt, ethos }.
+ */
+export function firstLinesAnswer({ chain, lane, now, links }) {
+  const ch = chain && chain.read ? chain : null, rules = ch && ch.rules ? ch.rules : null;
+  const fl = rules ? rules[1] : null, capUnits = rules ? rules[3] : null, len = rules ? rules[4] : null;
+  if (!ch || ch.room == null || !fl || capUnits == null) return { status: 503, error: FIRST_LINES_UNREAD };
+  const lines = Number(ch.room / fl), cap = Number(capUnits / fl), room = usd(ch.room), line = usd(fl), bond = ch.bond != null ? usd(ch.bond) : null;
+  const end = ch.epochStart != null && len != null ? Number(ch.epochStart + len) : null;
+  const live = end != null && now < end; // epochRoom's rule: the week is over at epochStart + epochLength
+  const span = len != null && len % 86_400n === 0n ? plural(Number(len / 86_400n), "day") : len != null ? plural(Number(len), "second") : null;
+  const figures = lines > 0 ? `${lines} of its ${cap} first lines left (${room} USDG of room; a first line is ${line} USDG, for ${bond ? `a ${bond} USDG bond` : "a bond (its amount could not be read just now)"} its owner posts first).`
+    : `its ${cap} first lines are taken (${room} USDG of room left, a first line is ${line} USDG)`;
+  const after = end == null ? (lines > 0 ? " When the room fills again could not be read just now." : "; when the room fills again could not be read just now.")
+    : live ? (lines > 0 ? ` The room fills again after ${iso(end)}.` : `; the room fills again after ${iso(end)}.`)
+      : (lines > 0 ? ` Its last week ended at ${iso(end)}: the next week starts with the next first line taken, and runs ${span}.` : `; its last week ended at ${iso(end)}, and the next week starts with the next first line taken.`);
+  const ethos = laneToday(lane, links.start);
+  const text = [
+    `The treasury's first line by invite${live || end == null ? ", this week" : ""}: ${figures}${after}`,
+    ethos.text,
+    "A reading, not an offer: each place checks again before anything is sent, and nothing moves here.",
+    `For an identity's own routes to a line and the next step for each, call line_options with its agent_id; a person without an agent starts at Go mode's Start page: ${links.start}`,
+    "(The chain and the Ethos lane read now.)",
+  ].join("\n");
+  return { answer: { text, data: { lines, cap, line, bond, room, refillsAt: live ? iso(end) : null, ethos: ethos.data } } };
+}
+// [/first-lines]

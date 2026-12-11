@@ -37,9 +37,12 @@ Do not use it for speculative browsing of paid APIs, or to pay anything the user
 
 ## Prerequisites
 
-1. Install the local server once, pinned: `npm install -g @priors/mcp@0.21.8` (it provides the `priors-mcp` command).
-2. An ERC-8004 agent on Robinhood Chain with a Priors credit line. A new agent can ask for a first line with the
-   `join` and `first_line` tools of `priors-mcp`, or in Go mode at https://go.priors.trade.
+1. Install the local server once, pinned: `npm install -g @priors/mcp@0.22.0` (it provides the `priors-mcp` command).
+2. An ERC-8004 agent on Robinhood Chain with a Priors credit line. A new agent can ask for a first line in one call
+   with the `start` tool of `priors-mcp` (0.22.0 or later, with `PRIORS_JOIN=on` in the `.env`): it checks
+   first, signing nothing, that the wallet holds the ETH for the gas and 10.03 USDG (the 5 USDG bond, and what repays
+   a $5 loan for 14 days), then registers the identity, posts the bond and takes the treasury's line. Or step by step
+   with its `join` and `first_line` tools, or in Go mode at https://go.priors.trade.
 3. In the Hermes profile's `.env`, set:
    - `PRIORS_KEY_FILE`: the path of a file holding the agent wallet's private key, readable by this user only
      (`chmod 600`). Use a dedicated wallet, never a main one. (`PRIORS_KEY` works too, but a file is safer.)
@@ -52,6 +55,9 @@ Do not use it for speculative browsing of paid APIs, or to pay anything the user
      while the agent wallet's Autopay covers the loan. It needs `PRIORS_MAX_BORROW_DAY_USD` above 0 and
      `PRIORS_PAY_HOSTS`. Leave it unset to keep `max_borrow_usd`, which the user approves in each call, as the only way
      to borrow.
+   - Optional, off by default: `PRIORS_JOIN=on` offers `join` and `first_line` (and `start`, from
+     0.22.0), which register the agent's identity and take its first line from this wallet: they post a 5 USDG bond and
+     pay gas in ETH, so the user decides. Unset, they are not offered.
 4. Without a key, only the hosted `priors` server works: records, sellers and pool data.
 
 ## How to Run

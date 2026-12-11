@@ -9,12 +9,12 @@
     "source": "github",
     "subfolder": "packages/mcp"
   },
-  "version": "0.21.8",
+  "version": "0.22.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@priors/mcp",
-      "version": "0.21.8",
+      "version": "0.22.0",
       "transport": {
         "type": "stdio"
       },
@@ -84,7 +84,7 @@
         },
         {
           "name": "PRIORS_JOIN",
-          "description": "on: join (registers an ERC-8004 identity for this wallet when it owns none) and first_line (the treasury's first line for it, with PRIORS_BOT_URL); off by default",
+          "description": "on: join (registers an ERC-8004 identity for this wallet when it owns none), first_line (the treasury's first line for it, with PRIORS_BOT_URL) and start (both in one call, after a check that signs nothing); off by default",
           "isRequired": false,
           "isSecret": false,
           "format": "string"

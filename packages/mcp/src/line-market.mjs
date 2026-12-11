@@ -1,5 +1,6 @@
 // Line requests and offers (docs/growth/line-requests.md): one agent, or any root, backs another through the pool's own
-// consent. Three signed messages, each recovered and checked against the chain:
+// consent. Three signed messages, each recovered and checked against the chain (and a fourth, the LineWithdraw by which
+// an agent's owner takes back its own request: verifyWithdraw below, growth loop batch 26's DM):
 //
 //   a LineRequest   signed by the agent's ERC-8004 owner: the line it asks (USDG, 6 decimals), the most premium it takes
 //                   (bps per 30 days, at most the pool's MAX_PREMIUM_BPS), the term it means to borrow for (days), how
@@ -360,6 +361,58 @@ export async function verifyAcceptance(body, { request, offer }, reads, { now = 
   await standingRoot(f.sponsorId, offer.signer, reads);
   return { consent, signature, signer: own ? e.signer : consent.owner, call: vouchCall({ request, offer, consent, signature, pool, chainId }) };
 }
+
+// [line-withdraw] An asker takes back its own request (growth loop batch 26's DM, docs/growth/line-requests.md "Take back
+// a request"; data-worker/line-market.mjs, LINE_WITHDRAW): a fourth message, signed by the agent's registry owner now.
+/** How long a signed LineWithdraw counts: its `at` at most this many seconds behind the board's clock (and at most a
+ *  minute ahead, RULES.aheadS), so an old withdraw never posted stops counting. */
+export const WITHDRAW_S = 600;
+/** A LineWithdraw: the request taken back (its id), the agent's owner that signs it, when it was signed (unix seconds). */
+export const WITHDRAW_TYPES = {
+  LineWithdraw: [
+    { name: "requestId", type: "bytes32" },
+    { name: "owner", type: "address" },
+    { name: "at", type: "uint256" },
+  ],
+};
+/** A withdraw in its one written form (the id in lower case, the owner checksummed, `at` a decimal string), or a 400. */
+export function withdrawOf(w) {
+  exactly(w, WITHDRAW_TYPES.LineWithdraw.map((f) => f.name), "a withdraw");
+  return { requestId: bytes32Of(w.requestId, "requestId"), owner: addressOf(w.owner, "owner"), at: uintOf(w.at, "at") };
+}
+/** A withdraw's EIP-712 typed data, in the board's own domain. */
+export const withdrawTypedData = (w) => ({ domain: { ...MARKET_DOMAIN }, types: WITHDRAW_TYPES, primaryType: "LineWithdraw", message: withdrawOf(w) });
+
+/**
+ * A withdraw ({ withdraw, signature }) of the request `rec` (as the board holds it: { id, request }) checked: its fields,
+ * that it names that request, its time (`at` at most RULES.aheadS ahead of `now` and WITHDRAW_S behind it), and its
+ * signer the agent's owner in the ERC-8004 registry now (`reads.ownerOf` of the request's agent): the owner it names, by
+ * its ECDSA signature, or that owner, a contract, by its ERC-1271 isValidSignature (`reads.isValidSignature`), as
+ * verifyRequest takes a request. Any other signer, a previous owner's included, is a 403. { requestId, owner, at,
+ * signature, signer }, or a LineError.
+ */
+export async function verifyWithdraw(body, rec, reads, { now = Math.floor(Date.now() / 1000) } = {}) {
+  exactly(body, ["withdraw", "signature"], "the body");
+  const withdraw = withdrawOf(body.withdraw);
+  if (withdraw.requestId !== rec.id) throw new LineError(400, "wrong_request", "the withdraw names another request");
+  const at = BigInt(withdraw.at), t = BigInt(now);
+  if (at > t + BigInt(RULES.aheadS)) throw bad("the withdraw's time (at) must be at most a minute ahead");
+  if (at < t - BigInt(WITHDRAW_S)) throw expired(`the withdraw was signed more than ${WITHDRAW_S / 60} minutes ago: sign it again`);
+  const signature = bytesOf(body.signature), agentId = rec.request.agentId;
+  const notOwner = new LineError(403, "not_owner", `the withdraw is not signed by agent #${agentId}'s owner in the ERC-8004 registry`);
+  const e = ecdsa(MARKET_DOMAIN, WITHDRAW_TYPES, withdraw, signature);
+  if (same(e.signer, withdraw.owner)) {
+    const owner = await chainRead(reads.ownerOf(agentId));
+    if (!same(owner, e.signer)) throw notOwner;
+    return { requestId: withdraw.requestId, owner: withdraw.owner, at: withdraw.at, signature, signer: e.signer };
+  }
+  // not the named owner's own ECDSA signature: taken only from the agent's registry owner, a contract that validates it
+  if (typeof reads.isValidSignature !== "function") throw notOwner;
+  const owner = await chainRead(reads.ownerOf(agentId));
+  if (!same(owner, withdraw.owner) || !(await contractSigned(withdraw.owner, MARKET_DOMAIN, WITHDRAW_TYPES, withdraw, signature, reads))) throw notOwner;
+  return { requestId: withdraw.requestId, owner: withdraw.owner, at: withdraw.at, signature, signer: withdraw.owner };
+}
+// [/line-withdraw]
 
 /**
  * The call the root's owner sends itself for an accepted offer: { chainId, to (the pool), from (the root's owner, the
