@@ -6,7 +6,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 export const HOSTED_URL = "https://mcp.priors.trade/mcp";
-export const CLIENT = { name: "elizaos-plugin-priors", version: "0.4.4" };
+export const CLIENT = { name: "elizaos-plugin-priors", version: "0.4.5" };
 
 /** The settings @priors/mcp reads, taken from the agent's settings (runtime.getSetting), else the process env. */
 export const SETTINGS = Object.freeze([
@@ -36,13 +36,23 @@ const textOf = (r) => (r && Array.isArray(r.content) ? r.content.filter((c) => c
 export function priorsFor(runtime, { connect = defaultConnect, base = process.env } = {}) {
   const clients = {};
   const clientOf = (kind) => (clients[kind] ||= connect({ kind, env: envOf(runtime, base) }));
+  const failed = (kind, e) => ({ ok: false, text: `Priors (${kind}): ${String((e && e.message) || e).slice(0, 300)}` });
   const call = (kind) => async (name, args = {}) => {
+    let client;
+    try { client = await clientOf(kind); } catch (e) {
+      clients[kind] = null; // a server that never connected is made again on the next call
+      return failed(kind, e);
+    }
     try {
-      const r = await (await clientOf(kind)).callTool({ name, arguments: args }, undefined, { timeout: 180_000 });
+      const r = await client.callTool({ name, arguments: args }, undefined, { timeout: 180_000 });
       return { ok: !r.isError, text: textOf(r) };
     } catch (e) {
-      clients[kind] = null; // a broken connection is opened again on the next call
-      return { ok: false, text: `Priors (${kind}): ${String((e && e.message) || e).slice(0, 300)}` };
+      // The hosted read-only server's connection is opened again on the next call. The in-process @priors/mcp is kept
+      // for the runtime's life: its session totals (PRIORS_MAX_SPEND_USD, PRIORS_MAX_BORROW_TOTAL_USD) are what bound
+      // this process, and a call that threw (a request timed out) leaves that connection whole. 0.1.0 to 0.4.4 dropped
+      // it too, and the next call's new server started its totals at 0 (GHSA-x8x2-m268-pfrp).
+      if (kind !== "wallet") clients[kind] = null;
+      return failed(kind, e);
     }
   };
   return { wallet: call("wallet"), read: call("read") };

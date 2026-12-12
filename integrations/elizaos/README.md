@@ -63,7 +63,10 @@ The plugin runs [`@priors/mcp`](https://www.npmjs.com/package/@priors/mcp) in pr
 and reads records from the hosted read-only server at `https://mcp.priors.trade/mcp`. Every cap, the host
 allowlist and the signing are `@priors/mcp`'s own: a payment above `max_price_usd` or to a host outside
 `PRIORS_PAY_HOSTS` is refused before anything is signed, and the server's totals (`PRIORS_MAX_SPEND_USD` 5 and
-`PRIORS_MAX_BORROW_TOTAL_USD` 25 by default while it runs) bound what one process can spend or borrow. Amounts and
+`PRIORS_MAX_BORROW_TOTAL_USD` 25 by default while it runs) bound what one process can spend or borrow. That server is
+kept for the runtime's life: a call that fails or times out leaves it and its totals as they are. (Corrected 2026-12-12:
+up to 0.4.4 a call that threw, in practice a read waiting past 180 s on a node that stopped answering, dropped it, and
+the next call's new server started its totals at 0: GHSA-x8x2-m268-pfrp, fixed in 0.4.5.) Amounts and
 URLs are read from the message of a sender listed in `PRIORS_OWNER_ENTITY_IDS`, never chosen by the model, and only
 from a message that is one plain instruction (below): the URL is taken out before the amounts are read, so nothing in
 a seller's path or query (`/pay1/borrow5.json`, `#123`) is ever read as a price, a borrow or an id, and the JSON body
@@ -97,6 +100,10 @@ A payment message:
   not read. (Corrected 2026-12-04: up to 0.4.2 the URL counted could start with http, and the URL paid was the first
   https URL inside it, cut at a quote, `)` or `]`, so words joined to a URL were neither read nor paid, and an http URL
   whose query held an https URL paid that one: GHSA-rx3r-692q-572q, fixed in 0.4.3);
+- holds no underscore, and no letter, digit or mark outside plain ASCII, outside its URL and its body (the words are
+  English: "don't_borrow", a "don't" written with a Cyrillic "o", or a loan's id followed by a digit of another script
+  refuses; up to 0.4.4 the rule read those as no negation, or the id as its ASCII part: GHSA-9gxp-r8v4-fj7r and
+  GHSA-26f4-wgr2-v393, fixed in 0.4.5);
 - says to pay in its own words: pay, buy, call or fetch;
 - names the most to pay exactly once: "at most 0.10", "max 0.10", "maximum 0.10", "up to 0.10" or "no more than
   0.10", the number after `$` or followed by USDG, the end, a line break, punctuation or a joining word
@@ -132,7 +139,8 @@ was a borrow to the rule and none when paid, its "up to 1" read as the most to p
 "1dollars" was not refused; and a URL inside the request body ran on past it, so the word joined to the body's end
 was lost, "don't" in `…},don't borrow` among them: GHSA-vww7-2cfg-4228 and GHSA-xrx8-9h8j-6p8c, fixed in 0.4.4.)
 
-A repayment message is plain text as above, with no braces and no URL; says "repay" or "pay back"; holds no negation
+A repayment message is plain text as above (no underscore, and no letter, digit or mark outside plain ASCII), with no
+braces and no URL; says "repay" or "pay back"; holds no negation
 or refusal ("Refuse to repay loan 50900" refuses);
 names no borrow and no price; and names exactly one loan, as "loan 50900" or "loan #50900", and no other number.
 

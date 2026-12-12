@@ -37,7 +37,7 @@ Do not use it for speculative browsing of paid APIs, or to pay anything the user
 
 ## Prerequisites
 
-1. Install the local server once, pinned: `npm install -g @priors/mcp@0.22.0` (it provides the `priors-mcp` command).
+1. Install the local server once, pinned: `npm install -g @priors/mcp@0.22.1` (it provides the `priors-mcp` command).
 2. An ERC-8004 agent on Robinhood Chain with a Priors credit line. A new agent can ask for a first line in one call
    with the `start` tool of `priors-mcp` (0.22.0 or later, with `PRIORS_JOIN=on` in the `.env`): it checks
    first, signing nothing, that the wallet holds the ETH for the gas and 10.03 USDG (the 5 USDG bond, and what repays

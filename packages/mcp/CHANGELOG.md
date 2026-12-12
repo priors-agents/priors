@@ -1,5 +1,35 @@
 # @priors/mcp changelog
 
+## 0.22.1 (2026-12-12)
+
+Security fixes (GHSA-27fm-35wq-fh98, reported by @cobairdrop; GHSA-xqg9-vcqw-2wg8, reported by @yunan90), in this
+package. It still pins `@priors/x402` 0.9.2.
+
+- **Each money call keeps its own nonce pin** (a security fix; 0.21.7 to 0.22.0 are affected, with
+  `PRIORS_MAX_BORROW_DAY_USD` set; GHSA-27fm-35wq-fh98, reported by @cobairdrop). 0.21.7's fix for GHSA-8mpx-8qc3-f47w
+  sends a borrow with the wallet's transaction number as of the block its day check read, so that a borrow of the same
+  key another client has sent, and the pool does not show yet, holds that number and the chain takes one. The number was
+  kept in one place for the whole server, and every money call's end emptied it: a call that outlasted its budget and its
+  two-minute hold went on while a later borrow ran beside it, and when it ended between that borrow's check and its
+  send, the borrow went out at the node's next number and both loans landed (20 + 20 against a day limit of 25). A call
+  beside another could also replace the other's number. Each money call now keeps its own, which no other call reads,
+  replaces or empties, and the README says so. Cases in `scripts/test-x402-send-retried.mjs` (19, 20), over a stand-in
+  chain that takes one transaction per number.
+- **`market_buy`'s `max_price_usd` is never rounded up** (a security fix; 0.13.0 to 0.22.0 are affected, with
+  `PRIORS_MARKET=on`; GHSA-xqg9-vcqw-2wg8, reported by @yunan90). The market tools read an amount to the nearest USDG unit
+  within 1e-9, so a cap of 24.9999999995 was 25 and bought an agent listed at 25, one unit (0.000001 USDG) above what it
+  allows: P-28's rule, which `pay_url`'s caps follow since 0.2.6, had not reached them. The cap is now read as
+  `pay_url` reads one: down within 1e-9, up only by the float's own rounding of the value (0.7 + 0.1 is 0.80). The
+  amounts a caller states are read exactly, up or down only by that rounding, and more than 6 decimals is refused, with
+  nothing signed: `market_list`'s and `market_bid`'s `price_usd` and `min_line_usd`, `line_ask`'s `line_usd`,
+  `line_offer`'s `amount_usd`, `stock_line_request`'s `line_usd`, and the PT amounts (`src/pt-usdg.mjs` `ptUnits`, the
+  repository's `sdk/pt-usdg.mjs` and `sdk/stock-line.mjs` byte for byte). Cases in `scripts/test-mcp-market.mjs` and
+  `scripts/test-amounts-exact.mjs`.
+- **`credit_status` answers within 45 s** (GHSA-x8x2-m268-pfrp, in `@priors/plugin-elizaos`): its chain reads waited for
+  ethers' own 300 s when the node stopped answering, past any MCP client's request timeout, and `@priors/plugin-elizaos`
+  up to 0.4.4 then dropped its in-process server and that server's session totals. It now answers "the chain did not
+  answer within 45 s (PRIORS_RPC): nothing was changed; try again in a minute".
+
 ## 0.22.0 (2026-12-11)
 
 One new tool, `start`, offered only with `PRIORS_JOIN=on` (off by default). With `PRIORS_JOIN` off or unset, every

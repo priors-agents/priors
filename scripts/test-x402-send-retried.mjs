@@ -98,6 +98,8 @@ const vaultI = new ethers.Interface(S.VAULT_ABI);
  *                         the loan's block (CreditPoolV2 records it at the borrow)
  *   st.after              { when(request), then(st) }: run once, right after the node answers the first request `when`
  *                         picks (a transfer landing between two of the server's reads)
+ *   st.hold               { when(request), until }: once, the first request `when` picks waits for `until` (a Promise,
+ *                         or a function run then that returns one) before it is answered (a node that stalls on one call while it answers the others)
  * `copies` holds the hash of every eth_sendRawTransaction request that reached it, `taken` what it took, `calls` the
  * contract functions read. `provider` is ethers' own transport on it (a 429 is retried), as an embedder, a script or the
  * SDK's callers use it.
@@ -219,7 +221,7 @@ async function node({ send = "retried", lookup = "ok", throttleFirstRead = false
   const srv = createServer((req, res) => {
     let body = "";
     req.on("data", (c) => { body += c; });
-    req.on("end", () => {
+    req.on("end", async () => {
       const reply = (status, out) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(out)); };
       let p;
       try { p = JSON.parse(body); } catch (_) { reply(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }); return; }
@@ -237,6 +239,7 @@ async function node({ send = "retried", lookup = "ok", throttleFirstRead = false
         reply(429, { jsonrpc: "2.0", id: null, error: { code: -32005, message: "rate limited" } });
         return;
       }
+      if (st.hold && list.some(st.hold.when)) { const h = st.hold; st.hold = null; await (typeof h.until === "function" ? h.until() : h.until); }
       const out = list.map(answer);
       const then = st.after && list.some(st.after.when) ? st.after.then : null;
       if (then) { st.after = null; then(st); }
@@ -271,8 +274,8 @@ function across() {
 const merchant = (price) => async (url) => new Response(JSON.stringify({ x402Version: 1, accepts: [{ scheme: "exact", network: "robinhood", asset: USDG, maxAmountRequired: String(price), payTo: PAY_TO, maxTimeoutSeconds: 600, resource: String(url) }] }), { status: 402, headers: { "content-type": "application/json" } });
 
 /** @priors/mcp with `env`, over an in-memory MCP transport; `deps.provider` replaces the server's own provider. */
-async function mcp(env, deps = {}) {
-  const server = await createPriorsMcpServer({ env: { PRIORS_KEY: KEY, PRIORS_AGENT_ID: String(AGENT), PRIORS_SAVINGS_VAULT: "off", ...env }, deps });
+async function mcp(env, deps = {}, fetchImpl = undefined) {
+  const server = await createPriorsMcpServer({ env: { PRIORS_KEY: KEY, PRIORS_AGENT_ID: String(AGENT), PRIORS_SAVINGS_VAULT: "off", ...env }, deps, ...(fetchImpl ? { fetchImpl } : {}) });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a);
   const client = new Client({ name: "test", version: "1" });
@@ -574,6 +577,61 @@ await check("18. GHSA-5hff: agent #8 of this wallet borrowed 20 through another 
       assert.ok(!ok.error && /Borrowed 20\.00 USDG for agent #7/.test(ok.text), ok.text);
       assert.equal(m.landed().length, 2);
     } finally { await m.close(); }
+  } finally { await n.close(); }
+});
+
+// GHSA-27fm-35wq-fh98 (cobairdrop): 0.21.7's pin was one box for the whole server, and every money call's cleanup emptied
+// it. A call that outlasts its budget and its hold (P-34's residual) lets a later money call run beside it: the later
+// call's cleanup emptied the stalled call's pin, or the stalled call's emptied the later one's, and the borrow went out at
+// the node's pending nonce, past another client's borrow of the same key still on its way into a block. Each money call
+// now keeps its own pin. Times scaled through the server's test settings: budget 3 s, hold 1.5 s.
+const BUDGET27 = 3_000, HOLD27 = 1_500, LOOKUP27 = async () => [{ address: "93.184.216.34", family: 4 }];
+const borrowSim = (q) => q.method === "eth_call" && String(q.params?.[0]?.data || "").startsWith(poolI.getFunction("borrow").selector);
+/** A merchant whose answer waits for `gate` (then a 402 above the call's max_price_usd: the call signs nothing). */
+const stalledMerchant = (gate) => async (url) => { await gate; return merchant(1_000000n)(url); };
+const waitFor = async (cond, ms = 5_000) => { for (const t0 = Date.now(); !cond() && Date.now() - t0 < ms;) await new Promise((ok) => setTimeout(ok, 5)); };
+
+for (const mode of ["the stalled call ends between the later borrow's pin and its send", "control: the stalled call ends before the later borrow starts"]) {
+  await check(`19. GHSA-27fm: a pay_url stalled past its budget and hold, another client's 20 of the same key on its way into a block, then this server's borrow of 20 against a 25 day limit; ${mode}: the chain takes one`, async () => {
+    const n = await node({ send: "taken", chain: { inclusionMs: 1500 } });
+    try {
+      let release; const gate = new Promise((ok) => { release = ok; });
+      const call = await mcp({ PRIORS_STATE_DIR: stateDir(), PRIORS_MAX_BORROW_DAY_USD: "25", PRIORS_MAX_BORROW_TOTAL_USD: "100" }, { provider: n.provider, callBudgetMs: BUDGET27, holdMaxMs: HOLD27, lookup: LOOKUP27 }, stalledMerchant(gate));
+      const a = await call("pay_url", { url: "https://merchant.example/report", max_price_usd: 0.1 });
+      assert.ok(a.error && /did not finish within 3 s and is still running/.test(a.text), a.text);
+      await new Promise((ok) => setTimeout(ok, HOLD27 + 300)); // its hold is over; it still runs
+      if (mode.startsWith("control")) { release(); await new Promise((ok) => setTimeout(ok, 300)); }
+      const x = borrowGap({ signer: new ethers.Wallet(KEY, n.provider), pool: POOL, agentId: AGENT, price: 20_000000n, balance: 0n, maxBorrow: 20_000000n, me: OWNER }).catch((e) => e);
+      await waitFor(() => n.taken.length === 1);
+      assert.equal(n.taken.length, 1, "the other client's borrow was sent");
+      // the borrow's simulation comes after its check pinned the nonce and before its send
+      if (!mode.startsWith("control")) n.hold = { when: borrowSim, until: async () => { release(); await new Promise((ok) => setTimeout(ok, 300)); } };
+      await call("borrow", { amount_usd: 20, days: 7 });
+      await x;
+      await new Promise((ok) => setTimeout(ok, 1_800));
+      assert.equal(n.landed().length, 1, `the chain holds ${n.landed().length} loans of 20 against a 25 day limit (nonces ${n.landed().map((l) => l.t.nonce).join(", ")})`);
+    } finally { await n.close(); }
+  });
+}
+
+await check("20. GHSA-27fm: a borrow stalled after its check pinned nonce 0 (another client's 20 holds it), past its budget and hold; a borrow of 5 made beside it is refused by the chain; once the stalled one goes on, it keeps its own pin and the chain refuses it: one loan, the other client's", async () => {
+  const n = await node({ send: "taken", chain: { inclusionMs: 6000 } });
+  try {
+    const call = await mcp({ PRIORS_STATE_DIR: stateDir(), PRIORS_MAX_BORROW_DAY_USD: "25", PRIORS_MAX_BORROW_TOTAL_USD: "100" }, { provider: n.provider, callBudgetMs: BUDGET27, holdMaxMs: HOLD27 });
+    const x = borrowGap({ signer: new ethers.Wallet(KEY, n.provider), pool: POOL, agentId: AGENT, price: 20_000000n, balance: 0n, maxBorrow: 20_000000n, me: OWNER }).catch((e) => e);
+    await waitFor(() => n.taken.length === 1);
+    let release; const gate = new Promise((ok) => { release = ok; });
+    n.hold = { when: borrowSim, until: gate }; // the first borrow's simulation stalls: its check has pinned nonce 0
+    const first = call("borrow", { amount_usd: 20, days: 7 });
+    const a = await first;
+    assert.ok(a.error && /did not finish within 3 s and is still running/.test(a.text), a.text);
+    await new Promise((ok) => setTimeout(ok, HOLD27 + 300));
+    await call("borrow", { amount_usd: 5, days: 7 }); // beside it: pins 0 too, and the chain refuses it
+    release();
+    await new Promise((ok) => setTimeout(ok, 1_500)); // the stalled borrow goes on and sends
+    await x;
+    await new Promise((ok) => setTimeout(ok, 6_200));
+    assert.equal(n.landed().length, 1, `the chain holds ${n.landed().length} loans (${n.landed().map((l) => `${ethers.formatUnits(l.principal, 6)} at nonce ${l.t.nonce}`).join(", ")}) against a 25 day limit`);
   } finally { await n.close(); }
 });
 

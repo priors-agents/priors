@@ -96,6 +96,9 @@ async function chainNow(client) {
 /** `amount` in 6-decimal units: a bigint is raw, a number or a decimal string is whole tokens. */
 export function ptUnits(amount) {
   if (typeof amount === "bigint") { if (amount <= 0n) throw new Error("the amount must be above zero"); return amount; }
+  // a number is read exactly, up or down only by the float's own rounding of it, never to the nearest unit (GHSA-xqg9's
+  // supplement: 9.9999999995 was 10)
+  if (typeof amount === "number" && Number.isFinite(amount) && Math.abs(Number(amount.toFixed(6)) - amount) > Math.min(4 * Math.abs(amount) * Number.EPSILON, 1e-12)) throw new Error(`not an amount of USDG or PT (6 decimals at most): ${amount}`);
   const s = typeof amount === "number" ? amount.toFixed(6).replace(/\.?0+$/, "") : String(amount ?? "").trim();
   if (!/^\d+(\.\d{1,6})?$/.test(s)) throw new Error(`not an amount of USDG or PT (6 decimals at most): ${String(amount).slice(0, 40)}`);
   const u = parseUnits(s, 6);

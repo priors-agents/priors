@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.5 (2026-12-12)
+
+Security fixes (GHSA-x8x2-m268-pfrp, reported by @cobairdrop; GHSA-26f4-wgr2-v393 and GHSA-9gxp-r8v4-fj7r, reported by
+@0xwhalex). Every earlier version is affected and should be upgraded. It runs `@priors/mcp` 0.22.1 (it ran 0.21.6), which
+brings that package's fixes since: the day borrow limit's (GHSA-48qc-h5r9-2hc7, GHSA-8mpx-8qc3-f47w, GHSA-5hff-6w5h-qxrv,
+GHSA-27fm-35wq-fh98) and `market_buy`'s cap (GHSA-xqg9-vcqw-2wg8).
+
+- **The in-process server is kept, with its session totals** (GHSA-x8x2-m268-pfrp, reported by @cobairdrop): a wallet
+  call that threw dropped the in-process `@priors/mcp`, and the next call built a new one whose session totals started at
+  0. In practice the call that throws is a read that the node stops answering (`credit_status`, past the plugin's 180 s
+  request timeout); after it, one process borrowed 25 and then 25 again against `PRIORS_MAX_BORROW_TOTAL_USD` 25, the
+  bound the README gives for one process. A tool's refusal or error never dropped it. The server is now kept for the
+  runtime's life (a timeout leaves that connection whole); only one that never connected is made again, and the hosted
+  read server's connection is still opened again after a failure. `@priors/mcp` 0.22.1's `credit_status` also answers
+  within 45 s. A case in `test/plugin.test.mjs`.
+- **The operator's words are plain ASCII** (GHSA-26f4-wgr2-v393 and GHSA-9gxp-r8v4-fj7r, reported by @0xwhalex): the
+  rule's scans read ASCII letters and digits only, and "_" joins two words into one. So "Repay loan 5090" followed by an
+  Arabic-Indic zero (or a digit of another script, a superscript, subscript or circled digit) repaid loan 5090
+  (GHSA-65vj-5jm2-g33p's root cause; 0.4.1 refused the full-width block only), "don't_borrow", "do_not_borrow" or
+  "no_borrowing" named no borrow, leaving it to `@priors/mcp`'s auto-borrow setting, and "don't borrow up to 5" with a
+  Cyrillic "o" in "don't" was a borrow of 5 (RT-16's root cause, GHSA-5ffx-743f-prg3). A money message whose words,
+  outside its URL and its JSON body, hold an underscore or a letter, digit or mark outside ASCII is refused, with nothing
+  sent, saying which. Each spelling is a case in `test/plugin.test.mjs`.
+
 ## 0.4.4 (2026-12-07)
 
 Security fixes (GHSA-xrx8-9h8j-6p8c and GHSA-vww7-2cfg-4228, reported by @z121245017-ai). 0.3.0 to 0.4.3 are affected

@@ -199,6 +199,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { lookup as dnsLookupCb } from "node:dns";
@@ -451,6 +452,13 @@ function dollars(v, what) {
   if (Math.abs(up) > 1e-9 || up > Math.min(4 * v * Number.EPSILON, 1e-12)) throw new ToolError(`${what} has more than 6 decimals`);
   return X.toAtomicUsdg(`$${s}`, what);
 }
+/** A stated amount in USDG units, read exactly: up or down only by the float's own rounding of `v` (0.1 + 0.2 is 0.30),
+ *  never to the nearest unit (GHSA-xqg9-vcqw-2wg8: 9.9999999995 was read as 10); null when it has more than 6 decimals. */
+function exactUnits(v) {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return null;
+  const s = v.toFixed(6);
+  return Math.abs(Number(s) - v) > Math.min(4 * v * Number.EPSILON, 1e-12) ? null : BigInt(s.replace(".", ""));
+}
 function envDollars(env, name, dflt) {
   const raw = env[name];
   if (raw === undefined || raw === "") return X.toAtomicUsdg(`$${dflt.toFixed(6)}`);
@@ -468,31 +476,36 @@ const LOAN_TUPLE = "tuple(uint256 agentId, uint256 sponsorId, uint256 principal,
 /** The pool's loans of the day read at once (credit.poolLoansSince): requests in flight together, not one batch. */
 const DAY_WINDOW = 25;
 
+/** The money call an async chain belongs to: serial() runs each call in its own, whose `turn` is that call's nonce pin. */
+const MONEY_CALL = new AsyncLocalStorage();
 /**
  * The server's wallet (GHSA-8mpx-8qc3-f47w): an ethers Wallet whose transactions, once a borrow's check has read the
  * pool at a block (poolHolds, credit.turn), take this wallet's transaction count in that block as their nonce, one after
- * another, until the money call ends (unpin). A borrow another server or client of the same key sent, and that the pool
- * did not show in that block, holds that nonce or a later one only after it: the chain takes one transaction per nonce,
- * so the two never both land. Unpinned, it is a plain Wallet (ethers asks the node for the "pending" count). One money
- * call runs at a time (moneyQueue), so one pin at a time. `pinnedWith`: the server's wallet, whose pin another signer of
- * the same key shares (line_key_spend's, with its own gas limit). A transaction sent through sendTransaction moves the
- * pin on to the next nonce once the node took it; one signed here and broadcast raw (pt-usdg.mjs sendCalls, which
- * line_key_spend's one step uses) leaves it, so a second such step in the same call would reuse the nonce and be refused.
+ * another, until the money call ends. A borrow another server or client of the same key sent, and that the pool did not
+ * show in that block, holds that nonce or a later one only after it: the chain takes one transaction per nonce, so the
+ * two never both land. Unpinned, it is a plain Wallet (ethers asks the node for the "pending" count).
+ * The pin is the money call's own (MONEY_CALL), not the wallet's (GHSA-27fm-35wq-fh98): a call that outlasts its budget
+ * and its hold goes on while a later money call runs beside it (serial()), and 0.21.7 to 0.22.0 kept one pin for the
+ * whole server, which either call's end emptied and either call's check replaced, so the other's borrow went out at the
+ * node's pending nonce, past another client's borrow of the key still on its way into a block. Every signer of the key
+ * (line_key_spend's own, with its fixed gas limit) reads the same call's pin; a pin outside a money call is refused. A
+ * transaction sent through sendTransaction moves the pin on to the next nonce once the node took it; one signed here and
+ * broadcast raw (pt-usdg.mjs sendCalls, which line_key_spend's one step uses) leaves it, so a second such step in the same
+ * call would reuse the nonce and be refused.
  */
 class TurnWallet extends ethers.Wallet {
-  #box;
-  constructor(key, provider, pinnedWith = null) {
-    super(key, provider);
-    this.#box = pinnedWith ? pinnedWith.#box : { turn: null };
+  pin(nonce) {
+    const call = MONEY_CALL.getStore();
+    if (!call) throw new Error("a borrow's nonce is pinned only inside a money call");
+    call.turn = { next: Number(nonce) };
   }
-  pin(nonce) { this.#box.turn = { next: Number(nonce) }; }
-  unpin() { this.#box.turn = null; }
-  async getNonce(blockTag) { return this.#box.turn ? this.#box.turn.next : super.getNonce(blockTag); }
+  unpin() { const call = MONEY_CALL.getStore(); if (call) call.turn = null; }
+  async getNonce(blockTag) { const t = MONEY_CALL.getStore()?.turn; return t ? t.next : super.getNonce(blockTag); }
   // the next nonce only once the node took this one: a transaction refused before it left reuses it
   async sendTransaction(tx) {
-    const t = this.#box.turn;
+    const call = MONEY_CALL.getStore(), t = call?.turn;
     const sent = await super.sendTransaction(tx);
-    if (t && this.#box.turn === t) t.next = sent.nonce + 1;
+    if (t && call.turn === t) t.next = sent.nonce + 1;
     return sent;
   }
 }
@@ -800,8 +813,10 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       const landed = (loanId, amount) => { if (loanId !== null && loanId !== undefined && amount > 0n) loans.push({ loanId: BigInt(loanId), amount }); };
       // Right before this call's borrow is sent: the day's borrow limit with the pool's record of the agent's loans.
       const poolDay = (nothing) => poolHolds(day, nothing);
-      const p = fn(args, deadline, count, { add, reserveDay, landed, poolDay }).finally(() => {
-        wallet?.unpin(); // the nonce a borrow's check pinned (poolHolds) holds for this call only
+      // this call's own nonce pin (TurnWallet, GHSA-27fm): a call running beside it never reads, replaces or empties it
+      const own = { turn: null };
+      const p = MONEY_CALL.run(own, () => fn(args, deadline, count, { add, reserveDay, landed, poolDay })).finally(() => {
+        own.turn = null; // the nonce a borrow's check pinned (poolHolds) holds for this call only
         for (const k of Object.keys(kept)) session[k] -= kept[k];
         if (day) ledger.settle(day, did.spent, did.borrowed, loans);
       });
@@ -1540,6 +1555,14 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   }
   /** A read that may be slow (savedNote): at most `ms`. */
   const withinTime = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new ToolError("timed out")), ms).unref?.())]);
+  // A read tool's chain reads, answered within a money call's budget (GHSA-x8x2-m268-pfrp): a node that stops answering
+  // held credit_status for ethers' own 300 s, past any MCP client's request timeout, and @priors/plugin-elizaos up to
+  // 0.4.4 then dropped this server and its session totals. The reads left behind finish or fail on their own.
+  const readsWithin = (ms, run) => {
+    let timer;
+    const late = new Promise((_, no) => { timer = setTimeout(() => no(new ToolError(`the chain did not answer within ${Math.round(ms / 1000)} s (PRIORS_RPC): nothing was changed; try again in a minute`)), ms); timer.unref?.(); });
+    return Promise.race([run(), late]).finally(() => clearTimeout(timer));
+  };
   const SAVINGS_WAIT_MS = 30_000;
   /**
    * A top-up bounded by the call's own deadline (at most 30 s). When time runs out it is stopped before it sends
@@ -2362,7 +2385,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     description: "Show a Priors agent's credit line on Robinhood Chain: who backs it, the line, what is drawn and available, its repayment record, score and open loans with due dates, and (for the configured wallet) its Autopay: on or off, the limit per loan, the budget left, the next loan it repays and any shortfall. agent_id defaults to the configured wallet's agent. Read-only.",
     inputSchema: { agent_id: z.number().int().nonnegative().optional().describe("Priors (ERC-8004) agent id; default: the configured wallet's agent.") },
     annotations: { readOnlyHint: true, openWorldHint: true },
-  }, async ({ agent_id }) => {
+  }, async ({ agent_id }) => readsWithin(callBudgetMs, async () => {
     const id = await resolveAgent(agent_id);
     const s = await credit.status(id);
     // 0.19.0: a registered identity with no record is told its next step, line_options' routes and the line board
@@ -2398,7 +2421,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       if (soon && base.float > 0n) lines.push(`Loan #${soon.loanId} is due within 24 hours and ${X.formatUsdg(base.float)} USDC sits on Base, where it cannot repay it: bring it back with return_to_robinhood (about a minute; confirm with the user first), or repay from USDG on Robinhood Chain.`);
     }
     return lines.join("\n");
-  });
+  }));
 
   // ---- stock_assets / stock_position -----------------------------------------------------------------------------
   tool("stock_assets", {
@@ -3324,7 +3347,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     const GAS = BigInt(LK.STAGE.spendGas);
     const gasText = LK.STAGE.spendGas.toLocaleString("en-US");
     // ...and shares the server wallet's pin (GHSA-8mpx): a payment after the day's check takes the nonce it pinned
-    const spender = wallet ? new (class extends TurnWallet { populateTransaction(tx) { return super.populateTransaction({ ...tx, gasLimit: GAS }); } })(key, provider, wallet) : null;
+    const spender = wallet ? new (class extends TurnWallet { populateTransaction(tx) { return super.populateTransaction({ ...tx, gasLimit: GAS }); } })(key, provider) : null; // the same key: it reads the money call's own pin (TurnWallet)
     const sameAddr = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
     const noAddr = (a) => !a || /^0x0{40}$/i.test(String(a));
     const span = (s) => (s % 86_400 === 0 ? `${s / 86_400} day${s === 86_400 ? "" : "s"}` : s % 3_600 === 0 ? `${s / 3_600} hour${s === 3_600 ? "" : "s"}` : `${s} s`);
@@ -4675,9 +4698,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     }, async ({ agent_id, line_usd, max_premium_bps, term_days, days = 7 }) => {
-      const units = Math.round(line_usd * 1e6), most = LM.RULES.standS / 86400;
+      const units = Number(exactUnits(line_usd) ?? -1n), most = LM.RULES.standS / 86400;
       // the board's RULES (./line-market.mjs requestOf), before anything is read: the hosted line_ask's checks and words
-      if (Math.abs(units / 1e6 - line_usd) > 1e-9) throw new ToolError(`line_usd has more than 6 decimals (USDG has 6). ${NOTHING}`);
+      if (units < 0) throw new ToolError(`line_usd has more than 6 decimals (USDG has 6). ${NOTHING}`);
       if (BigInt(units) < LM.RULES.lineMin) throw new ToolError(`A line asked on the board is at least ${amount(LM.RULES.lineMin)} USDG: ${amount(units)} USDG is less. ${NOTHING}`);
       if (BigInt(units) > LM.RULES.lineMax) throw new ToolError(`A line asked on the board is at most ${amount(LM.RULES.lineMax)} USDG. ${NOTHING}`);
       if (max_premium_bps > LM.RULES.maxPremiumBps) throw new ToolError(`The most premium a request takes is at most the pool's cap, ${bpsText(LM.RULES.maxPremiumBps)}: ${max_premium_bps} bps is more. ${NOTHING}`);
@@ -4958,8 +4981,8 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       const now = Math.floor(Date.now() / 1000), end = Number(q.expiry), left = end - now, agent = BigInt(q.agentId);
       if (!(left > LM.RULES.aheadS)) throw new ToolError(`Request ${id} ends in under a minute (${when(end)}): no offer can stand on it. ${NOTHING}`);
       if (root === agent) throw new ToolError(`An agent does not back itself. ${NOTHING}`);
-      const units = Math.round(amount_usd * 1e6);
-      if (Math.abs(units / 1e6 - amount_usd) > 1e-9) throw new ToolError(`amount_usd has more than 6 decimals (USDG has 6). ${NOTHING}`);
+      const units = Number(exactUnits(amount_usd) ?? -1n);
+      if (units < 0) throw new ToolError(`amount_usd has more than 6 decimals (USDG has 6). ${NOTHING}`);
       if (BigInt(units) < LM.RULES.lineMin) throw new ToolError(`An offer is at least ${amount(LM.RULES.lineMin)} USDG. ${NOTHING}`);
       if (BigInt(units) > BigInt(q.line)) throw new ToolError(`An offer is at most the line asked (${amount(q.line)} USDG): ${amount(units)} USDG is more. ${NOTHING}`);
       const bps = premium_bps ?? Number(q.maxPremiumBps);

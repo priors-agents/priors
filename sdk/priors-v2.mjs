@@ -304,12 +304,16 @@ export function termNote(term, minScoreTerm) {
   return null;
 }
 
-/** USDG: a bigint is raw units; a number or decimal string is whole dollars (6 decimals, exact for strings). */
+/** USDG: a bigint is raw units; a number or decimal string is whole dollars, 6 decimals at most, read exactly: a number
+ *  up or down only by the float's own rounding of it (0.1 + 0.2 is 0.30), never to the nearest unit (9.9999999995 is
+ *  refused, not read as 10: GHSA-xqg9-vcqw-2wg8's supplement). */
 export function toUnits(amount) {
   if (typeof amount === "bigint") return amount;
   if (typeof amount === "number") {
     if (!Number.isFinite(amount) || amount < 0) throw new Error(`not an amount: ${amount}`);
-    return ethers.parseUnits(amount.toFixed(6), 6);
+    const s = amount.toFixed(6);
+    if (Math.abs(Number(s) - amount) > Math.min(4 * amount * Number.EPSILON, 1e-12)) throw new Error(`not an amount: ${amount} has more than 6 decimals (USDG has 6)`);
+    return ethers.parseUnits(s, 6);
   }
   const s = String(amount ?? "").trim();
   if (!/^\d+(\.\d{1,6})?$/.test(s)) throw new Error(`not an amount: ${JSON.stringify(amount)} (use e.g. 5 or 12.5)`);

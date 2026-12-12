@@ -61,7 +61,8 @@ Tools that move money state the amounts in their answer, are marked destructive 
 descriptions tell the assistant to confirm with you first. They run one at a time and each answers within 45 s, under an
 MCP client's usual 60 s timeout: one whose transactions have not confirmed by then says so and goes on, and a money
 call made meanwhile does nothing and says so. After two minutes a new call can act while that one still runs; what that
-one may still borrow, sign or save keeps counting against the session caps until it ends. Merchant text (response bodies, listings, redirect targets)
+one may still borrow, sign or save keeps counting against the session caps until it ends. `credit_status` answers
+within 45 s too: a node that stops answering gets "the chain did not answer", and nothing changes. Merchant text (response bodies, listings, redirect targets)
 comes back between random `<<merchant-data …>>` markers, as data. They act on Robinhood Chain mainnet.
 
 ## Open loans at a session's start (since 0.19.0)
@@ -631,7 +632,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.22.0"],
+      "args": ["-y", "@priors/mcp@0.22.1"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -653,7 +654,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.22.0"],
+      "args": ["-y", "@priors/mcp@0.22.1"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -666,7 +667,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.22.0' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.22.1' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -727,7 +728,9 @@ sees both. Across state directories and other clients, the pool is the one recor
 only once its transaction is in a block. So the pool and the wallet's transaction count are read at one block, and the
 borrow is sent with the wallet's next transaction number as of that block: a borrow of the same key that the pool does
 not show yet holds that number or the one before, and the chain takes one transaction per number, so the two never both
-land. A borrow another key of the agent (its owner's, or its declared wallet's) has sent and the chain has not shown yet
+land. That number is each money call's own: a call that runs beside one still going after two minutes (above, "Tools
+that move money") never takes or clears another's (0.21.7 to 0.22.0 kept one for the whole server, which either call's end
+cleared: GHSA-27fm-35wq-fh98, fixed in 0.22.1). A borrow another key of the agent (its owner's, or its declared wallet's) has sent and the chain has not shown yet
 is not seen: two clients on two keys borrowing at the same moment can each pass the limit once, each within its own
 limits, as with AgentKit's `perDay`. To hold it exactly, give the agent's servers one `PRIORS_STATE_DIR`, or one key.
 Only a server that sets a daily limit counts its payments toward it, so give every client that uses the agent's key the
@@ -769,7 +772,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.22.0"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.22.1"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -781,7 +784,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.22.0"]
+    args: ["-y", "@priors/mcp@0.22.1"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -808,7 +811,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.22.0 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.22.1 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

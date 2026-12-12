@@ -149,8 +149,10 @@ export function ptLineText(appUrl, agentId = null) {
 export function stockLineRequest({ asset, vault, pool, agent = null, lineUsd, reason = "", appUrl, count = null, asOf = null, symbol = "" }) {
   const n = Number(lineUsd);
   if (!(n > 0) || n > 1_000_000) return { refusal: "line_usd must be above 0 and at most 1,000,000." };
-  const units = BigInt(Math.round(n * 1e6));
-  if (Math.abs(Number(units) / 1e6 - n) > 1e-9) return { refusal: "line_usd has more than 6 decimals (USDG has 6)." };
+  // read exactly, up or down only by the float's own rounding, never to the nearest unit (GHSA-xqg9-vcqw-2wg8's supplement)
+  const fixed = n.toFixed(6);
+  if (Math.abs(Number(fixed) - n) > Math.min(4 * n * Number.EPSILON, 1e-12)) return { refusal: "line_usd has more than 6 decimals (USDG has 6)." };
+  const units = BigInt(fixed.replace(".", ""));
   if (!asset && isPtSymbol(symbol)) return { refusal: ptLineText(appUrl, agent ? agent.id : null) };
   if (!asset) return { refusal: `${oneLine(symbol, 12) || "That token"} is not among the ${count ?? "listed"} tokens the Priors stock vault takes.` };
   const sym = asset.symbol;

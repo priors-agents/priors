@@ -221,6 +221,21 @@ const MARKUP = [
   [/\]\s*[([]|^[ \t]*\[[^\]\r\n]*\]:/m, "a Markdown link"],
 ];
 const markupOf = (t) => (MARKUP.find(([re]) => re.test(t)) || [])[1] || null;
+// The words are English, read as ASCII (GHSA-26f4-wgr2-v393, GHSA-9gxp-r8v4-fj7r): the readers and the rule's scans see
+// ASCII letters and digits only, and "_" joins two words into one, so a digit of another script after a loan's id ended
+// it ("loan 5090" and an Arabic-Indic zero repaid loan 5090), and a negation joined by "_" or written with a letter of
+// another script was no word they read ("don't_borrow" named no borrow; "don't borrow up to 5" with a Cyrillic "o"
+// borrowed 5). An underscore, or a letter, digit or mark outside ASCII, in the operator's words refuses the message; a
+// URL and the JSON body may hold any (0.4.5).
+const NOT_PLAIN = /_|(?![\x00-\x7f])[\p{L}\p{N}\p{M}]/u;
+function notPlainOf(words) {
+  const m = NOT_PLAIN.exec(words);
+  if (!m) return null;
+  const word = (words.slice(0, m.index).match(/\S*$/)[0] + words.slice(m.index).match(/^\S*/)[0]).slice(0, 24).replace(/"/g, "'");
+  return m[0] === "_"
+    ? `it holds "${word}", an underscore: write the words apart, with spaces`
+    : `it holds "${word}", a letter, digit or mark outside plain ASCII: write the instruction in plain English, in ASCII letters and digits`;
+}
 // The URL the rule counts is the one it pays (GHSA-rx3r-692q-572q). The rule counts a URL up to the next space and reads
 // the words without it; 0.4.0 to 0.4.2 paid urlOf's URL instead, the first "https://" in the text cut at a quote, ")"
 // or "]", so words joined to a URL with no space were neither read nor paid ("<url>,never borrow 5" borrowed 5). A URL
@@ -288,7 +303,8 @@ const firstWords = (t, at) => t.slice(at).match(CLAUSE)[0].match(/^\S+(?:[ \t]+\
 /**
  * What PRIORS_PAY_X402 pays, if the message is one plain instruction: { url, maxPrice, borrow (null when none is
  * named), body (null when none) }; otherwise { unclear: what was not clear, url? }. The message, its one JSON request
- * body taken out (bodyOf), holds no markup (MARKUP), no braces outside its URL, exactly one URL (https, and the one paid,
+ * body taken out (bodyOf), holds no markup (MARKUP), no underscore and no letter, digit or mark outside ASCII outside
+ * its URL (NOT_PLAIN), no braces outside its URL, exactly one URL (https, and the one paid,
  * with no words joined to it: paidUrlOf), a pay verb, no
  * loan or repayment, no "USD" or "dollars", no negation but "don't borrow" (and its plain spellings) or "no more than",
  * at most one mention of borrowing (an amount in USDG, or "don't borrow"), and the most to pay exactly once.
@@ -301,6 +317,8 @@ export function payInstructionOf(text) {
   const markup = markupOf(outside);
   if (markup) return { unclear: `it holds ${markup}` };
   const urls = urlSpans(outside), words = without(outside, urls);
+  const plain = notPlainOf(words);
+  if (plain) return { unclear: plain };
   if (/[{}]/.test(words)) return { unclear: "it holds braces that are not the request body" };
   if (urls.length !== 1) return { unclear: urls.length ? `it names ${urls.length} URLs: name only the one to pay` : "it names no https URL outside the request body" };
   // the URL it counted, as it pays it (paidUrlOf); urlOf, which reads the same URL, must agree (GHSA-rx3r)
@@ -349,13 +367,15 @@ export function payInstructionOf(text) {
 
 /**
  * What PRIORS_REPAY repays, if the message is one plain instruction: { loanId }, otherwise { unclear }. The message
- * holds no markup (MARKUP), no braces and no URL, says to repay ("repay", "pay back"), holds no negation, names no borrow
+ * holds no markup (MARKUP), no underscore and no letter, digit or mark outside ASCII (NOT_PLAIN), no braces and no URL, says to repay ("repay", "pay back"), holds no negation, names no borrow
  * or price, and names exactly one loan ("loan 50900", "loan #50900") and no other number.
  */
 export function repayInstructionOf(text) {
   const t = String(text || "");
   const markup = markupOf(t);
   if (markup) return { unclear: `it holds ${markup}` };
+  const plain = notPlainOf(t);
+  if (plain) return { unclear: plain };
   if (/[{}]/.test(t)) return { unclear: "it holds braces" };
   if (urlSpans(t).length) return { unclear: "it names a URL: a repayment names only its loan" };
   if (!/\brepay\b|\bpay\s+(?:it\s+)?back\b/i.test(t)) return { unclear: "it does not say to repay" };

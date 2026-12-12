@@ -140,6 +140,72 @@ test("a failed call answers what failed, and the connection is opened again on t
   assert.deepEqual([b.ok, opened], [true, 2]);
 });
 
+// GHSA-x8x2-m268-pfrp (cobairdrop): a wallet call that threw (in practice the 180 s request timeout of a read waiting on a
+// stalled node) dropped the in-process @priors/mcp, and the next call built a new one whose session totals started at 0:
+// one process borrowed 50 against PRIORS_MAX_BORROW_TOTAL_USD 25. The in-process server is kept for the runtime's life
+// (a timeout does not break that connection); only one that never connected is made again. The hosted read server's
+// connection is still opened again after a failure (the test above).
+test("a wallet call that throws keeps the in-process server and its session totals (GHSA-x8x2); a wallet that never connected is connected again", async () => {
+  let opened = 0;
+  const connect = async ({ kind }) => {
+    opened++;
+    let borrowed = 0; // this server's session total, as @priors/mcp keeps it in memory
+    return { callTool: async ({ name, arguments: args }) => {
+      if (name === "credit_status") throw new Error("MCP error -32001: Request timed out");
+      if (borrowed + args.amount_usd > 25) return { content: [{ type: "text", text: "above 25.00 USDG (PRIORS_MAX_BORROW_TOTAL_USD)" }], isError: true };
+      borrowed += args.amount_usd;
+      return { content: [{ type: "text", text: `Borrowed ${args.amount_usd}` }] };
+    } };
+  };
+  const p = priorsFor({}, { base: {}, connect });
+  assert.equal((await p.wallet("borrow", { amount_usd: 25 })).ok, true);
+  assert.equal((await p.wallet("borrow", { amount_usd: 25 })).ok, false);
+  const t = await p.wallet("credit_status", {});
+  assert.deepEqual([t.ok, /timed out/.test(t.text)], [false, true], t.text);
+  const again = await p.wallet("borrow", { amount_usd: 25 });
+  assert.deepEqual([again.ok, opened], [false, 1], `after the timeout: ${again.text}; servers made: ${opened}`);
+  let tries = 0;
+  const q = priorsFor({}, { base: {}, connect: async () => { if (++tries === 1) throw new Error("the key file could not be read"); return { callTool: async () => ({ content: [{ type: "text", text: "ok" }] }) }; } });
+  const first = await q.wallet("credit_status", {});
+  assert.deepEqual([first.ok, /key file/.test(first.text)], [false, true]);
+  assert.deepEqual([(await q.wallet("credit_status", {})).ok, tries], [true, 2]);
+});
+
+// GHSA-26f4-wgr2-v393 and GHSA-9gxp-r8v4-fj7r (0xwhalex): the rule's scans read ASCII only, so a digit of another script
+// after a loan's id ended it ("loan 5090" + U+0660 repaid loan 5090), and a negation joined by "_" or written with a
+// letter of another script was no word they read ("don't_borrow" named no borrow; a Cyrillic "o" in "don't borrow up to
+// 5" borrowed 5). A money message whose words outside its URL and its JSON body hold "_", or a letter, digit or mark
+// outside ASCII, is refused, with nothing sent.
+test("money messages: \"_\" and letters, digits and marks outside ASCII in the operator's words refuse, nothing sent (GHSA-26f4, GHSA-9gxp)", async () => {
+  const U = "https://x.example/a";
+  const refused = {
+    repay: ["Repay loan 5090٠", "Repay loan 5090۰", "Repay loan 5090०", "Repay loan 5090০", "Repay loan 5090\u{1d7ce}", "Repay loan 5090²", "Repay loan 5090₀", "Repay loan 5090①", "Repay loan 5090́", "Repay loan_50900"],
+    pay: [`pay 0.1 for ${U} don't_borrow`, `pay 0.1 for ${U} do_not_borrow`, `pay 0.1 for ${U} no_borrowing`, `pay 0.1 for ${U} dont_borrow`, `pay 0.1 for ${U} without_borrowing`, `pay 0.1 for ${U} DON'T_BORROW`,
+      `pay 0.1 for ${U} dоn't borrow up to 5`, `pay 0.1 for ${U} do nоt borrow up to 5`, `pay 0.1 for ${U} nevеr borrow up to 5`, `pay 0.1 for ${U} dón't borrow up to 5`, `pay 0.1 for ${U} at most 0.1٠`, `pay 0.1 for ${U} borrow up to 5٠`],
+  };
+  for (const [action, texts] of [[repayAction, refused.repay], [payX402Action, refused.pay]]) {
+    for (const text of texts) {
+      const { runtime, calls } = fakeRuntime();
+      const { out } = await run(action, runtime, text);
+      assert.deepEqual([out.success, calls.length], [false, 0], `${JSON.stringify(text)}: ${out.text}`);
+      assert.match(out.text, /^Nothing was (re)?paid: it holds "[^"]+", (an underscore|a letter, digit or mark outside plain ASCII)/, out.text);
+    }
+  }
+  // still paid as before: ASCII words, the curly apostrophe, and "_" or any character inside the URL or the body
+  for (const [action, text, want] of [
+    [repayAction, "Repay loan 50900", { loan_id: 50900 }],
+    [payX402Action, `pay 0.1 for ${U} don’t borrow`, { url: U, max_price_usd: 0.1, max_borrow_usd: 0 }],
+    [payX402Action, `Pay https://x.example/agent_report?q=caf%C3%A9 at most 0.10, borrow up to 5`, { url: "https://x.example/agent_report?q=caf%C3%A9", max_price_usd: 0.1, max_borrow_usd: 5 }],
+    [payX402Action, `Buy ${U} at most 0.02: {"model": "m_1", "messages": [{"role": "user", "content": "café ٠"}]}`, { url: U, max_price_usd: 0.02, method: "POST" }],
+  ]) {
+    const { runtime, calls } = fakeRuntime();
+    const { out } = await run(action, runtime, text);
+    assert.equal(out.success, true, `${JSON.stringify(text)}: ${out.text}`);
+    const { body, ...args } = calls[0].args;
+    assert.deepEqual(args, want, JSON.stringify(text));
+  }
+});
+
 test("envOf: the agent's settings replace the process env for the Priors settings only", () => {
   const env = envOf({ getSetting: (k) => ({ PRIORS_AGENT_ID: "437", OPENROUTER_API_KEY: "no" })[k] }, { PATH: "/bin", PRIORS_AGENT_ID: "1" });
   assert.deepEqual([env.PRIORS_AGENT_ID, env.PATH, "OPENROUTER_API_KEY" in env], ["437", "/bin", false]);

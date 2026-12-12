@@ -758,10 +758,14 @@ export function registerMarketTools(ctx) {
     if (BigInt(id) === S.agentId) throw refuse("ownAgent", { id: S.agentId });
     if (S.sell !== "any" && !S.sell.has(String(BigInt(id)))) throw refuse("sellNotListed", { id: BigInt(id) });
   }
-  const units = (v, what) => {
+  // An amount in US dollars of USDG, never read to the nearest unit (GHSA-xqg9-vcqw-2wg8: a max_price_usd of 24.9999999995
+  // was read as 25 and bought a listing at 25). A cap (`cap`) is read as pay_url reads one (server.mjs dollars()): down
+  // within 1e-9, up only by the float's own rounding of the value (0.7 + 0.1 is 0.80), never past it; a stated amount
+  // (a price, a minimum line) is read exactly, up or down only by that rounding. More than 6 decimals is refused.
+  const units = (v, what, { cap = false } = {}) => {
     if (typeof v !== "number" || !Number.isFinite(v) || v < 0) throw fail(`${what} must be a number of US dollars. ${NOTHING}`);
-    const t = v.toFixed(6);
-    if (Math.abs(Number(t) - v) > 1e-9) throw fail(`${what} has more than 6 decimals. ${NOTHING}`);
+    const t = v.toFixed(6), off = Number(t) - v, noise = Math.min(4 * v * Number.EPSILON, 1e-12);
+    if (off > noise || -off > (cap ? 1e-9 : noise)) throw fail(`${what} has more than 6 decimals. ${NOTHING}`);
     return ethers.parseUnits(t, 6);
   };
   const ceiling = (amount) => { if (amount > S.maxMarket) throw refuse("ceiling", { amount, max: S.maxMarket }); };
@@ -949,7 +953,7 @@ export function registerMarketTools(ctx) {
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, serial(async ({ agent_id, max_price_usd, dry_run = false }, deadline) => {
     needWallet("market_buy");
-    const id = BigInt(agent_id), me = lc(wallet.address), max = units(max_price_usd, "max_price_usd");
+    const id = BigInt(agent_id), me = lc(wallet.address), max = units(max_price_usd, "max_price_usd", { cap: true });
     ceiling(max);
     return execute({
       name: "market_buy", role: "buy", args: { agent_id, max_price_usd }, id, me, dry: dry_run, vars: { max },
