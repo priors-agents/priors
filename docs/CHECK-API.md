@@ -22,6 +22,8 @@ curl -s "https://priors.trade/api/check?address=0x318aE0BDf31bCd3528c34Cb34063b9
 
 An address no agent owns or declared can still be where an agent's x402 offer is paid. The answer then also says
 which identities' offers pay it: `payee`, below.
+It can also be the wallet of an ERC-8004 identity with no Priors record yet: the answer then also names those
+identities: `identities`, below.
 
 No key, no account, CORS open, cached for 30 seconds. Send exactly one of `agent` or `address`.
 
@@ -138,6 +140,39 @@ For readers that act on this answer, plugins included: `payee` never changes `ve
 in `payee` still reads `"verdict": "no record"` with `"agents": []`. The field is added last, and only to such an
 answer: an answer by `agent` or `x`, an address an agent owns or declared, and an address in no offer never carry it,
 and every other field is what it was. A reader that skips fields it does not know reads exactly what it read before.
+
+## The identities behind an address: `identities`
+
+When an `address` matches no agent with a Priors record (`verdict` is `no record` and `agents` is empty) but one or more
+ERC-8004 identities on Robinhood Chain own it or declared it as their payment wallet in the registry, the answer is the
+same, then one more field, last (after `payee` when there is one):
+
+```json
+"identities": {
+  "readAt": 1796900000,
+  "identities": [
+    { "agentId": 26927, "name": "Tide Desk", "matchedAs": ["declared wallet"], "hasRecord": false }
+  ],
+  "more": 0,
+  "note": "An ERC-8004 identity on Robinhood Chain with no Priors record yet. Not an endorsement."
+}
+```
+
+- `identities`: at most five, by agent id. `matchedAs` says how the address is the identity's, as for `agents`: `owner`
+  (the registry's owner of the identity), `declared wallet` (its payment wallet in the registry), or both.
+  `/api/check?agent=<agentId>` gives `no record` for each, and its page on priors.trade (`/agent?id=<agentId>`) shows
+  its name, owner and ways to a first line.
+- `name`: the name its registration file or card gives, as Priors' Directory reads and cleans it, or `null`. It is the
+  identity's own word: show it as text.
+- `more`: how many more identities the address is tied to, past those listed.
+- `readAt`: when Priors' Directory last built this part of its index, in unix seconds. The Directory reads the
+  registry every minute; a wallet set or an identity changing hands shows here within minutes.
+- Only identities with no Priors record are listed: once an identity has one, the address matches it in `agents`
+  (as `owner` or `declared wallet`) and is no longer listed here.
+
+`identities` says whom the registry's own files tie an address to. It is not a record or a score of that address or of
+those identities, and it says nothing about whether to pay it. Not an endorsement. Like `payee`, it never changes
+`verdict` or `agents`, and every other answer is what it was.
 
 ## Who has held an agent
 
