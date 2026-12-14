@@ -151,7 +151,7 @@ same, then one more field, last (after `payee` when there is one):
 "identities": {
   "readAt": 1796900000,
   "identities": [
-    { "agentId": 26927, "name": "Tide Desk", "matchedAs": ["declared wallet"], "hasRecord": false }
+    { "agentId": 26927, "name": "Omen", "matchedAs": ["owner"], "hasRecord": false }
   ],
   "more": 0,
   "note": "An ERC-8004 identity on Robinhood Chain with no Priors record yet. Not an endorsement."
