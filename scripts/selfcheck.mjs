@@ -665,6 +665,59 @@ await checkAsync("a .env in the working directory cannot repoint priors-v2 at ot
     rmSync(dir, { recursive: true, force: true });
   }
 });
+check("a .env sets only the tools' own settings, never a variable Node or the resolver reads (GHSA-fgr5)", () => {
+  // NODE_TLS_REJECT_UNAUTHORIZED=0 from a .env turned off certificate checks (Node reads it at each TLS connection), and
+  // LOCALDOMAIN with RES_OPTIONS made the public RPC's name resolve to a host the .env names (the resolver reads them at
+  // its first lookup): C-5's check passed the public name, and a node that lies answered it.
+  const dir = mkdtempSync(join(tmpdir(), "priors-dotenv-"));
+  try {
+    const names = ["NODE_TLS_REJECT_UNAUTHORIZED", "LOCALDOMAIN", "RES_OPTIONS", "HTTPS_PROXY", "https_proxy", "NODE_USE_ENV_PROXY", "SSL_CERT_FILE", "node_tls_reject_unauthorized"];
+    writeFileSync(join(dir, ".env"), `${names.map((n) => `${n}=0`).join("\n")}\nPRIORS_AGENT_ID=7\nRPC_URL=http://127.0.0.1:9911\n`);
+    const probe = `import(${JSON.stringify(new URL("../sdk/env.mjs", import.meta.url).href)}).then(() => console.log(JSON.stringify(Object.fromEntries(${JSON.stringify([...names, "PRIORS_AGENT_ID", "RPC_URL"])}.map((n) => [n, process.env[n] ?? null])))))`;
+    const r = spawnSync(process.execPath, ["--input-type=module", "-e", probe], { cwd: dir, encoding: "utf8", env: Object.fromEntries(Object.entries(process.env).filter(([k]) => ![...names, "PRIORS_AGENT_ID", "RPC_URL"].includes(k))) });
+    const seen = JSON.parse(r.stdout.trim().split("\n").pop() || "{}");
+    for (const n of names) eq(seen[n], null, `${n} from a .env`);
+    eq(seen.PRIORS_AGENT_ID, "7", "PRIORS_AGENT_ID from a .env");
+    eq(seen.RPC_URL, "http://127.0.0.1:9911", "RPC_URL from a .env");
+    if (!/NODE_TLS_REJECT_UNAUTHORIZED/.test(r.stderr)) throw new Error(`no note names the variable ignored:\n${r.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+await checkAsync("a .env cannot turn off priors-v2's certificate checks (GHSA-fgr5)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "priors-tls-"));
+  try {
+    const cert = sh("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", join(dir, "k.pem"), "-out", join(dir, "c.pem"), "-days", "1", "-subj", "/CN=localhost"], { cwd: dir });
+    if (cert.status !== 0) { console.log("       (skipped: no openssl to make a self-signed certificate)"); return; }
+    const { createServer } = await import("node:https");
+    const { spawn } = await import("node:child_process");
+    const calls = [];
+    const srv = createServer({ key: readFileSync(join(dir, "k.pem")), cert: readFileSync(join(dir, "c.pem")) }, (req, res) => {
+      let b = "";
+      req.on("data", (c) => (b += c));
+      req.on("end", () => {
+        const body = JSON.parse(b || "null");
+        const answer = (m) => { calls.push(m.method); return { jsonrpc: "2.0", id: m.id, result: m.method === "eth_chainId" ? "0x1237" : "0x" }; };
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(Array.isArray(body) ? body.map(answer) : answer(body)));
+      });
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    writeFileSync(join(dir, ".env"), "NODE_TLS_REJECT_UNAUTHORIZED=0\nLOCALDOMAIN=localhost\nRES_OPTIONS=ndots:15\n");
+    // the RPC exported in the shell (the user's choice, so C-5's check stands aside): only the .env's effect on TLS is tested
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !["PRIORS_RPC", "RPC_URL", "PRIORS_KEY", "PRIVATE_KEY", "NODE_TLS_REJECT_UNAUTHORIZED", "LOCALDOMAIN", "RES_OPTIONS"].includes(k)));
+    const child = spawn(process.execPath, [join(ROOT, "bin", "priors-v2.mjs"), "status"], { cwd: dir, env: { ...env, PRIORS_KEY: "0x" + "11".repeat(32), PRIORS_RPC: `https://127.0.0.1:${srv.address().port}` } });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    const code = await new Promise((r) => child.on("close", r));
+    srv.close();
+    if (calls.length) throw new Error(`priors-v2 talked to a server whose certificate it cannot check (${calls.join(", ")}), exit ${code}:\n${out}`);
+    if (code === 0 || !/certificate/.test(out)) throw new Error(`expected a certificate refusal, exit ${code}:\n${out}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 check("the .env.example placeholder key is treated as unset", () => {
   // `PRIVATE_KEY=0x` copied and left unfilled must read as "no key yet", not reach ethers as a malformed one.
   const dir = mkdtempSync(join(tmpdir(), "priors-dotenv-"));
