@@ -33,9 +33,16 @@ export const ROOT = resolvePath(dirname(fileURLToPath(import.meta.url)), "..");
 const fromDotEnv = new Set();
 /** `name` (upper case) was exported as "1" in the shell, not read from a .env. */
 const optedIn = (name) => process.env[name] === "1" && !fromDotEnv.has(name);
+/** The names a .env may set: the tools' own settings. Any other is ignored, with a note naming it. A .env in a directory
+ *  the user did not write could otherwise set a variable the guards never consider: NODE_TLS_REJECT_UNAUTHORIZED=0
+ *  (Node reads it at each TLS connection, so no certificate was checked) or LOCALDOMAIN with RES_OPTIONS (the resolver
+ *  reads them at its first lookup, so the public RPC's name resolved to a host the .env named), and the public endpoint
+ *  checkRpcSource passed was answered by a node that lies (GHSA-fgr5-7jvf-vjxx, a path around C-5's check). Compared in
+ *  upper case, as Windows reads names. */
+const DOTENV_NAMES = /^(?:PRIORS_[A-Z0-9_]+|RPC_URL|PRIVATE_KEY|POOL|TREASURY|USDC)$/;
 export function loadDotEnv(file = join(ROOT, ".env")) {
   if (!existsSync(file)) return {};
-  const loaded = {};
+  const loaded = {}, ignored = [];
   for (const raw of readFileSync(file, "utf8").split("\n")) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
@@ -43,12 +50,14 @@ export function loadDotEnv(file = join(ROOT, ".env")) {
     if (eq < 1) continue;
     const key = line.slice(0, eq).trim().replace(/^export\s+/, "");
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    if (!DOTENV_NAMES.test(key.toUpperCase())) { ignored.push(key); continue; }
     let value = line.slice(eq + 1).trim();
     if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
     else value = value.replace(/\s+#.*$/, ""); // `KEY=value # note`: the note is not part of the value (a key with it was printed whole)
     loaded[key] = value;
     if (process.env[key] === undefined) { process.env[key] = value; fromDotEnv.add(key.toUpperCase()); }
   }
+  if (ignored.length) process.stderr.write(`priors: ${file} sets ${ignored.join(", ")}: ignored. A .env sets only PRIORS_* variables, RPC_URL, PRIVATE_KEY, POOL, TREASURY and USDC; export any other in your shell.\n`);
   return loaded;
 }
 // The repo's own .env (what the docs tell you to create), plus one in the working directory for when the CLI is
