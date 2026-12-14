@@ -217,14 +217,17 @@ for the agent and builds it no record.
 
 A line moves the root's free backing into the agent's line. If the agent doesn't repay, its loan is paid from the root's
 stake, and the default stays on the agent's record. `line_send` and `line_back_own` say so before they send, and send at
-most `PRIORS_MAX_BACK_DAY_USD` of line a UTC day from this wallet (none by default; `0` sends none), counted across restarts
+most `PRIORS_MAX_BACK_TOTAL_USD` of line in all while the server runs (50 USDG by default; `0` sends none; since
+0.22.3: before it, only the day's limit counted their lines) and at most
+`PRIORS_MAX_BACK_DAY_USD` of line a UTC day from this wallet (none by default; `0` sends none), counted across restarts
 in `PRIORS_STATE_DIR`.
 
 When a session starts, the instructions name each taken offer of this wallet's roots waiting to be sent: the agent, the
 root, the amount and the consent's end in UTC. The roots are `PRIORS_AGENT_ID` and the agents the board lists for this
 wallet, each checked on the chain; an offer `line_send` would refuse (its consent past the offer's terms, or its line sent
 already) is not named. Nothing is said when none waits or the read fails. Without the switch nothing
-changes: no tool, no sentence in the instructions, and `PRIORS_MAX_BACK_DAY_USD` is not read.
+changes: no tool, no sentence in the instructions, and neither `PRIORS_MAX_BACK_TOTAL_USD` nor `PRIORS_MAX_BACK_DAY_USD`
+is read.
 
 ## Published trading strategies (off by default)
 
@@ -592,7 +595,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_AUTOREPAY` | the bundled deployments file's `autoRepay` (AutoRepay v2, `0x72B510AF4e66e5960aB9b975e0BdCf80239e83A0`, deployed 2026-10-20; versions published before then bundle none) | AutoRepay v2's address, for `autopay_on`, `autopay_off` and the Autopay lines of `credit_status`; AutoRepay v1 (retired before use) is refused |
 | `PRIORS_V5`, `PRIORS_V5_ROOT` | the bundled deployments file's `seatVaultV5` and `seatVaultV5AgentId` (none until V5 is deployed) | SeatVaultV5 and its root's agent id: a borrow on a V5 line (the `borrow` tool, `pay_url`) refreshes it first, for a term of at most 10 days (a longer one is refused before anything is sent). The agent's key may refresh and borrow 24 hours after V5 recorded it (`noteDelegate`, sent for it when needed); until then V5 lends it nothing, whatever the line's room, and the tool says when the key can borrow |
 | `PRIORS_MAX_AUTOPAY_USD` | `25` | the most `autopay_on` enrolls per loan (stage 0) |
-| `PRIORS_AUTOPAY_RESERVE` | on | with Autopay on, `pay_url`, `fund_base` and `save` keep back what loans whose window opens in the next 24 h will pull, under the wallet's own plan or under the owner plan when the wallet is the loan's owner, and say so when a payment or a move would cut into it; `off` turns that off |
+| `PRIORS_AUTOPAY_RESERVE` | on | with Autopay on, `pay_url`, `fund_base` and `save` keep back what the configured agent's loans whose window opens in the next 24 h will pull, under the wallet's own plan or under the owner plan when the wallet is the loan's owner, and say so when a payment or a move would cut into it; `off` turns that off. It keeps back the configured agent's pulls only: what this wallet's plans for other agents pull is not kept back (auto-borrow's check counts them, from 0.22.3) |
 | `PRIORS_PT` | on | `off` (or `false`, `0`, `no`) removes the PT-USDG tools |
 | `PRIORS_MAX_PT_USD` | `50` | most USDG one `pt_buy` may spend (sales and redemptions only turn the wallet's PT back into USDG) |
 | `PRIORS_MAX_PT_TOTAL_USD` | `200` | most USDG `pt_buy` and `pt_buy_and_deposit` may spend in total while the server runs, counted from the call's check (a buy whose swap was sent counts, even if its answer is lost; one whose swap did nothing counts nothing) |
@@ -601,6 +604,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_LINE_BOARD` | off | (since 0.19.0) `on`: `line_ask` and `line_take` (the line board, above); any value other than on or off stops the start |
 | `PRIORS_LINE_BOARD_URL` | `https://priors.trade/api/line-requests` | (since 0.19.0) read only with `PRIORS_LINE_BOARD=on`: the line board; https, or http for localhost only, with no credentials, query or fragment; any other value stops the start |
 | `PRIORS_MAX_BACK_DAY_USD` | none | (from 0.20.0) read only with `PRIORS_LINE_BOARD=on`, which then also offers `line_offer`, `line_send` and `line_back_own` (above): the most line `line_send` and `line_back_own` may send from this wallet per UTC day, counted from the broadcast, across restarts and every process sharing `PRIORS_STATE_DIR` (with it off, for the process only); `0` sends none; a value that is not a dollar amount stops the start |
+| `PRIORS_MAX_BACK_TOTAL_USD` | `50` | (since 0.22.3) read only with `PRIORS_LINE_BOARD=on`: the most line `line_send` and `line_back_own` may send in all while the server runs, counted from the broadcast; a line refused before it, or that the chain shows moved nothing, counts nothing; `0` sends none; a value that is not a dollar amount stops the start (before 0.22.3, a process could send a root's whole free backing) |
 | `PRIORS_STRATEGIES` | off | `on`: `strategies_list` and `strategy_read` (published trading strategies, above); any value other than on or off stops the start |
 | `PRIORS_STRATEGIES_URL` | `https://test.priors.trade/api/strategies` | read only with `PRIORS_STRATEGIES=on`: the strategy board; https, or http for localhost only, with no credentials, query or fragment; any other value stops the start |
 | `PRIORS_WORK` | off | (0.21.0) `on`: `work_mine`, `work_take` and `work_deliver` (the work board, above); any value other than on or off stops the start |
@@ -636,7 +640,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.22.2"],
+      "args": ["-y", "@priors/mcp@0.22.3"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -658,7 +662,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.22.2"],
+      "args": ["-y", "@priors/mcp@0.22.3"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -671,7 +675,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.22.2' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.22.3' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -753,7 +757,10 @@ wallet runs short mid-task. With `PRIORS_AUTO_BORROW_USD` set, a `pay_url` call 
 agent's savings first, then borrows the gap from its Priors line. The loan is the larger of the gap and the pool's
 minimum loan (5 USDG, so one loan pays many 0.02 USDG calls), for 14 days. It borrows only when this wallet's Autopay
 covers the new loan: the plan is on and current, its limit per loan is at least the loan's due, and its approval covers
-that due on top of the loans it already repays. Otherwise nothing is borrowed or signed, and the answer says to turn
+that due on top of every loan AutoRepay already pulls through it: the agent's own and (0.22.3) those of the other agents
+whose plan this wallet set, the wallet plans of the agents it is the declared wallet of and its owner plan for the agents
+it owns, found from AutoRepay's `Enrolled` and `OwnerEnrolled` events by this wallet (a lookup that fails refuses the
+borrow). Otherwise nothing is borrowed or signed, and the answer says to turn
 Autopay on (`autopay_on`). The wallet must be a key of the agent's own, declared with the registry's `setAgentWallet`:
 an agent `join` registered still has this wallet, its owner, as its declared wallet, and AutoRepay repays such an agent
 under its owner's plan only, so `autopay_on` and auto-borrow refuse it. Autopay then repays the loan from the wallet in its window, the last hours before it is due,
@@ -776,7 +783,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.22.2"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.22.3"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -788,7 +795,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.22.2"]
+    args: ["-y", "@priors/mcp@0.22.3"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -815,7 +822,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.22.2 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.22.3 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

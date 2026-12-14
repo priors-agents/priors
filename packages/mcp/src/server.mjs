@@ -177,6 +177,8 @@
 //   PRIORS_MAX_BACK_DAY_USD  with PRIORS_LINE_BOARD on: the most line line_send and line_back_own may send from this
 //                          wallet per UTC day (default: no daily limit; 0 sends none), kept in PRIORS_STATE_DIR across restarts (with
 //                          it off, for this process only); any value that is not a dollar amount stops the start
+//   PRIORS_MAX_BACK_TOTAL_USD  with PRIORS_LINE_BOARD on: the most line line_send and line_back_own may send in all while
+//                          the server runs (default 50; 0 sends none), counted from the broadcast
 // At the session's start (0.20.0, PRIORS_LINE_BOARD on and a key), the instructions end with the taken offers of this
 // wallet's roots waiting to be sent (the roots: PRIORS_AGENT_ID, and the board's /api/agents?owner= for this wallet, each
 // a root this wallet owns on the chain now). One bounded read; nothing is said when none waits or a read fails.
@@ -513,6 +515,42 @@ class TurnWallet extends ethers.Wallet {
   }
 }
 
+// [autopay-plans] (0.22.3) AutoRepayV2 pulls every plan of a wallet through the wallet's one USDG approval to it: the
+// wallet plans of the agents it is the declared wallet of (_walletPart) and its owner plan for the agents it owns
+// (_ownerPart). Auto-borrow's check counted the configured agent's loans alone (the root cause of GHSA-v2qx-gg34-mhq3, in
+// this package). The plans a wallet set are not enumerable in AutoRepayV2's storage: its Enrolled (wallet) and
+// OwnerEnrolled (owner) events are, each indexed by the wallet first and the agent second, and only the wallet itself
+// can emit them (enroll and enrollOwner take msg.sender), so a plan that pulls from this wallet is one of these agents'.
+export const AUTOPAY_ENROLLED = ethers.id("Enrolled(address,uint256,address,uint256,bool,bool,uint256)");
+export const AUTOPAY_OWNER_ENROLLED = ethers.id("OwnerEnrolled(address,uint256,uint256,bool,bool,uint256)");
+/**
+ * The agents whose plan `wallet` set on AutoRepay `autoRepay` (its Enrolled or OwnerEnrolled events by that wallet), each
+ * once, from block `from` to the latest: { ids, to }. One read per event and span (Robinhood Chain's public node refuses
+ * a list of event topics in one read), in spans of `span` blocks, halved (down to `minSpan`) when the node refuses a
+ * range; a refusal of the smallest span, or any other failed read, throws: never "no plan".
+ */
+export async function autopayPlanAgents(provider, autoRepay, wallet, { from = 0, to, span = 10_000_000, minSpan = 50_000 } = {}) {
+  const latest = to ?? (await provider.getBlockNumber());
+  const who = ethers.zeroPadValue(ethers.getAddress(wallet), 32);
+  const ids = new Set();
+  for (let b = Number(from); b <= latest;) {
+    const e = Math.min(latest, b + span - 1);
+    let logs;
+    try {
+      logs = [];
+      for (const t of [AUTOPAY_ENROLLED, AUTOPAY_OWNER_ENROLLED]) logs.push(...(await provider.getLogs({ address: autoRepay, topics: [t, who], fromBlock: b, toBlock: e })));
+    } catch (err) {
+      if (span <= minSpan) throw err;
+      span = Math.max(minSpan, Math.floor(span / 2));
+      continue;
+    }
+    for (const l of logs) if (l.topics?.length >= 3) ids.add(BigInt(l.topics[2]));
+    b = e + 1;
+  }
+  return { ids: [...ids], to: latest };
+}
+// [/autopay-plans]
+
 /**
  * Build the MCP server (not connected). `deps` replaces parts for tests: `provider` (an ethers provider),
  * `credit` (the chain facade below), `addresses`.
@@ -635,6 +673,13 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   const backRaw = lineBoardOn ? String(env.PRIORS_MAX_BACK_DAY_USD ?? "").trim() : "";
   if (looksLikeKey(backRaw)) throw new Error("PRIORS_MAX_BACK_DAY_USD holds what looks like a private key, not a dollar amount: take it out of that variable");
   const backDayCap = !lineBoardOn || backRaw === "" ? null : envDollars(env, "PRIORS_MAX_BACK_DAY_USD", 0);
+  // what line_send and line_back_own may send in all while the server runs, as first_line's bonds and save's deposits have
+  // a total of their own (P-2's rule, P-51's shape): 0.20.0 to 0.22.2 counted their lines only
+  // against PRIORS_MAX_BACK_DAY_USD, none by default, so one process could send a root's whole free backing. Read only with
+  // PRIORS_LINE_BOARD on; 50 USDG by default; "0" sends none; anything that is not a dollar amount stops the start.
+  const backTotalRaw = lineBoardOn ? String(env.PRIORS_MAX_BACK_TOTAL_USD ?? "").trim() : "";
+  if (looksLikeKey(backTotalRaw)) throw new Error("PRIORS_MAX_BACK_TOTAL_USD holds what looks like a private key, not a dollar amount: take it out of that variable");
+  const backTotalCap = lineBoardOn ? envDollars({ PRIORS_MAX_BACK_TOTAL_USD: backTotalRaw }, "PRIORS_MAX_BACK_TOTAL_USD", 50) : 0n;
   // The market tools (./market-tools.mjs): on only with PRIORS_MARKET=on. Off, the server is exactly as before: no
   // market tool, no sentence on it in the instructions, and none of the market's settings is read. A value it cannot
   // read stops the start, as PRIORS_JOIN's does; none is ever echoed.
@@ -1716,11 +1761,23 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   const autoRepayProblem = autoRepayRaw && !ethers.isAddress(autoRepayRaw) ? (looksLikeKey(autoRepayRaw) ? "PRIORS_AUTOREPAY holds what looks like a private key, not an address: take it out of that variable and restart the server" : "PRIORS_AUTOREPAY is not a 0x address: fix it and restart the server") : null;
   let autopayCache = null;
   const autopayC = () => (autopayCache ||= A.autopayContracts({ runner: provider, address: autoRepayRaw, registry: addresses.registry, usdg: addresses.usdg, savingsVault: savingsProblem ? null : savingsVault, pool: addresses.pool }));
+  // [autopay-plans] the agents whose plan this wallet set (autopayPlanAgents), read from AutoRepay's deploy block (the
+  // bundled one's; block 0 for another PRIORS_AUTOREPAY), then only past the last block read, the agents found kept for
+  // the session: an Enrolled or OwnerEnrolled event is never taken back (a revoked plan reads as off in its status)
+  const autoRepayFrom = addresses.autoRepay && autoRepayRaw.toLowerCase() === String(addresses.autoRepay).toLowerCase() ? Number(addresses.autoRepayBlock || 0) : 0;
+  const planScan = { to: autoRepayFrom - 1, ids: new Set() };
   const autopay = deps.autopay !== undefined ? deps.autopay : autoRepayRaw && !autoRepayProblem ? {
     status: (walletAddr, id) => A.autopayStatus(autopayC(), walletAddr, id),
+    planAgents: async (walletAddr) => {
+      const r = await autopayPlanAgents(provider, autoRepayRaw, walletAddr, { from: planScan.to + 1 });
+      for (const a of r.ids) planScan.ids.add(a);
+      planScan.to = Math.max(planScan.to, r.to);
+      return [...planScan.ids];
+    },
     on: (id, o) => A.autopayOn(autopayC(), wallet, id, o),
     off: (id, o) => A.autopayOff(autopayC(), wallet, id, o),
   } : null;
+  // [/autopay-plans]
   function needAutopay() {
     if (autoRepayProblem) throw new ToolError(autoRepayProblem);
     if (!autopay) throw new ToolError("Autopay isn't deployed yet: no AutoRepay address is known to this server (PRIORS_AUTOREPAY, or deployments/4663.v2.json `autoRepay` in a later version). Repay loans with the repay tool before their due date.");
@@ -1769,8 +1826,25 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     if (st.held) throw no("Autopay is on hold for this wallet");
     if (st.paused) throw no(`Autopay is paused by the Safe until ${when(st.paused.until)}`);
     if (st.plan.cap < due) throw no(`Autopay's limit is ${usd(st.plan.cap)} per loan`);
-    const owed = st.loans.filter((l) => l.due <= st.plan.cap).reduce((t, l) => t + l.due, 0n);
-    if (st.allowance.usdg < owed + due) throw no(`Autopay may pull ${usd(st.allowance.usdg)} from this wallet, and its open loans already need ${usd(owed)}`);
+    // [autopay-plans] what every plan pulls through this wallet's one approval (0.22.3): of each agent's open loans, those
+    // its wallet plan on this wallet pulls (on and current, or current but for AutoRepay's epoch, unread; the due within
+    // its limit) and those this wallet's owner plan pulls (@priors/x402's ownerPull: on, the loan marked in the plan's
+    // epoch or before, the due within its limit, before its close; or unread), each loan once; the configured agent's,
+    // then each other agent whose plan this wallet set (autopayPlanAgents). A lookup or a status that can't be read
+    // refuses: it is never read as no other plan.
+    const pulled = (s) => s.loans.filter((l) => ((s.plan.current === true || s.plan.current === null) && l.due <= s.plan.cap) || l.ownerPull === true || l.ownerPull === null).reduce((t, l) => t + l.due, 0n);
+    let owed = pulled(st), others;
+    try { others = [...new Set((await withinTime(autopay.planAgents(wallet.address), 20_000)).map((a) => BigInt(a)))].filter((a) => a !== BigInt(id)); }
+    catch (e) { throw no(`the other Autopay plans this wallet's approval pays could not be read (${explain(e)})`); }
+    const counted = [];
+    for (const a of others) {
+      let s;
+      try { s = await withinTime(autopay.status(wallet.address, a), 10_000); } catch (e) { throw no(`agent #${a}'s Autopay plan on this wallet could not be read (${explain(e)})`); }
+      const p = pulled(s);
+      if (p > 0n) { owed += p; counted.push(a); }
+    }
+    if (st.allowance.usdg < owed + due) throw no(`Autopay may pull ${usd(st.allowance.usdg)} from this wallet, and its open loans already need ${usd(owed)}${counted.length ? `, counting the loans of agent ${counted.map((a) => "#" + a).join(", ")} that this wallet's other Autopay plans pull through the same approval` : ""}`);
+    // [/autopay-plans]
   }
 
   /** Autopay lines for credit_status: the wallet's plan, its budget, the next loan it pays, a shortfall. */
@@ -4926,6 +5000,15 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         throw new ToolError(`today's count could not be kept in PRIORS_STATE_DIR (${explain(e)}), so nothing was sent: fix that directory, or set PRIORS_STATE_DIR to one this user alone can write.`);
       }
     }
+    // PRIORS_MAX_BACK_TOTAL_USD's count: what line_send and line_back_own sent while this server runs. A send's line is held
+    // from its check until the call ends; then only a line whose transaction was broadcast stays, as the day's count keeps it
+    let backTotal = 0n;
+    /** PRIORS_MAX_BACK_TOTAL_USD for `units`: checked (dry run) or held (a send, from here: true); a refusal in words. */
+    function backSession(units, hold, nothing) {
+      if (backTotal + units > backTotalCap) throw new ToolError(`This line of ${amount(units)} USDG would bring what line_send and line_back_own sent while this server runs to ${amount(backTotal + units)} USDG, above its limit of ${amount(backTotalCap)} USDG (PRIORS_MAX_BACK_TOTAL_USD). ${amount(backTotal)} USDG was sent so far; the user can raise the limit and restart the server. ${nothing}`);
+      if (hold) backTotal += units;
+      return hold;
+    }
     /** The line's one transaction, from this wallet (its gas in its own ETH), simulated again just before it is signed
      *  (P.sendCalls): { hash, vouched, sponsorChanged } from its receipt's pool logs; refusals in words. `onSend`: told
      *  of the broadcast. */
@@ -5043,7 +5126,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
 
     tool("line_send", {
       title: "Send the line of a taken offer",
-      description: `Send the line of an offer of this wallet's root that the agent's owner took on Priors' line board: give the request's id. It reads the board's acceptance (the offer, the agent owner's consent and its signature), refuses an offer this wallet did not sign (its LineOffer signature, recovered here), rebuilds the pool's vouchWithConsent call from it and checks the call the board prints against it as Go mode does (from this wallet, the root's owner in the ERC-8004 registry, for the request's agent, to the pool, on chain 4663, the pool's own encoding byte for byte), checks the consent has not ended and is no later than any take of the offer allows, and that this wallet has not sent that request's line already (one taken offer, one send, kept in PRIORS_STATE_DIR)${backDayCap === null ? "" : ` and the day's cap (at most ${amount(backDayCap)} USDG of line a UTC day from this wallet, PRIORS_MAX_BACK_DAY_USD)`}, simulates it from this wallet, then sends it: one transaction, its gas paid in this wallet's ETH. A refusal gives the pool's own reason (a loan open, an ended consent, too little free backing) or the check's, and sends nothing. The line moves the root's free backing into the agent's line: a default on it is paid from the root's stake. Call it with dry_run: true first (checked, simulated and listed, nothing sent), state its answer to the user and get their go-ahead.`,
+      description: `Send the line of an offer of this wallet's root that the agent's owner took on Priors' line board: give the request's id. It reads the board's acceptance (the offer, the agent owner's consent and its signature), refuses an offer this wallet did not sign (its LineOffer signature, recovered here), rebuilds the pool's vouchWithConsent call from it and checks the call the board prints against it as Go mode does (from this wallet, the root's owner in the ERC-8004 registry, for the request's agent, to the pool, on chain 4663, the pool's own encoding byte for byte), checks the consent has not ended and is no later than any take of the offer allows, and that this wallet has not sent that request's line already (one taken offer, one send, kept in PRIORS_STATE_DIR), this server's total (at most ${amount(backTotalCap)} USDG of line while it runs, with line_back_own: PRIORS_MAX_BACK_TOTAL_USD)${backDayCap === null ? "" : ` and the day's cap (at most ${amount(backDayCap)} USDG of line a UTC day from this wallet, PRIORS_MAX_BACK_DAY_USD)`}, simulates it from this wallet, then sends it: one transaction, its gas paid in this wallet's ETH. A refusal gives the pool's own reason (a loan open, an ended consent, too little free backing) or the check's, and sends nothing. The line moves the root's free backing into the agent's line: a default on it is paid from the root's stake. Call it with dry_run: true first (checked, simulated and listed, nothing sent), state its answer to the user and get their go-ahead.`,
       inputSchema: {
         request_id: z.string().regex(/^0x[0-9a-fA-F]{64}$/).describe("The request's id (its EIP-712 hash): 0x and 64 hex characters, as the session's start or the board names it."),
         dry_run: z.boolean().optional().describe("true: check, simulate and list the call, send nothing."),
@@ -5104,10 +5187,12 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       // the consent's end, against this clock (a chain's last block can lag it): a minute's margin for the send to land
       const now = Math.floor(Date.now() / 1000);
       if (now + LM.RULES.aheadS >= deadlineS) throw new ToolError(`The pool refuses this line now: the agent owner's consent ${now >= deadlineS ? "ended" : "ends in under a minute, at"} ${utcText(deadlineS)} (ConsentExpired), so no send would land before it. The agent's owner can take an offer again on a new request. ${SENT_NOTHING}`);
-      // the day's cap: checked (dry run) or reserved (a send), counted from the broadcast
-      const day = backDay(units, !dry_run, SENT_NOTHING);
-      let sent = false;
+      // this server's total (PRIORS_MAX_BACK_TOTAL_USD) and the day's cap: checked (dry run) or held (a send), counted
+      // from the broadcast
+      const held = backSession(units, !dry_run, SENT_NOTHING);
+      let day = null, sent = false;
       try {
+        day = backDay(units, !dry_run, SENT_NOTHING);
         let a;
         try { a = await withinTime(agentNow(agent), 15_000); } catch (_) { throw new ToolError(`The chain could not be read just now (agent #${agent}'s line): ${SENT_NOTHING} Try again in a minute.`); }
         let verdict = null;
@@ -5134,12 +5219,13 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         return { text: [...said, sentWords(s, root, agent)].join("\n"), structured: { requestId: id, agentId: Number(agent), rootId: Number(root), amount: String(units), tx: s.hash, vouched: !!s.vouched, sent: true } };
       } finally {
         if (day) backLedger.settle(day, sent ? units : 0n);
+        if (held && !sent) backTotal -= units; // refused or not broadcast: nothing sent
       }
     }));
 
     tool("line_back_own", {
       title: "Back an agent this wallet owns from a root it owns",
-      description: `Open or add to a line from a root this wallet owns to an agent this wallet owns, both in the ERC-8004 registry (Builder mode's one-owner path, from a runtime): give the root, the agent, the amount in USDG and, if you like, the premium (bps per 30 days, 0 by default). Its answer opens with what Score v2 makes of such a line: it counts nothing on a line its own owner backs, so the line opens credit for the agent and builds it no record. A root or an agent this wallet does not own is refused before anything is signed. Then the agent's consent (the pool's own, naming that root alone, at the agent's nonce) is signed here by this wallet as the agent's owner, the pool's vouchWithConsent is simulated from this wallet and sent: one transaction, its gas paid in this wallet's ETH${backDayCap === null ? "" : `, at most ${amount(backDayCap)} USDG of line a UTC day with line_send (PRIORS_MAX_BACK_DAY_USD)`}. The line moves the root's free backing into the agent's line: a default on it is paid from the root's stake. Call it with dry_run: true first (checked and simulated, nothing sent), state its answer to the user and get their go-ahead.`,
+      description: `Open or add to a line from a root this wallet owns to an agent this wallet owns, both in the ERC-8004 registry (Builder mode's one-owner path, from a runtime): give the root, the agent, the amount in USDG and, if you like, the premium (bps per 30 days, 0 by default). Its answer opens with what Score v2 makes of such a line: it counts nothing on a line its own owner backs, so the line opens credit for the agent and builds it no record. A root or an agent this wallet does not own is refused before anything is signed. Then the agent's consent (the pool's own, naming that root alone, at the agent's nonce) is signed here by this wallet as the agent's owner, the pool's vouchWithConsent is simulated from this wallet and sent: one transaction, its gas paid in this wallet's ETH, at most ${amount(backTotalCap)} USDG of line while this server runs with line_send (PRIORS_MAX_BACK_TOTAL_USD)${backDayCap === null ? "" : ` and ${amount(backDayCap)} USDG a UTC day (PRIORS_MAX_BACK_DAY_USD)`}. The line moves the root's free backing into the agent's line: a default on it is paid from the root's stake. Call it with dry_run: true first (checked and simulated, nothing sent), state its answer to the user and get their go-ahead.`,
       inputSchema: {
         root_id: z.number().int().positive().max(999_999_999_999).describe("The root this wallet owns that backs the line."),
         agent_id: z.number().int().positive().max(999_999_999_999).describe("The agent this wallet owns that gets the line."),
@@ -5163,9 +5249,11 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       if (!a.owner) throw new ToolError(`#${agent} has no owner in the ERC-8004 registry (no such agent). ${NOTHING_SIGNED}`);
       if (!same(a.owner, me.address)) throw new ToolError(`Agent #${agent} is owned by ${a.owner} in the ERC-8004 registry, not by this wallet (${me.address}): line_back_own backs only an agent this wallet owns (another owner's agent: line_offer on its request). ${NOTHING_SIGNED}`);
       if (!r.isRoot) throw new ToolError(`#${root} is not a root of the pool: only a root backs a line. ${NOTHING_SIGNED}`);
-      const day = backDay(units, !dry_run, NOTHING_SIGNED);
-      let sent = false;
+      // this server's total (PRIORS_MAX_BACK_TOTAL_USD) and the day's cap, as line_send's
+      const held = backSession(units, !dry_run, NOTHING_SIGNED);
+      let day = null, sent = false;
       try {
+        day = backDay(units, !dry_run, NOTHING_SIGNED);
         // the agent's consent, signed here: the pool's own, that root alone, the agent's nonce now, an hour to use it
         const deadlineS = Math.floor(Date.now() / 1000) + 3600;
         const consent = { agentId: String(agent), sponsorId: String(root), owner: me.address, maxPremiumBps: String(premium_bps), nonce: String(a.nonce), deadline: String(deadlineS) };
@@ -5185,6 +5273,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         return { text: [...said, sentWords(s, root, agent)].join("\n"), structured: { rootId: Number(root), agentId: Number(agent), amount: String(units), premiumBps: premium_bps, tx: s.hash, vouched: !!s.vouched, sent: true } };
       } finally {
         if (day) backLedger.settle(day, sent ? units : 0n);
+        if (held && !sent) backTotal -= units; // refused or not broadcast: nothing sent
       }
     }));
   }

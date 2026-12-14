@@ -45,7 +45,8 @@ import { BUILDER_FUNCTIONS, BUILDER_EVENTS, BUILDER_WORDS, splitOf, withShare } 
 /* ---- the contract ---- */
 
 /** The constructor: v1's ten (market-abi MARKET_CONSTRUCTOR, in the same order), then `previous`: AgentMarket v1, or
- *  zero on a chain without one; V2 reads its lastSoldAt so the 14-day hold spans both markets. The guardian and
+ *  zero on a chain without one. V2 reads its lastSoldAt, so a sale on v1 holds the agent on V2 too, not the reverse
+ *  (v1 never reads V2: after a V2 sale, v1 can still sell the agent within the 14 days). The guardian and
  *  `timelock` (the owner of the settings) are the Safe, as for v1; the fee still waits the market's own 48 h. */
 export const MARKET_V2_CONSTRUCTOR = "constructor(address registry, address usdg, address poolV2, address poolV1, address inviteBond, address inviteBondV2, address feeTo, uint256 lineRoot, address guardian, address timelock, address previous)";
 

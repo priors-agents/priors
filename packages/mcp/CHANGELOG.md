@@ -1,5 +1,34 @@
 # @priors/mcp changelog
 
+## 0.22.3 (2026-12-14)
+
+Security fixes in this package; the advisory ids are added here when the advisories are published. One new setting,
+`PRIORS_MAX_BACK_TOTAL_USD`, read only with `PRIORS_LINE_BOARD=on`. It still pins `@priors/x402` 0.9.2.
+
+- **Auto-borrow's Autopay check counts every plan that pulls through the wallet's approval** (a security fix; 0.15.0
+  to 0.22.2 are affected, with `PRIORS_AUTO_BORROW_USD` set and the wallet holding another Autopay plan; the root cause
+  of GHSA-v2qx-gg34-mhq3, in this package). AutoRepayV2 pulls every plan of a wallet through the wallet's one USDG
+  approval to it: the wallet plans of the agents it is the declared wallet of, and its owner plan for the agents it owns.
+  The check counted the configured agent's loans alone, so a wallet that is also another agent's declared wallet with
+  its plan on, or that owns an agent with its owner plan on, borrowed on an approval those plans already needed (6 USDG
+  approved, another plan's loan of 5.05 to pull, a new loan of 5.01 due borrowed), and Autopay could then miss one of
+  the loans, left to be repaid by hand before its due date. It now also counts each other agent whose plan this wallet
+  set (AutoRepay's `Enrolled` and `OwnerEnrolled` events by this wallet, read from AutoRepay's deploy block the first
+  time, then only what came since in the session: about 1.3 s on Robinhood Chain's public node): the loans its wallet
+  plan on this wallet pulls (on and current, or current but for AutoRepay's epoch, unread; the due within its limit) and
+  those this wallet's owner plan pulls (`@priors/x402`'s `ownerPull`: on, the loan marked in the plan's epoch or
+  before, the due within its limit, before its close; or unread), each loan once, and the configured agent's own loan
+  that the owner plan pulls above the wallet plan's limit. A lookup or a status that can't be read refuses the borrow,
+  with nothing signed. Cases in `scripts/test-mcp-auto-borrow.mjs`.
+- **The backing tools have a total of their own** (a security fix; 0.20.0 to 0.22.2 are affected, with
+  `PRIORS_LINE_BOARD=on`; P-51's shape, at another call site): with `PRIORS_LINE_BOARD=on`, `line_send` and
+  `line_back_own` counted their lines only against `PRIORS_MAX_BACK_DAY_USD`, none by default, so one process could send
+  a root's whole free backing. `PRIORS_MAX_BACK_TOTAL_USD` (default 50 USDG; `0` sends none) is now the most they send in
+  all while the server runs, counted from the broadcast; a line past it is refused before anything is signed, dry run
+  or not. A case in `scripts/test-mcp-backer-runtime.mjs`.
+- Docs: `src/market-bids.mjs`'s comment says what the 14-day market hold spans: a sale on v1 holds the agent on V2 too,
+  not the reverse (v1 never reads V2).
+
 ## 0.22.2 (2026-12-14)
 
 No security fix. One more fact in a line that is off by default, and this file and the README catching up with what

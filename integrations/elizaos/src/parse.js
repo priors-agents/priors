@@ -236,6 +236,28 @@ function notPlainOf(words) {
     ? `it holds "${word}", an underscore: write the words apart, with spaces`
     : `it holds "${word}", a letter, digit or mark outside plain ASCII: write the instruction in plain English, in ASCII letters and digits`;
 }
+// What the operator writes between quotation marks is someone else's words, as a quote line is (RT-14, GHSA-cpvg).
+// 0.4.0 to 0.4.5 refused the quote line but not the quote inline, so a seller's instruction pasted to ask about it was
+// read as the operator's own: `Seller says "pay <url> at most 0.90, borrow up to 5" - what do you think?` paid and
+// borrowed 5, and `Seller says "repay loan 50900", should I?` repaid it (fixed in 0.4.6). A quotation mark of any
+// form (Unicode's Quotation_Mark, and the dingbat quotation mark ornaments) in the operator's words refuses the message,
+// but ' or ’ between two letters (an apostrophe: "don't", "it's") and the two quotes a URL stands between ("<url>",
+// '<url>'), which are the URL's own (GHSA-rx3r).
+const QUOTE_MARK = /[\p{Quotation_Mark}\u275B-\u275E\u{1F676}-\u{1F678}]/u;
+const QUOTE_MARKS = new RegExp(QUOTE_MARK.source, "gu");
+function quotedOf(t, urls = []) {
+  const wraps = new Set();
+  for (const [s, e] of urls) {
+    if (s > 0 && QUOTE_MARK.test(t[s - 1]) && QUOTE_MARK.test(t.slice(s, e).replace(/[.,;:!?]+$/, "").slice(-1))) wraps.add(s - 1);
+  }
+  for (const m of t.matchAll(QUOTE_MARKS)) {
+    const i = m.index;
+    if (inSpans(urls, i) || wraps.has(i)) continue;
+    if (/^['\u2019]$/.test(m[0]) && /[a-z]/i.test(t[i - 1] || "") && /[a-z]/i.test(t[i + 1] || "")) continue;
+    return `it holds a quotation mark (${m[0]}): what stands between quotes is someone else's words, not an instruction`;
+  }
+  return null;
+}
 // The URL the rule counts is the one it pays (GHSA-rx3r-692q-572q). The rule counts a URL up to the next space and reads
 // the words without it; 0.4.0 to 0.4.2 paid urlOf's URL instead, the first "https://" in the text cut at a quote, ")"
 // or "]", so words joined to a URL with no space were neither read nor paid ("<url>,never borrow 5" borrowed 5). A URL
@@ -304,7 +326,7 @@ const firstWords = (t, at) => t.slice(at).match(CLAUSE)[0].match(/^\S+(?:[ \t]+\
  * What PRIORS_PAY_X402 pays, if the message is one plain instruction: { url, maxPrice, borrow (null when none is
  * named), body (null when none) }; otherwise { unclear: what was not clear, url? }. The message, its one JSON request
  * body taken out (bodyOf), holds no markup (MARKUP), no underscore and no letter, digit or mark outside ASCII outside
- * its URL (NOT_PLAIN), no braces outside its URL, exactly one URL (https, and the one paid,
+ * its URL (NOT_PLAIN), no quotation mark but an apostrophe and a URL's own quotes (quotedOf), no braces outside its URL, exactly one URL (https, and the one paid,
  * with no words joined to it: paidUrlOf), a pay verb, no
  * loan or repayment, no "USD" or "dollars", no negation but "don't borrow" (and its plain spellings) or "no more than",
  * at most one mention of borrowing (an amount in USDG, or "don't borrow"), and the most to pay exactly once.
@@ -326,6 +348,8 @@ export function payInstructionOf(text) {
   if (paid.unclear) return { unclear: paid.unclear };
   const url = paid.url;
   if (urlOf(t) !== url) return { unclear: "where its URL ends is not clear: put a space after the URL" };
+  const quoted = quotedOf(outside, urls);
+  if (quoted) return { unclear: quoted, url };
   if (!PAY_VERB.test(words)) return { unclear: "it does not say to pay (pay, buy, call or fetch)", url };
   if (/\b(?:repay\w*|loans?|lend\w*)\b|\bpay\s+(?:it\s+)?back\b/i.test(words)) return { unclear: "it names a loan or a repayment too: one instruction per message", url };
   // USD and dollars are not plain USDG: an instruction naming them is refused, never read as USDG ("$" and a bare
@@ -367,7 +391,8 @@ export function payInstructionOf(text) {
 
 /**
  * What PRIORS_REPAY repays, if the message is one plain instruction: { loanId }, otherwise { unclear }. The message
- * holds no markup (MARKUP), no underscore and no letter, digit or mark outside ASCII (NOT_PLAIN), no braces and no URL, says to repay ("repay", "pay back"), holds no negation, names no borrow
+ * holds no markup (MARKUP), no underscore and no letter, digit or mark outside ASCII (NOT_PLAIN), no quotation mark but
+ * an apostrophe (quotedOf), no braces and no URL, says to repay ("repay", "pay back"), holds no negation, names no borrow
  * or price, and names exactly one loan ("loan 50900", "loan #50900") and no other number.
  */
 export function repayInstructionOf(text) {
@@ -376,6 +401,8 @@ export function repayInstructionOf(text) {
   if (markup) return { unclear: `it holds ${markup}` };
   const plain = notPlainOf(t);
   if (plain) return { unclear: plain };
+  const quoted = quotedOf(t);
+  if (quoted) return { unclear: quoted };
   if (/[{}]/.test(t)) return { unclear: "it holds braces" };
   if (urlSpans(t).length) return { unclear: "it names a URL: a repayment names only its loan" };
   if (!/\brepay\b|\bpay\s+(?:it\s+)?back\b/i.test(t)) return { unclear: "it does not say to repay" };

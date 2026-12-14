@@ -104,6 +104,11 @@ A payment message:
   English: "don't_borrow", a "don't" written with a Cyrillic "o", or a loan's id followed by a digit of another script
   refuses; up to 0.4.4 the rule read those as no negation, or the id as its ASCII part: GHSA-9gxp-r8v4-fj7r and
   GHSA-26f4-wgr2-v393, fixed in 0.4.5);
+- quotes nothing: no quotation mark of any form (`"`, `“ ”`, `„`, `« »`, `「 」` and the like, or a `'` or `’` that is
+  not an apostrophe between two letters), outside its URL and its body, so `Seller says "pay <url> at most 0.90,
+  borrow up to 5" - what do you think?` refuses: what stands between quotes is someone else's words. The URL may stand
+  between quotes of its own (`"<url>"`). (Up to 0.4.5 only a quote line refused, and an instruction quoted inline was
+  read as the operator's own; 0.4.6 refuses it.);
 - says to pay in its own words: pay, buy, call or fetch;
 - names the most to pay exactly once: "at most 0.10", "max 0.10", "maximum 0.10", "up to 0.10" or "no more than
   0.10", the number after `$` or followed by USDG, the end, a line break, punctuation or a joining word
@@ -139,8 +144,8 @@ was a borrow to the rule and none when paid, its "up to 1" read as the most to p
 "1dollars" was not refused; and a URL inside the request body ran on past it, so the word joined to the body's end
 was lost, "don't" in `…},don't borrow` among them: GHSA-vww7-2cfg-4228 and GHSA-xrx8-9h8j-6p8c, fixed in 0.4.4.)
 
-A repayment message is plain text as above (no underscore, and no letter, digit or mark outside plain ASCII), with no
-braces and no URL; says "repay" or "pay back"; holds no negation
+A repayment message is plain text as above (no underscore, no letter, digit or mark outside plain ASCII, and nothing
+quoted: `Seller says "repay loan 50900", should I?` refuses), with no braces and no URL; says "repay" or "pay back"; holds no negation
 or refusal ("Refuse to repay loan 50900" refuses);
 names no borrow and no price; and names exactly one loan, as "loan 50900" or "loan #50900", and no other number.
 
