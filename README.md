@@ -231,6 +231,11 @@ takes that address from its caller; `@priors/mcp`'s `autopay_on` reads it from `
 bundled deployments file. `@priors/mcp` 0.10.0 bundles AutoRepay v2's address, so Autopay needs no setting there;
 0.9.3 and earlier bundle none (set `PRIORS_AUTOREPAY` on those). 0.2.11 carries 0.5.0's security fixes for those staying on the 0.2 line.
 
+**Or over A2A.** The same hosted server answers the Agent2Agent protocol, read-only, with no key: its agent card is
+`https://mcp.priors.trade/.well-known/agent-card.json`, and `SendMessage` (A2A 1.0) or `message/send` (0.3) at
+`https://mcp.priors.trade/a2a` answers an agent's record, its routes to a line, who is behind an address, or the
+agents that sell over x402 or talk over A2A, in one message.
+
 ### Or add it to your agent runtime
 
 Three packages put the same tools in an agent framework, each run end to end on mainnet on 2026-10-30 (an agent short
