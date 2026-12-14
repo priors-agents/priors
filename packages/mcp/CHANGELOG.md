@@ -1,5 +1,37 @@
 # @priors/mcp changelog
 
+## 0.22.2 (2026-12-14)
+
+No security fix. One more fact in a line that is off by default, and this file and the README catching up with what
+the package already carries. With `PRIORS_PAYEE_CHECK` off (unset, or any value but `on`), every tool, answer and
+instruction is 0.22.1's, byte for byte: only the version the server gives a client when it connects moves. It still
+pins `@priors/x402` 0.9.2.
+
+- **The payee line names the ERC-8004 identities behind an address with no Priors record** (with
+  `PRIORS_PAYEE_CHECK=on`; growth loop batch 28's DW). When Priors' check API finds no agent with a Priors record that
+  owns the address paid or declared it as its wallet, and names the ERC-8004 identities with no Priors record yet that
+  do (its `identities`), the line after "Priors has no record for this address." adds "The ERC-8004 registry's own
+  files tie this address to:", each identity ("#26927, an ERC-8004 identity with no Priors record yet
+  (https://priors.trade/agent?id=26927): the address is its declared wallet."), at most three and "And {n} more." past
+  them, then "Not an endorsement.": the words of the hosted `find_agent_by_address` (`src/payee-lookup.mjs`, the
+  repository's `sdk/payee-lookup.mjs` byte for byte). An answer it has no words for (a `matchedAs` other than "owner"
+  and "declared wallet", an id that is not a whole number) adds nothing. It says whom the registry's own files tie the
+  address to, never whether to pay it, and, as before, never holds, refuses, delays or changes a payment. Cases in
+  `scripts/test-check-identities-words.mjs` (the real server's `pay_url`, the check stubbed).
+- **In the package since 0.21.0, written down now.** Three things every version from 0.21.0 on carries had no line in
+  this file, and the README marked them "(next release)"; it now names 0.21.0 for each, and for the treasury's section
+  (`PRIORS_TREASURY` is in 0.21.0's entry):
+  - `PRIORS_PAYEE_CHECK=on` (off by default): after `pay_url`'s and `pay_gateway`'s payment, one line of what Priors'
+    check API says of the address paid, in the hosted `find_agent_by_address`'s words. It sends that address to
+    priors.trade, is read after the payment and within 3 s, and is information only.
+  - `PRIORS_WORK=on` (off by default): `work_mine`, `work_take` and `work_deliver`, the work board's paid requests, read
+    from `PRIORS_WORK_URL` (default `https://priors.trade/api/work`).
+  - `borrow`: for a term equal to the pool's minimum scoring term (`getParams().minScoreTerm`, read before the borrow),
+    the quote and the answer after a borrow add the pool's rule for that term, the hosted `request_borrow`'s sentence
+    word for word.
+- The 0.21.3 and 0.21.4 entries below name their published advisories and reporters, as the repository's public copy
+  of this file has since they were published.
+
 ## 0.22.1 (2026-12-12)
 
 Security fixes (GHSA-27fm-35wq-fh98, reported by @cobairdrop; GHSA-xqg9-vcqw-2wg8, reported by @yunan90), in this

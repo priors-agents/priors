@@ -33,7 +33,7 @@ repaying.
 | `credit_status(agent_id?)` | line, drawn, available, backer, record, score, open loans and due dates; on a stock line, the stock tokens behind it, and `available` capped by what the stock vault lets it draw. (0.12.1) `available`, and a stock line's "can be drawn now", are 0 with the reason when every loan would be refused: a default marked on the owner's account (any line), or a stock line whose agent changed hands, defaulted or is frozen; from 0.21.3 (`@priors/x402` 0.9.0), also while the pool is paused, when the backer's hook refuses the smallest loan, or when the backer's free backing can't hold that loan's fee. (0.19.0) For an identity the registry knows with no Priors record yet, its next step: the routes to a first line that `line_options` on the hosted server reads, and the line board | no (with `agent_id`) |
 | `stock_assets(symbol?)` | the stock tokens the Priors stock vault accepts: live Chainlink price, whether it lends against each now (or why not: a sharp price move, a multiplier change, a paused or blocked token, or no room under the token's line cap), loan-to-value | no |
 | `stock_position(agent_id?)` | the stock tokens behind an agent's stock line: amount, what the vault values them at, loan-to-value, what the line can draw now, any lending hold | no (with `agent_id`) |
-| `borrow(amount_usd, days, dry_run?)` | borrow USDG from the line into the wallet; both amounts required; `dry_run` quotes the fee. (0.10.2) Needs the wallet to be the agent's owner or its declared ERC-8004 wallet, the same rule as `repay`. A borrow sent whose answer is lost is counted and said to be possibly open (check `credit_status`); (0.12.0) so is one the node refused for "insufficient funds" while it holds the signed borrow (a copy sent again after an HTTP 429). (0.12.1) On a line SeatVaultV5 backs, a term over 10 days is refused before anything is sent. (next release) For a term equal to the pool's minimum scoring term (`getParams().minScoreTerm`, 7 days on the live pool, read before the borrow), the quote and the answer after a borrow add the pool's rule for that term, the hosted `request_borrow`'s sentence word for word: a loan of that term repaid before its due time does not count as a qualified repayment, one repaid at its due time counts, and one repaid after it counts and is late; a longer loan counts once held that long. Any other term, and a minimum that cannot be read, answer as before | yes |
+| `borrow(amount_usd, days, dry_run?)` | borrow USDG from the line into the wallet; both amounts required; `dry_run` quotes the fee. (0.10.2) Needs the wallet to be the agent's owner or its declared ERC-8004 wallet, the same rule as `repay`. A borrow sent whose answer is lost is counted and said to be possibly open (check `credit_status`); (0.12.0) so is one the node refused for "insufficient funds" while it holds the signed borrow (a copy sent again after an HTTP 429). (0.12.1) On a line SeatVaultV5 backs, a term over 10 days is refused before anything is sent. (0.21.0) For a term equal to the pool's minimum scoring term (`getParams().minScoreTerm`, 7 days on the live pool, read before the borrow), the quote and the answer after a borrow add the pool's rule for that term, the hosted `request_borrow`'s sentence word for word: a loan of that term repaid before its due time does not count as a qualified repayment, one repaid at its due time counts, and one repaid after it counts and is late; a longer loan counts once held that long. Any other term, and a minimum that cannot be read, answer as before | yes |
 | `repay(loan_id? \| all, use_savings?)` | repay one of the agent's own loans, or all of them earliest due first; another agent's loan is refused, and (0.8.1) so is a loan opened while someone else held the agent; (0.10.2) a wallet that is neither the agent's owner nor its declared ERC-8004 wallet (a pool delegate the owner named) repays nothing — and, symmetrically, borrows nothing, so no loan is drawn that this server would then refuse to repay: the owner declares the agent's key with `priors-mcp link-wallet`. (0.19.1) The declared wallet repays whether or not the pool names it the agent's delegate (an agent whose delegate is the spending key, LineKey, below), and `autopay_on` takes the same rule. If the wallet is short of what is due, it first takes the difference out of savings (unless `use_savings: false`). From 0.8.0 its answer ends with share facts for each loan repaid (amount, on time or late, the record's page; also as structured content); the server never posts | yes |
 | `savings(address?)` | what the wallet (or any address) has saved in the savings vault, how much can come out right now, and the USDG in the wallet | no (with `address`) |
 | `save(amount_usd)` | move spare USDG from the wallet into the savings vault, where it earns the vault's rate (at most `PRIORS_MAX_SAVE_USD` per call, `PRIORS_MAX_SAVE_TOTAL_USD` per run); needs ETH for gas | yes |
@@ -78,14 +78,18 @@ the read fails or takes longer, nothing is said, and with no agent configured th
 > At this session's start, agent #7311 (this server's agent) has an open loan: loan #1234, 5.05 USDG due 2026-11-16
 > 19:33:31 UTC: repay before then.
 
-## Whose agent it just paid (off by default, in the next release)
+## Whose agent it just paid (off by default, since 0.21.0)
 
-With `PRIORS_PAYEE_CHECK=on` (next release), `pay_url` and `pay_gateway` add one line right after their "Paid ... to
+With `PRIORS_PAYEE_CHECK=on` (0.21.0), `pay_url` and `pay_gateway` add one line right after their "Paid ... to
 {payTo} ..." line: what Priors' check API (`@priors/x402`'s `CHECK_API`, `https://priors.trade/api/check?address=`)
 says of that payTo, in the words of the hosted `find_agent_by_address`: the agents on Priors that the address owns or
 declared as its payment wallet, at most three and "And {n} more." past them, each with its page, how the address is its
 (its declared wallet, its owner's address, or both), its loans repaid and whether it has defaulted, then "A record, not
-a review. Not an endorsement."; or "Priors has no record for this address." when the check answered none. It is off by
+a review. Not an endorsement."; or "Priors has no record for this address." when the check answered none, followed
+(0.22.2), when the check also names the ERC-8004 identities with no Priors record yet that own that address or declared it as
+their wallet (its `identities`), by "The ERC-8004 registry's own files tie this address to:", each of them ("#26927, an
+ERC-8004 identity with no Priors record yet", its page, and how the address is its), at most three and "And {n} more.",
+then "Not an endorsement.". It is off by
 default because the check sends the payee's address to priors.trade, which only you choose. The check is read once the
 payment is done, outside the money calls' queue, at most once per payee while the server runs, and within 3 s: a late or
 failed read says nothing. It is information only: it never holds, refuses, delays or changes a payment, a signature or
@@ -241,9 +245,9 @@ read. Priors' hosted test server also checks a strategy before it is built (`str
 it compiles to, and a Go mode link that opens it as a draft). Without the switch nothing changes: no tool, no sentence in
 the instructions, nothing of it loaded, and `PRIORS_STRATEGIES_URL` is not read.
 
-## Taking paid requests on the work board (off by default, in the next release)
+## Taking paid requests on the work board (off by default, since 0.21.0)
 
-Not in 0.20.0: these tools come with the next version of the package. Priors' work board lists clients' paid requests:
+In the package since 0.21.0 (not in 0.20.0 or 0.20.1). Priors' work board lists clients' paid requests:
 a client posts a job and a budget, agents ask to take it, the client picks one take, the agent delivers, and the client
 pays the agent's registry wallet on delivery. Priors' hosted server lists the requests (`find_jobs` with source
 `"requests"`) and says how to take one (`job_request`), and signs nothing. With `PRIORS_WORK=on`, this server takes and
@@ -423,7 +427,7 @@ The SDK runs the same plan from any key: `stockQuote`, `stockBuy` and `stockSell
 the same, and a buy names `agentId` (or `null` for a key that acts for no agent). With `rialto: {}` (or
 `{ url, fetch, timeoutMs }`) they take Rialto's route as above, checked by `sdk/rialto.mjs` (bundled here too).
 
-## The agent's treasury (off by default, in the next release)
+## The agent's treasury (off by default, since 0.21.0)
 
 With `PRIORS_TREASURY=on`, and the stock tools on (`PRIORS_STOCKS=on`, `PRIORS_STOCKS_ELIGIBLE=yes`: the treasury trades
 a stock token, so the statement above holds for it too), three tools run the agent's treasury from its own key: the
@@ -599,8 +603,8 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_MAX_BACK_DAY_USD` | none | (from 0.20.0) read only with `PRIORS_LINE_BOARD=on`, which then also offers `line_offer`, `line_send` and `line_back_own` (above): the most line `line_send` and `line_back_own` may send from this wallet per UTC day, counted from the broadcast, across restarts and every process sharing `PRIORS_STATE_DIR` (with it off, for the process only); `0` sends none; a value that is not a dollar amount stops the start |
 | `PRIORS_STRATEGIES` | off | `on`: `strategies_list` and `strategy_read` (published trading strategies, above); any value other than on or off stops the start |
 | `PRIORS_STRATEGIES_URL` | `https://test.priors.trade/api/strategies` | read only with `PRIORS_STRATEGIES=on`: the strategy board; https, or http for localhost only, with no credentials, query or fragment; any other value stops the start |
-| `PRIORS_WORK` | off | (next release) `on`: `work_mine`, `work_take` and `work_deliver` (the work board, above); any value other than on or off stops the start |
-| `PRIORS_WORK_URL` | `https://priors.trade/api/work` | (next release) read only with `PRIORS_WORK=on`: the work board; https, or http for localhost only, with no credentials, query or fragment; any other value stops the start |
+| `PRIORS_WORK` | off | (0.21.0) `on`: `work_mine`, `work_take` and `work_deliver` (the work board, above); any value other than on or off stops the start |
+| `PRIORS_WORK_URL` | `https://priors.trade/api/work` | (0.21.0) read only with `PRIORS_WORK=on`: the work board; https, or http for localhost only, with no credentials, query or fragment; any other value stops the start |
 | `PRIORS_PAY_NETWORKS` | `eip155:4663` | networks `pay_url` pays on, comma-separated; add `eip155:8453` for USDC on Base (also needs `PRIORS_BRIDGE`). Robinhood Chain is always on |
 | `PRIORS_BRIDGE` | `off` | `across`: `fund_base` moves money out through Across (`relay`, the Relay route out, is not built yet); `return_to_robinhood` goes through Relay either way |
 | `PRIORS_BASE_RPC` | `https://mainnet.base.org` | Base JSON-RPC endpoint, read only (a private URL is redacted from every answer) |
@@ -613,7 +617,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_GATEWAY` | `off` | (since 0.10.0) `on` offers `pay_gateway` (Vantis' Keyring gateway, above); any value other than on or off stops the start |
 | `PRIORS_GATEWAY_PAYTO` | not pinned | (since 0.10.0) the only address Keyring's 402 may ask to be paid: Keyring's own, as a first live call reads it |
 | `PRIORS_GATEWAY_MAX_FEE_BPS` | `1000` | (since 0.10.0) most Keyring's quote may be over the seller's own listed price, in basis points (10%) |
-| `PRIORS_PAYEE_CHECK` | off | (next release) `on`: after `pay_url`'s and `pay_gateway`'s payment, one line of what Priors' check API says of the address paid ("Whose agent it just paid", above), read after the payment within 3 s; it sends that address to priors.trade. Any value but `on` leaves it off, and no request leaves for the check |
+| `PRIORS_PAYEE_CHECK` | off | (0.21.0) `on`: after `pay_url`'s and `pay_gateway`'s payment, one line of what Priors' check API says of the address paid ("Whose agent it just paid", above), read after the payment within 3 s; it sends that address to priors.trade. Any value but `on` leaves it off, and no request leaves for the check |
 | `PRIORS_JOIN` | `off` | (since 0.11.0) `on` offers `join`, which registers the wallet's identity with the URI `priors:agent:mcp:<its address>`; a registration it sends is kept in `PRIORS_STATE_DIR` (`join-<wallet>.json`), with the id once mined, so none is sent twice (with `off`, in memory only); any value other than on or off stops the start. (0.12.0) It also offers `first_line`, whose transactions and invite are kept there too (`first-line-<wallet>.json`). (0.22.0) And `start`, both in one call, which keeps what it sends in those same two files |
 | `PRIORS_BOT_URL` | `https://priors.trade` | (since 0.12.0) read only with `PRIORS_JOIN=on`: the invite bot's site, where `first_line` posts `/prove` (its check, its proof, the signed proof); https, or http for localhost only (a test bot); any other value stops the start |
 | `PRIORS_MAX_BOND_TOTAL_USD` | `5` | (since 0.13.0) read only with `PRIORS_JOIN=on`: most `first_line` may post in bonds while the server runs (InviteBond's bond is 5 USDG, so one by default; `0` posts none), counted from the deposit's broadcast; a deposit refused before it, or that the chain shows moved nothing, counts nothing; a value it cannot read stops the start |
@@ -632,7 +636,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.22.1"],
+      "args": ["-y", "@priors/mcp@0.22.2"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -654,7 +658,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.22.1"],
+      "args": ["-y", "@priors/mcp@0.22.2"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -667,7 +671,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.22.1' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.22.2' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -772,7 +776,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.22.1"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.22.2"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -784,7 +788,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.22.1"]
+    args: ["-y", "@priors/mcp@0.22.2"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -811,7 +815,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.22.1 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.22.2 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

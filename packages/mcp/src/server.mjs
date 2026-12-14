@@ -229,6 +229,9 @@ import { termCountsSentence } from "./term-counts.mjs";
 // repository's sdk/payee-lookup.mjs, the hosted find_agent_by_address's words (scripts/test-payee-lookup-package.mjs fails
 // on any drift); and the payees this process asked the check about, each at most once a process
 import { payeeReading, payeeLine } from "./payee-lookup.mjs";
+// [check-identities] the identities with no record the check ties the payTo to (growth loop batch 28's DW)
+import { identitiesReading } from "./payee-lookup.mjs";
+// [/check-identities]
 const PAYEES_ASKED = new Set();
 // [/payee-lookup]
 
@@ -1943,7 +1946,8 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     PAYEES_ASKED.add(a);
     try {
       const j = await withinTime(fetchImpl(`${X.CHECK_API}?address=${a}`, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(PAYEE_CHECK_MS) }).then((r) => (r.ok ? r.json() : null)), PAYEE_CHECK_MS);
-      return payeeLine(a, payeeReading(j && Array.isArray(j.agents) ? j.agents : null));
+      // [check-identities] with the check's `identities` when it gives them (no agent with a record found): their words too
+      return payeeLine(a, payeeReading(j && Array.isArray(j.agents) ? j.agents : null), identitiesReading(j && j.identities));
     } catch (_) { return ""; }
   }
   /** `fn` (pay_url's or pay_gateway's handler, in serial()) with the payee line after its answer's first line, the "Paid

@@ -10,6 +10,12 @@
 //     check could not be read, never "no record".
 //   - Under any list of agents: "A record, not a review. Not an endorsement."
 // No word on the agent, its owner or the payee beyond those facts; no score, no amount, no $PRIORS figure.
+// The ERC-8004 identities with no Priors record that own or declared the address (growth loop batch 28's DW: the check's
+// `identities`, which the data Worker gives only for an address no agent with a record owns or declared, where its
+// CHECK_IDENTITIES serves the host): read by the same rule, under "Priors has no record for this address.": "The ERC-8004
+// registry's own files tie this address to:", each identity ("#26927, an ERC-8004 identity with no Priors record yet (its
+// page): the address is its declared wallet."), "And {n} more." past three, then "Not an endorsement.". It says whom the
+// registry's own files tie the address to, never whether to pay it.
 // One source for both servers: the hosted find_agent_by_address imports this file (mcp-worker/tools.mjs, PAYEE_LOOKUP), and
 // @priors/mcp's payee line after pay_url's and pay_gateway's payment (PRIORS_PAYEE_CHECK) imports
 // packages/mcp/src/payee-lookup.mjs, a byte-for-byte copy (scripts/test-payee-lookup-package.mjs fails on any drift).
@@ -56,9 +62,40 @@ export function agentFacts(x) {
 /** "And {n} more." past the agents named, or "". */
 export const moreWords = (n) => (n > 0 ? `And ${n} more.` : "");
 
-/** @priors/mcp's one line after a payment to `payTo` (PRIORS_PAYEE_CHECK): "" when the check was not read. */
-export function payeeLine(payTo, reading) {
+// [check-identities] the identities with no record behind an address (growth loop batch 28's DW)
+export const IDENTITIES_LEAD = "The ERC-8004 registry's own files tie this address to:";
+export const IDENTITIES_NOTE = "Not an endorsement.";
+/**
+ * The check's `identities` field as these words read it: { identities: [{ agentId, how, name, matchedAs }] (at most
+ * SHOWN, each once), more (those past them, the field's own `more` counted in) }, or null when there is no field, none
+ * in it, or one it has no words for (a matchedAs other than "owner" and "declared wallet", an id not a whole number).
+ * `name` is the check's, as it came (a caller fences it).
+ */
+export function identitiesReading(field) {
+  if (!field || typeof field !== "object" || !Array.isArray(field.identities)) return null;
+  if (field.identities.some((x) => !x || !Number.isSafeInteger(x.agentId) || x.agentId < 0 || !howOf(x.matchedAs))) return null;
+  const seen = new Set(), found = [];
+  for (const x of field.identities) {
+    if (seen.has(x.agentId)) continue;
+    seen.add(x.agentId);
+    found.push({ agentId: x.agentId, how: howOf(x.matchedAs), name: x.name == null ? null : String(x.name), matchedAs: x.matchedAs.map(String) });
+  }
+  if (!found.length) return null;
+  const more = Number.isSafeInteger(field.more) && field.more > 0 ? field.more : 0;
+  return { identities: found.slice(0, SHOWN), more: found.length - Math.min(SHOWN, found.length) + more };
+}
+/** One identity: "#26927, an ERC-8004 identity with no Priors record yet (its page): the address is its declared wallet." */
+export function identityFacts(x) {
+  return `#${x.agentId}, an ERC-8004 identity with no Priors record yet (${agentPage(x.agentId)}): the address is ${HOW[x.how]}.`;
+}
+/** The identities' words, in order (none without a reading): the lead, each identity, "And {n} more.", the note. */
+export const identitiesWords = (ids) => (ids ? [IDENTITIES_LEAD, ...ids.identities.map(identityFacts), moreWords(ids.more), IDENTITIES_NOTE].filter(Boolean) : []);
+// [/check-identities]
+
+/** @priors/mcp's one line after a payment to `payTo` (PRIORS_PAYEE_CHECK): "" when the check was not read. With `ids`
+ *  (identitiesReading's) and no agent found, the identities' words after "Priors has no record for this address.". */
+export function payeeLine(payTo, reading, ids = null) {
   if (!reading) return "";
-  if (reading.none) return `Priors' check of ${payTo}: ${NO_RECORD}`;
+  if (reading.none) return [`Priors' check of ${payTo}: ${NO_RECORD}`, ...identitiesWords(ids)].join(" ");
   return [`Priors' check of ${payTo}:`, ...reading.agents.map(agentFacts), moreWords(reading.more), NOT_ENDORSED].filter(Boolean).join(" ");
 }
