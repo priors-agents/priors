@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.2 (2026-12-14)
+
+Security fixes from the private reports of 2026-12-12 by @Miielp1 (GHSA-vrgp-g65h-3653, filed twice:
+GHSA-vph6-fqpj-xxm3) and @kabla1696-ctrl (GHSA-pqx2-xvrv-vfwp), and of 2026-12-14 by @roicha890 (GHSA-vqrh-64h6-63x6);
+0.2.0 to 0.3.1 are affected by both:
+
+- **Auto-borrow's `perDay` holds across the agents in `agents`, from any provider object.** The provider's own count of
+  what it borrowed today was the only count across agents, and a second provider object of the wallet starts it at 0,
+  as a restart does, while the pool's day held each agent's own loans only. So two provider objects of one wallet in
+  one process, each borrowing for another listed agent, borrowed `perDay` each (5 + 5 against a `perDay` of 5), with
+  no restart: the residual 0.2.5's README stated for a restart, reached without one. Before a borrow under `autoBorrow`
+  (auto-borrow's, and `borrow_from_priors`'s while `autoBorrow` is set), the pool's loans since 00:00 UTC of every
+  agent in `agents` now count, with this process's own borrows for any of them that the chain has not mined yet, so
+  neither a restart nor another provider object starts the day again across the agents. A borrow another process
+  sent, or this one before a restart, and not mined yet is still not seen. The README says what the day counts.
+- **The Autopay check counts what the owner plan pulls from the wallet.** AutoRepay pulls a loan from its owner under
+  the owner plan through the same USDG approval the wallet plans pull through, and the check counted the wallet plans
+  only: a wallet that is one listed agent's declared wallet and another's owner, with that owner plan on, auto-borrowed
+  for the first on an approval its owner plan already needed (6 USDG approved, 5.05 pulled for the owned agent's loan,
+  and a new loan of 5.01 sent). The check now also counts a listed agent's loan this wallet owns when its owner plan
+  pulls it (on, the loan marked in the plan's epoch or before, its due within the plan's limit, before its close), as
+  `@priors/x402` 0.9.0's `autopayReserve` does. List an agent you own with an owner plan in `agents` for it to count.
+
 ## 0.3.1 (2026-12-03)
 
 Security fix from the private report of 2026-12-03 by @animus3d (GHSA-cfm7-32fv-f286; 0.2.5 to 0.3.0 are affected):

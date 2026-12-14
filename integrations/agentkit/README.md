@@ -45,22 +45,24 @@ With it, `pay_x402_with_priors_credit` borrows the gap on its own when the walle
 Its limits and checks hold `borrow_from_priors` too: while `autoBorrow` is set, a borrow the model asks for is at most
 `perCall`, counts in `perDay` with the pay action's own borrows, and is sent only while Autopay covers the loan.
 There is no default host: `hosts` names each one, exactly (here `models.example` stands for the model API you choose).
-`agents` lists every agent whose loans this wallet's Autopay repays: AutoRepay pays each agent's plan on a wallet from
-that wallet's one USDG approval, so the Autopay check below counts the open loans of every listed agent whose plan the
-wallet holds, and auto-borrow borrows only for a listed agent. Without `agents` it borrows nothing: an `autoBorrow`
+`agents` lists every agent whose loans this wallet's Autopay repays, the agents it is the declared wallet of and those
+it owns with an owner plan on: AutoRepay pays each agent's plan on a wallet, and the owner plan of an agent the wallet
+owns, from that wallet's one USDG approval, so the Autopay check below counts the open loans of every listed agent that
+a plan of the wallet pulls from it, and auto-borrow borrows only for a listed agent. Without `agents` it borrows nothing: an `autoBorrow`
 written before `agents` existed borrows nothing until it lists its agent. The limits are `perCall` USDG a call and `perDay` USDG a UTC day (each read
 exactly, at most 6 decimals), for 14 days whatever term the model names (or the pool's maximum term, and 10 days on a
-SeatVaultV5 line, below). Before each borrow under `autoBorrow`, the day counts what the pool lent the agent since
-00:00 UTC, every loan of the agent whoever took it, plus this process's own borrows under `autoBorrow` that the pool
-does not show yet (sent, and not yet seen mined or reverted, from any provider object of the wallet), so a restart does
-not start the day again (0.2.5) and a borrow whose answer was lost still counts until the chain shows it; if those
-loans cannot be read, nothing is borrowed. The provider also keeps its own count of what it borrowed today, held to
-`perDay` apart. A borrow another process sent (or this one before a restart) that is not mined yet is not seen; one of
-this process whose sending failed, or whose receipt cannot be read, counts the day it was sent and the next; and after
-a restart a provider that auto-borrows for several agents counts each agent's loans only. It borrows only while this wallet's Autopay
+SeatVaultV5 line, below). Before each borrow under `autoBorrow`, the day counts what the pool lent the agents in
+`agents` since 00:00 UTC, every loan of each whoever took it, plus this process's own borrows under `autoBorrow` for
+them that the pool does not show yet (sent, and not yet seen mined or reverted, from any provider object of the
+wallet), so neither a restart (0.2.5) nor another provider object of the wallet (0.3.2) starts the day again, across the
+agents, and a borrow whose answer was lost still counts until the chain shows it; if those loans cannot be read,
+nothing is borrowed. The provider also keeps its own count of what it borrowed today, held to `perDay` apart. A borrow
+another process sent (or this one before a restart) that is not mined yet is not seen; one of this process whose
+sending failed, or whose receipt cannot be read, counts the day it was sent and the next. It borrows only while this wallet's Autopay
 (AutoRepay v2) covers the new loan: the wallet is the agent's
 declared wallet, the plan is on under the agent's current owner, not held or paused, its limit per loan and its USDG
-approval cover the loan's due, with the open loans of every agent in `agents` whose plan the wallet holds. Otherwise
+approval cover the loan's due, with the open loans of the agents in `agents` that its plans pull from it (each one's
+wallet plan, and, for an agent the wallet owns, its owner plan's marked loans, since 0.3.2). Otherwise
 nothing is borrowed or paid, and the answer says to turn Autopay on. The
 wallet must be a key of the agent's own, not its owner's address: AutoRepay repays an agent whose declared wallet is its
 owner (what registering it leaves) under the owner's plan only, so auto-borrow refuses that wallet. Autopay

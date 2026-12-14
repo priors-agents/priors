@@ -34,6 +34,8 @@ export const REGISTRY_ABI = parseAbi([
 
 export const AUTOREPAY_ABI = parseAbi([
   "function planOf(address wallet, uint256 agentId) view returns (uint32 cap, address owner, bool on, bool useSavings, bool late, uint32 epoch)",
+  "function ownerPlanOf(address owner, uint256 agentId) view returns (uint32 cap, bool on, bool useSavings, bool late, uint32 epoch)",
+  "function coveredIn(uint256 loanId) view returns (uint32)",
   "function epochOf(uint256 agentId) view returns (uint32 epoch, bool stale)",
   "function held(address who) view returns (bool)",
   "function pausedUntil() view returns (uint64)",

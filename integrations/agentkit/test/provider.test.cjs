@@ -878,6 +878,121 @@ test("GHSA-v2qx: auto-borrow needs autoBorrow.agents, and borrows only for an ag
   }
 });
 
+// ---- the private reports of 2026-12-12 (GHSA-vrgp-g65h-3653 and GHSA-vph6-fqpj-xxm3, one report filed twice, and
+// GHSA-pqx2-xvrv-vfwp): perDay across the listed agents, from a second provider object of the wallet ----
+// The provider's own count (borrowedToday) was the only count across agents, and a second provider object starts it at
+// 0, as a restart does; the pool's day (dayRoom) read the borrowing agent's loans alone. So two objects of one wallet,
+// each borrowing for another listed agent, both passed perDay (5 + 5 against 5) with no restart: RT-15's residual
+// (after a restart, each agent's own loans only; GHSA-v2qx described its perDay arm), reached without one. The pool's
+// day now counts the loans of every agent in autoBorrow.agents, and this process's unmined borrows for any of them.
+/** A wallet of its own (the record of unmined borrows is per wallet for the process), declared wallet of every agent,
+ *  Autopay covering, on a pool that records each borrow on the agent it was for; `seed`: loans already on the pool,
+ *  taken outside this process. */
+function agentsPool(seed = []) {
+  const account = privateKeyToAccount(generatePrivateKey());
+  const loans = seed.map((l) => ({ fee: 11666n, owner: AGENT_OWNER, status: 1, ...l }));
+  const w = wallet(covered({ getAgentWallet: account.address }), { account });
+  const read = w.readContract;
+  w.readContract = async (q) => {
+    if (q.functionName === "loansOf") return loans.flatMap((l, i) => (l.agentId === BigInt(q.args[0]) ? [BigInt(i + 1)] : []));
+    if (q.functionName === "getLoan") return loans[Number(q.args[0]) - 1];
+    return read(q);
+  };
+  const wait = w.waitForTransactionReceipt;
+  w.waitForTransactionReceipt = async (h) => {
+    const { args } = decodeFunctionData({ abi: POOL_ABI, data: w.sent[Number(BigInt(h)) - 1].data });
+    loans.push({ agentId: args[0], principal: args[1], fee: 11666n, owner: AGENT_OWNER, issuedAt: BigInt(Math.floor(Date.now() / 1000)), status: 1 });
+    return wait(h);
+  };
+  return w;
+}
+
+test("GHSA-vrgp, GHSA-pqx2: auto-borrow's day holds across the agents in autoBorrow.agents from a second provider object of the wallet, with no restart: the pool's loans of the day of every listed agent count, for both money actions", async () => {
+  paid.length = 0;
+  const FIVE = { autoBorrow: { perCall: "5", perDay: "5", hosts: ["models.example"], agents: [437, 438] } };
+  const w = agentsPool();
+  const first = priorsActionProvider(ask402("20000"), FIVE);
+  assert.match(await first.borrow(w, { agentId: 437, amount: "5", days: 7 }), /Borrowed 5 USDG from agent #437/);
+  // one object: its own count holds the day across its agents
+  assert.match(await first.borrow(w, { agentId: 438, amount: "5", days: 7 }), /limit of 5 USDG a day has 0 left, after what this process borrowed today/);
+  // a second object of the wallet, the same process, the other agent: the pool's day of both agents counts
+  const held = await priorsActionProvider(ask402("20000"), FIVE).borrow(w, { agentId: 438, amount: "5", days: 7 });
+  assert.match(held, /limit of 5 USDG a day has 0 left: the pool lent agents #437 and #438 5 USDG since 00:00 UTC.*Nothing was borrowed/s, held);
+  const pay = await priorsActionProvider(ask402("20000"), FIVE).payX402WithCredit(w, { url: `${CHAT}?vrgp=1`, agentId: 438, maxPrice: "0.02" });
+  assert.match(pay, /the pool lent agents #437 and #438 5 USDG since 00:00 UTC.*Nothing was borrowed or paid/s, pay);
+  assert.deepEqual([w.sent.length, paid.length], [1, 0], "one loan of 5 against the day's 5, nothing paid");
+});
+
+test("GHSA-vrgp, GHSA-pqx2: after a restart too, another listed agent's loans of the day count; an earlier day's and an unlisted agent's do not; this process's unmined borrow for another listed agent counts", async () => {
+  const now = BigInt(Math.floor(Date.now() / 1000));
+  const midnight = BigInt(Date.parse(`${new Date().toISOString().slice(0, 10)}T00:00:00Z`) / 1000);
+  const TEN = { autoBorrow: { perCall: "6", perDay: "10", hosts: ["models.example"], agents: [437, 438] } };
+  // 10 lent #437 today before this process started (GHSA-v2qx's perDay arm): nothing more for #438
+  const full = agentsPool([{ agentId: 437n, principal: 6000000n, issuedAt: now - 600n }, { agentId: 437n, principal: 4000000n, issuedAt: now - 60n }]);
+  const out = await priorsActionProvider(undefined, TEN).borrow(full, { agentId: 438, amount: "5", days: 7 });
+  assert.match(out, /limit of 10 USDG a day has 0 left: the pool lent agents #437 and #438 10 USDG since 00:00 UTC/, out);
+  assert.deepEqual(full.sent, []);
+  // #437's loan of an earlier day and #439's of today (#439 not listed) do not count
+  const other = agentsPool([{ agentId: 437n, principal: 10000000n, issuedAt: midnight - 1n }, { agentId: 439n, principal: 10000000n, issuedAt: now - 60n }]);
+  assert.match(await priorsActionProvider(undefined, TEN).borrow(other, { agentId: 438, amount: "6", days: 7 }), /Borrowed 6 USDG from agent #438/);
+  // this process's borrow for #437, sent, its receipt lost and not mined: it counts in #438's day, from another object
+  const lost = agentsPool();
+  lost.getPublicClient = () => ({ getTransactionReceipt: async () => { throw new Error("not found"); } });
+  lost.waitForTransactionReceipt = async () => { throw new Error("Timed out while waiting for transaction"); };
+  assert.match(await priorsActionProvider(undefined, TEN).borrow(lost, { agentId: 437, amount: "5", days: 7 }), /may have opened a loan/);
+  const unseen = await priorsActionProvider(undefined, TEN).borrow(lost, { agentId: 438, amount: "6", days: 7 });
+  assert.match(unseen, /has 5 left: the pool lent agents #437 and #438 0 USDG since 00:00 UTC, and 5 USDG more of this process's own borrows is not mined yet/, unseen);
+  assert.equal(lost.sent.length, 1);
+});
+
+// ---- the private report of 2026-12-14 (GHSA-vqrh-64h6-63x6): the Autopay check and the owner plan's pull ----
+// AutoRepayV2 pulls a loan from its owner under the owner plan (_ownerPart) through the same USDG approval the wallet
+// plans of the agents this wallet is declared for pull through. The check counted the wallet plans only, so a wallet
+// that is one listed agent's declared wallet and another's owner, with that owner plan on, auto-borrowed past what the
+// approval can repay. It now also counts a listed agent's loan the owner plan pulls from this wallet, on
+// @priors/x402 0.9.0's terms (ownerPull, GHSA-4w3w).
+test("GHSA-vqrh: the Autopay check counts the loans this wallet's owner plan pulls from it (a listed agent it owns, the loan marked) against its one approval; what that plan does not pull counts nothing", async () => {
+  paid.length = 0;
+  const now = BigInt(Math.floor(Date.now() / 1000));
+  // #438's open loan, due 5.05, owned by this wallet, issued two days ago (outside today's perDay)
+  const loan = { agentId: 438n, sponsorId: 8646n, principal: 5000000n, fee: 50000n, status: 1, owner: ME, issuedAt: now - 2n * 86400n, dueAt: now + 5n * 86400n, defaultableAt: now + 8n * 86400n };
+  // this wallet: #437's declared wallet (its wallet plan on) and #438's owner (no wallet plan for #438: AutoRepay pays an
+  // owner's own address under the owner plan only), its owner plan for #438 on (limit 25, epoch 3), the loan marked in
+  // epoch 3; its approval to AutoRepay 6 USDG
+  const ownerPlanned = (o = {}) => covered({
+    allowance: 6000000n,
+    planOf: (_w, id) => [25000000, AGENT_OWNER, BigInt(id) === 437n, false, false, 3],
+    ownerPlanOf: (_o, id) => [25000000, BigInt(id) === 438n, false, false, 3],
+    coveredIn: () => 3,
+    loansOf: (id) => (BigInt(id) === 438n ? [70002n] : []),
+    getLoan: () => loan,
+    ...o,
+  });
+  const w = wallet(ownerPlanned());
+  const pay = await priorsActionProvider(ask402("5000000"), AUTO2).payX402WithCredit(w, { url: CHAT, agentId: 437, maxPrice: "5" });
+  assert.match(pay, /Autopay may pull 6 USDG from this wallet, and its open loans already need 5\.05 USDG.*Nothing was borrowed or paid/s, pay);
+  const held = await priorsActionProvider(undefined, AUTO2).borrow(w, { agentId: 437, amount: "5", days: 7 });
+  assert.match(held, /open loans already need 5\.05 USDG/, held);
+  assert.deepEqual([w.sent, paid], [[], []]);
+  // a loan the owner plan does not pull from this wallet counts nothing, as AutoRepayV2._ownerPart reads it
+  for (const [why, o] of [
+    ["the owner plan off", { ownerPlanOf: () => [25000000, false, false, false, 3] }],
+    ["the loan not marked", { coveredIn: () => 0 }],
+    ["the loan marked after the plan's epoch", { coveredIn: () => 4 }],
+    ["its due above the plan's limit", { ownerPlanOf: () => [5000000, true, false, false, 3] }],
+    ["another address owns the loan", { getLoan: () => ({ ...loan, owner: AGENT_OWNER }) }],
+    ["past the plan's close (its due date)", { getLoan: () => ({ ...loan, dueAt: now - 60n }) }],
+  ]) {
+    const x = wallet(ownerPlanned(o));
+    const out = await priorsActionProvider(undefined, AUTO2).borrow(x, { agentId: 437, amount: "5", days: 7 });
+    assert.equal(x.sent.length, 1, `borrowed (${why}): ${out}`);
+  }
+  // a late plan closes at the loan's default date: still pulled after its due date
+  const late = wallet(ownerPlanned({ ownerPlanOf: () => [25000000, true, false, true, 3], getLoan: () => ({ ...loan, dueAt: now - 60n }) }));
+  assert.match(await priorsActionProvider(undefined, AUTO2).borrow(late, { agentId: 437, amount: "5", days: 7 }), /open loans already need 5\.05 USDG/);
+  assert.deepEqual(late.sent, []);
+});
+
 test("GHSA-hh99: the provider's own fetch checks the address again when it connects: a name that resolves public to the check and private when connecting is refused, and no connection is made", async () => {
   const net = require("node:net");
   const dns = require("node:dns");

@@ -56,13 +56,14 @@ const utcDay = () => new Date().toISOString().slice(0, 10);
  * Auto-borrow, set by the owner in code (never by the model): pay_x402_with_priors_credit borrows the gap on its own,
  * up to `perCall` USDG a call and `perDay` USDG a UTC day (each read exactly, at most 6 decimals), for the `hosts` listed
  * only (exact host names), for 14 days whatever term the model names, and only while this wallet's Autopay (AutoRepay
- * v2) covers the new loan. The model's maxBorrow can only lower the amount. The day counts what the pool lent the agent
- * since 00:00 UTC, every loan of the agent whoever took it, as well as this process's own auto-borrows, so a restart
- * does not start the day again (GHSA-j679). While it is set, the same limits and Autopay check hold borrow_from_priors,
+ * v2) covers the new loan. The model's maxBorrow can only lower the amount. The day counts what the pool lent the agents
+ * in `agents` since 00:00 UTC, every loan of each whoever took it, as well as this process's own auto-borrows, so a
+ * restart, or another provider object of the wallet, does not start the day again (GHSA-j679, GHSA-vrgp). While it is
+ * set, the same limits and Autopay check hold borrow_from_priors,
  * on the same count. `agents` lists the ERC-8004 ids whose loans the wallet's Autopay repays: AutoRepayV2
- * pulls every agent's plan on a wallet from that wallet's one approval, so the check counts the open loans of each one
- * listed whose plan the wallet holds, and auto-borrow borrows only for a listed agent; without it, auto-borrow
- * borrows nothing.
+ * pulls every agent's plan on a wallet from that wallet's one approval, the owner plan of an agent the wallet owns too,
+ * so the check counts the open loans of each one listed that a plan of the wallet pulls from it, and auto-borrow
+ * borrows only for a listed agent; without it, auto-borrow borrows nothing.
  */
 export type AutoBorrowOptions = { perCall: string; perDay: string; hosts: string[]; agents?: number[] };
 export type PriorsOptions = { autoBorrow?: AutoBorrowOptions };
@@ -251,8 +252,8 @@ const running = new Map<string, Promise<void>>();
  * sent until its receipt shows it mined (the pool lists its loan from that block on) or reverted (it moved nothing). One
  * whose receipt was lost (Unconfirmed), or whose sending failed, stays until a receipt read shows it either way
  * (dayRoom), and at most until the day after the one it was sent in ends: every borrow sweeps every wallet's older
- * entries (sweepSentBorrows), so a wallet that borrowed once keeps none for good. dayRoom adds those of the agent to
- * what the pool lent it today. `day`: the UTC day it was sent in.
+ * entries (sweepSentBorrows), so a wallet that borrowed once keeps none for good. dayRoom adds those of the agents in
+ * autoBorrow.agents to what the pool lent them today. `day`: the UTC day it was sent in.
  */
 type SentBorrow = { agentId: bigint; amount: bigint; day: string; hash: Hex | null };
 const sentBorrows = new Map<string, SentBorrow[]>();
@@ -282,10 +283,11 @@ function sweepSentBorrows(today: string) {
 export class PriorsActionProvider extends ActionProvider<EvmWalletProvider> {
   private readonly auto: { perCall: bigint; perDay: bigint; hosts: Set<string>; agents: bigint[] | null } | null;
   // what this provider borrowed today under autoBorrow (its auto-borrows, and borrow_from_priors's), sent or
-  // about to be. Before each of them the pool's own record of the agent's loans today is read too (dayRoom), with this
-  // process's own borrows the pool does not show yet added to it (sentBorrows, kept per wallet for every provider
-  // object), so a restart, or another provider object, starts from the pool and those; another provider object of the
-  // process waits for this one's calls on the same wallet (onePerWallet).
+  // about to be. Before each of them the pool's own record of the loans today of every agent in autoBorrow.agents is
+  // read too (dayRoom), with this process's own borrows for them the pool does not show yet added to it (sentBorrows,
+  // kept per wallet for every provider object), so a restart, or another provider object, starts from the pool and
+  // those, across the agents (GHSA-vrgp); another provider object of the process waits for this one's calls on the same
+  // wallet (onePerWallet).
   private borrowedToday = { day: "", amount: 0n };
 
   /**
@@ -737,8 +739,9 @@ Inputs:
           // limit; it is given back whenever the borrow stops before it is sent, refused or a read failing, the
           // controller check's included (GHSA-q4cg, GHSA-87h5), and when it is mined and reverts (it moved nothing:
           // GHSA-mc89); a borrow whose sending began and whose answer is lost stays counted (the safe direction).
-          // Before it is sent, what the pool lent the agent today is checked against the same limit (dayRoom), so a
-          // restart, which starts this count at 0, does not start the day again (GHSA-j679)
+          // Before it is sent, what the pool lent the listed agents today is checked against the same limit (dayRoom),
+          // so a restart or another provider object, which start this count at 0, do not start the day again
+          // (GHSA-j679, GHSA-vrgp)
           let reserved: { day: string; amount: bigint } | null = null;
           let sending = false;
           if (auto) {
@@ -800,8 +803,9 @@ Inputs:
    * Auto-borrow's condition, read before the borrow is sent: this wallet is the agent's declared wallet, its Autopay
    * plan is on and set under the agent's current owner and key, not held or paused, its limit per loan is at least
    * `due`, and its USDG approval to AutoRepay covers `due` on top of the open loans it already repays: those of every
-   * agent in autoBorrow.agents whose plan on this wallet is on, each within its plan's limit. Throws a
-   * Refusal saying what to turn on otherwise.
+   * agent in autoBorrow.agents whose plan on this wallet is on, each within its plan's limit, and those of a listed
+   * agent this wallet owns that its owner plan pulls from it (GHSA-vqrh). Throws a Refusal saying what to turn on
+   * otherwise.
    *
    * @param walletProvider - The wallet provider.
    * @param agentId - The agent id.
@@ -837,16 +841,32 @@ Inputs:
     if (BigInt(cap) < due) throw no(`Autopay's limit is ${usdg(BigInt(cap))} USDG per loan`);
     // what the open loans already need from that approval: AutoRepayV2 keeps a plan per wallet and agent and
     // pulls each from the wallet's one approval, so every agent of autoBorrow.agents whose plan on this wallet is on
-    // counts, each of its active loans within its plan's limit (unlisted() has refused an agent not listed)
+    // counts, each of its active loans within its plan's limit (unlisted() has refused an agent not listed). The owner
+    // plan pulls through the same approval (_ownerPart): a listed agent's loan this wallet owns counts too when this
+    // wallet's owner plan for that agent pulls it, as AutoRepayV2 reads it (on, the loan marked in the plan's epoch or
+    // before, its due within the plan's limit, before its close; @priors/x402's ownerPull, GHSA-vqrh). Each loan once:
+    // AutoRepayV2 never pulls one loan from this wallet under both plans (its wallet plan pays no loan this wallet owns)
     let owed = 0n;
+    const now = BigInt(Math.floor(Date.now() / 1000));
     for (const other of this.auto?.agents ?? [id]) {
       const [otherCap, , otherOn] = other === id ? plan : (await read(AUTOREPAY, AUTOREPAY_ABI, "planOf", [me, other])) as typeof plan;
-      if (!otherOn) continue;
       const ids = (await walletProvider.readContract({ address: PRIORS_POOL, abi: POOL_ABI, functionName: "loansOf", args: [other] })) as readonly bigint[];
+      type OwnerPlan = readonly [number | bigint, boolean, boolean, boolean, number | bigint];
+      let ownerPlan: OwnerPlan | undefined;
       for (const loanId of ids) {
-        const l = (await walletProvider.readContract({ address: PRIORS_POOL, abi: POOL_ABI, functionName: "getLoan", args: [loanId] })) as { principal: bigint; fee: bigint; status: number };
+        const l = (await walletProvider.readContract({ address: PRIORS_POOL, abi: POOL_ABI, functionName: "getLoan", args: [loanId] })) as { principal: bigint; fee: bigint; status: number; owner: string; dueAt: bigint; defaultableAt: bigint };
+        if (Number(l.status) !== LOAN_ACTIVE) continue;
         const loanDue = BigInt(l.principal) + BigInt(l.fee);
-        if (Number(l.status) === LOAN_ACTIVE && loanDue <= BigInt(otherCap)) owed += loanDue;
+        if (otherOn && loanDue <= BigInt(otherCap)) {
+          owed += loanDue;
+          continue;
+        }
+        if (!sameAddress(l.owner, me)) continue;
+        if (!ownerPlan) ownerPlan = (await read(AUTOREPAY, AUTOREPAY_ABI, "ownerPlanOf", [me, other])) as OwnerPlan;
+        const [ownerCap, ownerOn, , ownerLate, ownerEpoch]: OwnerPlan = ownerPlan;
+        if (!ownerOn || loanDue > BigInt(ownerCap)) continue;
+        const marked = BigInt((await read(AUTOREPAY, AUTOREPAY_ABI, "coveredIn", [loanId])) as number | bigint);
+        if (marked !== 0n && BigInt(ownerEpoch) >= marked && now <= BigInt(ownerLate ? l.defaultableAt : l.dueAt)) owed += loanDue;
       }
     }
     if (BigInt(allowance) < owed + due)
@@ -854,64 +874,68 @@ Inputs:
   }
 
   /**
-   * Auto-borrow's day limit as the pool records the day (GHSA-j679): `amount` more on top of what the pool lent agent
-   * `agentId` since 00:00 UTC of `day`, and of this process's own borrows for it that the pool does not show yet
-   * (sentBorrows: sent, not seen mined or reverted; GHSA-cfm7), must stay within `perDay`. Every loan of the agent issued
-   * that day counts, whoever took it (the pool records the agent and its owner, not the key that borrowed), so a
-   * restart, or another process of this wallet, starts the day where the pool is; that can only lower auto-borrow's
-   * room. This process's own unseen borrows are read first, each by its receipt: one the chain shows mined is then on the
-   * pool, read after (one mined in between counts twice, never in neither), one shown reverted moved nothing, and one
-   * with no receipt, or whose receipt cannot be read, counts. A read of the pool that fails, or a loan whose record does
-   * not read as one, refuses (nothing is sent). The pool lists an agent's loans oldest first (CreditPoolV2 appends each
-   * in borrow), so they are read from the newest back to the first one issued before the day.
+   * Auto-borrow's day limit as the pool records the day (GHSA-j679): `amount` more on top of what the pool lent the
+   * agents in autoBorrow.agents since 00:00 UTC of `day`, and of this process's own borrows for them that the pool does
+   * not show yet (sentBorrows: sent, not seen mined or reverted; GHSA-cfm7), must stay within `perDay`. Every loan of
+   * each of those agents issued that day counts, whoever took it (the pool records the agent and its owner, not the key
+   * that borrowed), so a restart, another provider object of this wallet, or another process of it, starts the day where
+   * the pool is, across the agents (GHSA-vrgp, GHSA-pqx2); that can only lower auto-borrow's room. This process's own
+   * unseen borrows are read first, each by its receipt: one the chain shows mined is then on the pool, read after (one
+   * mined in between counts twice, never in neither), one shown reverted moved nothing, and one with no receipt, or
+   * whose receipt cannot be read, counts. A read of the pool that fails, or a loan whose record does not read as one,
+   * refuses (nothing is sent). The pool lists an agent's loans oldest first (CreditPoolV2 appends each in borrow), so
+   * they are read from the newest back to the first one issued before the day.
    *
    * SHORTCUT: what the pool shows, and this process's own borrows it does not show yet: a borrow another process sent
-   * (or this one before a restart) that the chain has not mined yet is not seen; a borrow of this process whose sending
-   * failed has no transaction to read, so it counts in the day it was sent and the next, as one still unmined does when
-   * no receipt can be read; and after a restart a provider that auto-borrows for several agents counts each agent's own
-   * loans only (its count across agents starts again). Upgrade when the provider gets a place to keep state
-   * (@priors/mcp's daily ledger under PRIORS_STATE_DIR), or on a report of any of them.
+   * (or this one before a restart) that the chain has not mined yet is not seen, and a borrow of this process whose
+   * sending failed has no transaction to read, so it counts in the day it was sent and the next, as one still unmined
+   * does when no receipt can be read. Upgrade when the provider gets a place to keep state (@priors/mcp's daily ledger
+   * under PRIORS_STATE_DIR), or on a report of either.
    *
    * @param walletProvider - The wallet provider.
-   * @param agentId - The agent id.
+   * @param agentId - The agent id (one of autoBorrow.agents: unlisted() refused any other).
    * @param amount - The borrow about to be sent, atomic USDG.
    * @param perDay - The owner's limit a UTC day, atomic USDG.
    * @param day - The UTC day the borrow counts in (YYYY-MM-DD).
    */
   private async dayRoom(walletProvider: EvmWalletProvider, agentId: number, amount: bigint, perDay: bigint, day: string) {
-    const id = BigInt(agentId);
-    const unseen = await this.unseenBorrows(walletProvider, id, day);
+    const agents = this.auto?.agents ?? [BigInt(agentId)];
+    const named = agents.length === 1 ? `agent #${agents[0]}` : `agents ${agents.slice(0, -1).map(a => `#${a}`).join(", ")} and #${agents[agents.length - 1]}`;
+    const unseen = await this.unseenBorrows(walletProvider, agents, day);
     let lent = 0n;
     try {
       const start = BigInt(Date.parse(`${day}T00:00:00Z`) / 1000);
-      const ids = (await walletProvider.readContract({ address: PRIORS_POOL, abi: POOL_ABI, functionName: "loansOf", args: [id] })) as readonly bigint[];
-      for (let i = ids.length - 1; i >= 0; i--) {
-        const l = (await walletProvider.readContract({ address: PRIORS_POOL, abi: POOL_ABI, functionName: "getLoan", args: [ids[i]] })) as { principal: bigint; issuedAt: bigint };
-        if (BigInt(l.issuedAt) < start) break;
-        lent += BigInt(l.principal);
+      for (const id of agents) {
+        const ids = (await walletProvider.readContract({ address: PRIORS_POOL, abi: POOL_ABI, functionName: "loansOf", args: [id] })) as readonly bigint[];
+        for (let i = ids.length - 1; i >= 0; i--) {
+          const l = (await walletProvider.readContract({ address: PRIORS_POOL, abi: POOL_ABI, functionName: "getLoan", args: [ids[i]] })) as { principal: bigint; issuedAt: bigint };
+          if (BigInt(l.issuedAt) < start) break;
+          lent += BigInt(l.principal);
+        }
       }
     } catch (error) {
-      throw new Refusal(`auto-borrow's day limit could not be checked: agent #${agentId}'s loans of today could not be read from the pool (${unfenced(String(error))}). Nothing was borrowed or paid.`);
+      throw new Refusal(`auto-borrow's day limit could not be checked: ${agents.length === 1 ? `${named}'s loans of today` : `the loans of today of ${named}`} could not be read from the pool (${unfenced(String(error))}). Nothing was borrowed or paid.`);
     }
     const counted = lent + unseen;
     if (counted + amount > perDay)
-      throw new Refusal(`auto-borrow's limit of ${usdg(perDay)} USDG a day has ${usdg(counted < perDay ? perDay - counted : 0n)} left: the pool lent agent #${agentId} ${usdg(lent)} USDG since 00:00 UTC${unseen > 0n ? `, and ${usdg(unseen)} USDG more of this process's own borrows is not mined yet` : ""} (every loan of the agent today counts, whoever took it, so a restart does not start the day again), less than ${usdg(amount)}. Nothing was borrowed or paid.`);
+      throw new Refusal(`auto-borrow's limit of ${usdg(perDay)} USDG a day has ${usdg(counted < perDay ? perDay - counted : 0n)} left: the pool lent ${named} ${usdg(lent)} USDG since 00:00 UTC${unseen > 0n ? `, and ${usdg(unseen)} USDG more of this process's own borrows is not mined yet` : ""} (${agents.length === 1 ? "every loan of the agent today counts, whoever took it, so a restart does not start the day again" : "every loan of each today counts, whoever took it, so a restart or another provider object does not start the day again"}), less than ${usdg(amount)}. Nothing was borrowed or paid.`);
   }
 
   /**
-   * What this process's own borrows for agent `agentId` that the pool does not show yet hold (sentBorrows, this wallet's,
-   * from every provider object), for dayRoom on `day`. Each one with a transaction is read by its receipt (the wallet
-   * provider's public client): mined or reverted, it leaves the record (the pool lists a mined one; a reverted one moved
-   * nothing). One with no receipt yet, one whose receipt cannot be read, and one whose sending failed (no transaction)
-   * count. One sent before the day before `day` leaves the record (this chain includes or refuses a transaction within
-   * seconds). Runs inside the wallet's one money call (onePerWallet), so the record changes under no other call of it.
+   * What this process's own borrows for the agents `agentIds` that the pool does not show yet hold (sentBorrows, this
+   * wallet's, from every provider object), for dayRoom on `day`. Each one with a transaction is read by its receipt (the
+   * wallet provider's public client): mined or reverted, it leaves the record (the pool lists a mined one; a reverted one
+   * moved nothing). One with no receipt yet, one whose receipt cannot be read, and one whose sending failed (no
+   * transaction) count. One sent before the day before `day` leaves the record (this chain includes or refuses a
+   * transaction within seconds). Runs inside the wallet's one money call (onePerWallet), so the record changes under no
+   * other call of it.
    *
    * @param walletProvider - The wallet provider.
-   * @param agentId - The agent id.
+   * @param agentIds - The agents whose day is checked (autoBorrow.agents).
    * @param day - The UTC day the borrow about to be sent counts in (YYYY-MM-DD).
    * @returns Atomic USDG.
    */
-  private async unseenBorrows(walletProvider: EvmWalletProvider, agentId: bigint, day: string): Promise<bigint> {
+  private async unseenBorrows(walletProvider: EvmWalletProvider, agentIds: readonly bigint[], day: string): Promise<bigint> {
     sweepSentBorrows(utcDay());
     const key = String(walletProvider.getAddress()).toLowerCase();
     const list = sentBorrows.get(key);
@@ -937,7 +961,7 @@ Inputs:
         }
       }
       keep.push(b);
-      if (b.agentId === agentId) unseen += b.amount;
+      if (agentIds.includes(b.agentId)) unseen += b.amount;
     }
     if (keep.length) sentBorrows.set(key, keep);
     else sentBorrows.delete(key);
