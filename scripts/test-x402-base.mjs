@@ -833,6 +833,7 @@ export async function runX402BaseTests({ test, fork = false }) {
   await test("MCP fund_base: the shortfall keeps back Autopay's next 24 h and signed 4663 payments; borrows only with max_borrow_usd, counted like borrow", async () => {
     const credit = fakeCredit({ usdg: 3_000_000n });
     const autopay = { status: async () => ({ declared: true, plan: { on: true, current: true, cap: 25_000_000n }, held: false, loans: [{ loanId: 1n, opens: NOW() + 3600, dueAt: NOW() + 6 * 3600, due: 1_000_000n }] }) };
+    Object.assign(autopay, { allowance: async () => 25_000_000n, planAgents: async () => [7n] }); // [autopay-reserve-b29] the approval and the plans this wallet set, which 0.22.4's reserve reads
     const rhMerchant = merchant({ accepts: ["robinhood"], amount: "50000", pending: true });
     const rh = new ChainMock(4663); rh.setBal(USDG, ME, 3_000_000n);
     const s = await baseServer({ credit, fetchImpl: rhMerchant.fetchImpl, env: { PRIORS_AGENT_ID: "7" }, deps: { autopay, provider: rh } });

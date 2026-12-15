@@ -317,8 +317,12 @@ await test("GHSA-cq9v: pay_url too: one still borrowing once its hold has ended 
 // 0.10.1: with AutoRepay's address known (bundled since 0.10.0) and no PRIORS_AGENT_ID, pay_url's Autopay reserve first
 // looks up the wallet's agent in the registry (some 470 log reads on chain 4663). 0.10.0 waited for that lookup with no
 // bound and looked again before every payment, so a wallet owning no agent ran each pay_url out of its 45 s.
+// [autopay-reserve-b29] 0.22.4: the reserve looks up no agent at all. It reads the wallet's USDG approval to AutoRepay
+// first (0 here: the wallet approved nothing, so no plan is read), then, with one, the plans this wallet set
+// (planAgents): the bound that matters is that lookup's, held by scripts/test-mcp-autopay-reserve.mjs.
 const reserveServer = (st, m, credit) => connect({ PRIORS_SAVINGS_VAULT: "off" },
-  { provider: new StallingPool(st), credit, autopay: { status: async () => { throw new Error("no status read without an agent"); } }, lookup: async () => [{ address: "93.184.216.34", family: 4 }], callBudgetMs: 4_000, holdMaxMs: HOLD }, 5_500, m.fetchImpl);
+  { provider: new StallingPool(st), credit, autopay: { allowance: async () => 0n, planAgents: async () => { throw new Error("no plan read without an approval"); }, status: async () => { throw new Error("no status read without an agent"); } }, lookup: async () => [{ address: "93.184.216.34", family: 4 }], callBudgetMs: 4_000, holdMaxMs: HOLD }, 5_500, m.fetchImpl);
+// [/autopay-reserve-b29]
 
 await test("0.10.1: pay_url with Autopay known and no PRIORS_AGENT_ID: an agent lookup that never answers keeps nothing back after its bound, and the payment is made within the call's budget", async () => {
   const st = { balance: 5_000_000n }, m = merchant({ "/a": 100_000n });
@@ -338,26 +342,38 @@ await test("0.10.1: a wallet the lookup finds owning no agent is looked up once,
   const b = await call("pay_url", { url: "https://merchant.example/b", max_price_usd: 0.1 });
   assert.ok(!a.error && /Paid 0\.10 USDG/.test(a.text), a.text.slice(0, 200));
   assert.ok(!b.error && /Paid 0\.10 USDG/.test(b.text), b.text.slice(0, 200));
-  assert.equal(lookups, 1, `the registry searched ${lookups} times for two payments`);
+  // [autopay-reserve-b29] 0.22.4: the reserve looks up no agent (0.10.1's once a session is now never)
+  assert.equal(lookups, 0, `the registry searched ${lookups} times for two payments`);
 });
 
-await test("0.10.1: once another tool finds the wallet's agent (it registered one), the reserve reads Autopay again at once, whatever an earlier no-agent answer said", async () => {
-  const st = { balance: 5_000_000n }, m = merchant({ "/a": 100_000n, "/b": 100_000n });
-  let owned = [], statusReads = 0;
+// [autopay-reserve-b29] 0.22.4: what 0.10.1 held here (the reserve reads Autopay again once another tool finds the
+// wallet's agent) has no object: the reserve reads the plans this wallet set, whether an agent is known or not. With an
+// approval to AutoRepay, before and after another tool finds the agent, each payment reads the plans (the second within
+// its 60 s, from the first read); a plan's read that fails is no longer "keeps nothing back": it refuses, nothing signed.
+await test("0.22.4 (was 0.10.1): with an approval, the reserve reads the plans this wallet set whether or not its agent is known; a plan's read that fails refuses the payment, nothing signed", async () => {
+  const st = { balance: 5_000_000n }, m = merchant({ "/a": 100_000n, "/b": 100_000n, "/c": 100_000n });
+  let owned = [], statusReads = 0, failing = false;
   // the agent found is kept while the wallet owns it (GHSA-9pw7: resolveAgent asks again before using it)
   const credit = { isController: async () => true, agentsOf: async () => owned, agentOwner: async () => new ethers.Wallet(KEY).address, status: async () => ({ enrolled: false, line: 0n, openLoans: [] }) };
+  const plan = { declared: true, held: false, plan: { on: true, current: true, cap: 25_000_000n }, loans: [] };
   const call = await connect({ PRIORS_SAVINGS_VAULT: "off" },
-    { provider: new StallingPool(st), credit, autopay: { status: async () => { statusReads++; throw new Error("a plan's read, failing: keeps nothing back"); } }, lookup: async () => [{ address: "93.184.216.34", family: 4 }], callBudgetMs: 4_000, holdMaxMs: HOLD }, 5_500, m.fetchImpl);
+    { provider: new StallingPool(st), credit, autopay: { allowance: async () => 24_000_000n, planAgents: async () => [7n], status: async () => { statusReads++; if (failing) throw new Error("a plan's read, failing"); return plan; } }, lookup: async () => [{ address: "93.184.216.34", family: 4 }], callBudgetMs: 4_000, holdMaxMs: HOLD, reserveReuseMs: 0 }, 5_500, m.fetchImpl);
   const a = await call("pay_url", { url: "https://merchant.example/a", max_price_usd: 0.1 });
   assert.ok(!a.error && /Paid 0\.10 USDG/.test(a.text), a.text.slice(0, 200));
-  assert.equal(statusReads, 0, "no agent yet: no Autopay read");
+  assert.equal(statusReads, 1, "no agent known yet: the plan this wallet set is read");
   owned = [7n]; // the wallet registers an agent; credit_status finds it
   const s = await call("credit_status", {});
   assert.ok(/Agent #7/.test(s.text), s.text.slice(0, 160));
+  const statusBefore = statusReads;
   const b = await call("pay_url", { url: "https://merchant.example/b", max_price_usd: 0.1 });
   assert.ok(!b.error && /Paid 0\.10 USDG/.test(b.text), b.text.slice(0, 200));
-  assert.equal(statusReads, 1, `the reserve read the plan of agent #7 ${statusReads} times for the payment made once it was known`);
+  assert.equal(statusReads, statusBefore + 1, "read again for the payment (no reuse here)");
+  failing = true;
+  const c = await call("pay_url", { url: "https://merchant.example/c", max_price_usd: 0.1 });
+  assert.ok(c.error && /^Nothing was paid: what Autopay may pull from this wallet in the next 24 h could not be read \(agent #7's plan: a plan's read, failing\)/.test(c.text), c.text.slice(0, 240));
+  assert.deepEqual(m.paid, ["/a", "/b"], "the third was not paid");
 });
+// [/autopay-reserve-b29]
 
 await test("GHSA-cq9v: save too: a save still running once its hold has ended keeps its amount counted against PRIORS_MAX_SAVE_TOTAL_USD", async () => {
   const s = stalling("save");
