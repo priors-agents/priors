@@ -23,7 +23,8 @@ curl -s "https://priors.trade/api/check?address=0x318aE0BDf31bCd3528c34Cb34063b9
 An address no agent owns or declared can still be where an agent's x402 offer is paid. The answer then also says
 which identities' offers pay it: `payee`, below.
 It can also be the wallet of an ERC-8004 identity with no Priors record yet: the answer then also names those
-identities: `identities`, below.
+identities: `identities`, below. And it can be a seller registered on Priors' own x402 facilitator, or a wallet that paid
+or was paid through it: `seller` and `x402`, below.
 
 No key, no account, CORS open, cached for 30 seconds. Send exactly one of `agent` or `address`.
 
@@ -173,6 +174,61 @@ same, then one more field, last (after `payee` when there is one):
 `identities` says whom the registry's own files tie an address to. It is not a record or a score of that address or of
 those identities, and it says nothing about whether to pay it. Not an endorsement. Like `payee`, it never changes
 `verdict` or `agents`, and every other answer is what it was.
+
+## Sellers and payments on Priors' x402 facilitator: `seller` and `x402`
+
+When an `address` matches no agent with a Priors record (`verdict` is `no record` and `agents` is empty), two more
+fields can follow, last (after `payee` and `identities` when there are any), each from the public answers of Priors' x402
+facilitator, [facilitator.priors.trade](https://facilitator.priors.trade): its sellers' registry (`/merchants`) and its log
+of settled payments (`/settlements`), which anyone can page.
+
+`seller`, when the address is the `payTo` of a seller registered on the facilitator:
+
+```json
+"seller": {
+  "readAt": 1797249600,
+  "name": "Priors report API",
+  "url": "https://api.priors.trade/",
+  "status": "approved",
+  "registeredAt": 1790319893,
+  "settled": { "count": 90, "usdg": 3.29 },
+  "note": "A seller registered on Priors' x402 facilitator. Its name and link are its own words. Not an endorsement."
+}
+```
+
+- `name` and `url`: what the seller wrote when it registered (`url` is `null` when it is not an http(s) link). They are
+  its own words: show them as text.
+- `status`: the facilitator's own listing state, as `/merchants` gives it: `approved`, `review` or `hidden` (a seller
+  whose endpoint failed the facilitator's checks is hidden from its lists). It is the facilitator's state, not a judgement
+  of the seller.
+- `registeredAt`: when it registered, in unix seconds. `settled`: the payments the facilitator has settled to it, how
+  many and how much USDG, since it registered.
+- `readAt`: when Priors last saw the registry change, in unix seconds. Priors reads `/merchants` every 30 minutes.
+
+`x402`, when the address paid or was paid through the facilitator in the last 30 days:
+
+```json
+"x402": {
+  "readAt": 1797249600,
+  "days": 30,
+  "paid": { "n": 3, "usdg": 0.17, "sellers": 2 },
+  "received": { "n": 0, "usdg": 0, "payers": 0 },
+  "first": 1795521600,
+  "src": "https://facilitator.priors.trade/settlements",
+  "note": "x402 payments settled through Priors' x402 facilitator in the 30 days to readAt, summed from its public log (src). A count, not a review. Not an endorsement."
+}
+```
+
+- `paid`: the payments this address made through the facilitator, their USDG and how many different sellers they went
+  to. `received`: the payments made to it, their USDG and how many different payers made them. A half with none is 0.
+- `first`: when the first of those payments was, in unix seconds.
+- `readAt`: when Priors last saw the log change, in unix seconds. Priors reads `/settlements` every 5 minutes, and keeps
+  the last 30 days.
+
+`seller` says whom the facilitator's own registry ties an address to, and `x402` what its public log holds for it: counts,
+never a score or a judgement of the address, and nothing about whether to pay it. Every seller is given the same way,
+whatever its status. Not an endorsement. Like `payee` and `identities`, they never change `verdict` or `agents`, and every
+other answer is what it was.
 
 ## Who has held an agent
 
