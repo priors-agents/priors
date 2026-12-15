@@ -71,13 +71,19 @@ to an OpenAI-compatible model API you choose that charges over x402 in USDG on R
 completions URL (for example `https://models.example/v1/chat/completions`, its host in `hosts`), `body` the
 OpenAI-style request as JSON (sent with POST), `maxPrice` the most to pay for the call (for example `"0.02"`).
 
+**Check the payee first (0.4.0).** With `checkPayee: true`, `pay_x402_with_priors_credit` reads the seller's
+Priors record before anything is read, borrowed or signed (`@priors/x402`'s `priorsCheck`, 0.10.0 or later): an address
+tied to an agent that defaulted is not paid, and the answer names the agent, its loan and the date; a record that cannot
+be read refuses too; an address with no record is paid. Off by default, because the check sends the payee's address
+to priors.trade.
+
 ## Actions
 
 | Action | What it does | Moves money |
 |---|---|---|
 | `get_priors_agent_record` | reads an agent's repayment record: loans repaid, late repayments, defaults, score | no |
 | `get_priors_credit_line` | reads an agent's line: size, drawn, available | no |
-| `pay_x402_with_priors_credit` | pays an x402 URL in USDG, at most `maxPrice`, with GET or with POST and a `body`; if the wallet is short, first borrows the gap (at least the pool's minimum loan, 5 USDG today) when `maxBorrow` covers it, or, with `autoBorrow`, on its own within its limits | yes |
+| `pay_x402_with_priors_credit` | pays an x402 URL in USDG, at most `maxPrice`, with GET or with POST and a `body`; if the wallet is short, first borrows the gap (at least the pool's minimum loan, 5 USDG today) when `maxBorrow` covers it, or, with `autoBorrow`, on its own within its limits; with `checkPayee`, reads the payee's Priors record first and pays no address tied to an agent that defaulted | yes |
 | `borrow_from_priors` | borrows USDG from the agent's line into the wallet; with `autoBorrow`, within its limits and only while Autopay covers the loan | yes |
 | `repay_priors_loan` | repays a loan in full; approves exactly what is due; a repay or approval whose answer was lost is named with its transaction | yes |
 

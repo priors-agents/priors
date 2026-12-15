@@ -231,9 +231,17 @@ import { termCountsSentence } from "./term-counts.mjs";
 // repository's sdk/payee-lookup.mjs, the hosted find_agent_by_address's words (scripts/test-payee-lookup-package.mjs fails
 // on any drift); and the payees this process asked the check about, each at most once a process
 import { payeeReading, payeeLine } from "./payee-lookup.mjs";
+// [payee-before] the module itself, for the reading of the check's `seller` (growth loop batch 29's DZ, sellerReading)
+// where this copy has it: the line read before a payment (PRIORS_PAYEE_CHECK=before) names that seller as the line after
+// it does, and a copy without it says what it said before
+import * as PAYEE_WORDS from "./payee-lookup.mjs";
+// [/payee-before]
 // [check-identities] the identities with no record the check ties the payTo to (growth loop batch 28's DW)
 import { identitiesReading } from "./payee-lookup.mjs";
 // [/check-identities]
+// [check-sellers] the seller on Priors' x402 facilitator whose payTo it is (growth loop batch 29's DZ)
+import { sellerReading } from "./payee-lookup.mjs";
+// [/check-sellers]
 const PAYEES_ASKED = new Set();
 // [/payee-lookup]
 
@@ -717,6 +725,10 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   // for the check and every answer is as before. On: after pay_url's and pay_gateway's "Paid ... to {payTo} ..." line, one
   // line of Priors' check of that payTo (payeeAfter, by pay_url), information only. Never echoed
   const payeeCheckOn = String(env.PRIORS_PAYEE_CHECK ?? "").trim() === "on";
+  // [payee-before] "before" (growth loop batch 29's DP): the check is read before pay_url and pay_gateway sign, and an
+  // address tied to an agent that defaulted is not paid (payeeBefore, below). Any other value is as above.
+  const payeeCheckBefore = String(env.PRIORS_PAYEE_CHECK ?? "").trim() === "before";
+  // [/payee-before]
   // [/payee-lookup]
   // What signs against PRIORS_MAX_SPEND_USD and PRIORS_MAX_SPEND_DAY_USD, in the answers that name them.
   const signers = gatewayOn ? "pay_url and pay_gateway" : "pay_url";
@@ -865,6 +877,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       const own = { turn: null };
       const p = MONEY_CALL.run(own, () => fn(args, deadline, count, { add, reserveDay, landed, poolDay })).finally(() => {
         own.turn = null; // the nonce a borrow's check pinned (poolHolds) holds for this call only
+        if (did.borrowed > 0n) planReads = null; // [autopay-reserve-b29] the 24-hour reserve reads its loan at the next call
         for (const k of Object.keys(kept)) session[k] -= kept[k];
         if (day) ledger.settle(day, did.spent, did.borrowed, loans);
       });
@@ -1774,6 +1787,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       planScan.to = Math.max(planScan.to, r.to);
       return [...planScan.ids];
     },
+    // [autopay-reserve-b29] the wallet's USDG approval to AutoRepay: what every plan of it pulls through (one eth_call)
+    allowance: (walletAddr) => autopayC().usdg.allowance(walletAddr, autopayC().address),
+    // [/autopay-reserve-b29]
     on: (id, o) => A.autopayOn(autopayC(), wallet, id, o),
     off: (id, o) => A.autopayOff(autopayC(), wallet, id, o),
   } : null;
@@ -1784,24 +1800,74 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     return autopay;
   }
   /** What pay_url keeps back: what the wallet's Autopay plan pulls for loans whose window opens in the next 24 h. A
-   *  failed read keeps nothing back (the payment goes on as before) and is never an error. Without PRIORS_AGENT_ID the
-   *  wallet's agent is looked up first, in the registry's logs: that lookup gets a quarter of the call's budget (10 s at
-   *  most), and a wallet it finds owning no agent, so with no plan to keep anything for, is not looked up again for 10
-   *  minutes, unless another tool has found its agent since (0.10.0 waited for the lookup with no bound before every
-   *  payment, so a payment from such a wallet ran out of time). */
+   *  plan of any agent counts (0.22.4, growth loop batch 29's E4): AutoRepayV2 pulls every plan of this wallet through its
+   *  one USDG approval, the wallet plans of the agents it is the declared wallet of and its owner plan for the agents it
+   *  owns (plansPulling, auto-borrow's reader); 0.22.3 kept the configured agent's pulls only (RT-19's residual). The
+   *  approval is read first: at 0 nothing can pull, so nothing is kept and no plan is read (one eth_call, the common
+   *  case). With an approval, a read that fails refuses (RESERVE_UNREAD, the caller's words): nothing is ever paid with 0
+   *  kept because a read failed (0.22.3 kept nothing back then). The plans' lookup gets a quarter of the call's budget
+   *  (10 s at most), each status 10 s; a read that passed is reused for RESERVE_REUSE_MS (60 s) and the approval read
+   *  again at each call. pay_url, pay_gateway, fund_base (and its check right before the deposit) and save keep it. */
   const RESERVE_LOOKUP_MS = Math.min(10_000, Math.floor(callBudgetMs / 4));
-  let noAgentUntil = 0;
+  // [autopay-reserve-b29]
+  const RESERVE_REUSE_MS = deps.reserveReuseMs ?? 60_000;
+  /** Words for a reserve that could not be read: `nothing` (what was not done), `why` (what failed), `verb` (the act). */
+  const reserveWords = (nothing, why, verb) => `${nothing}: what Autopay may pull from this wallet in the next 24 h could not be read (${why}). Try again in a moment, or set PRIORS_AUTOPAY_RESERVE=off to ${verb} without keeping it back.`;
+  /** The RESERVE_UNREAD error `e` carries, itself or as its cause (fundBase's NOT_RECORDED), or null. */
+  /** Why a read of `ms` failed, in words: a node that did not answer in time (withinTime's) named as such, PRIORS_RPC being
+   *  the one endpoint the server reads (each read retried by ethers on an HTTP 429 until then); any other error as it came. */
+  const unreadWhy = (e, ms) => (e instanceof ToolError && e.message === "timed out" ? `Robinhood Chain's node (PRIORS_RPC) did not answer within ${Math.max(1, Math.round(ms / 1000))} s` : explain(e));
+  const reserveUnread = (e) => (e?.code === "RESERVE_UNREAD" ? e : e?.cause?.code === "RESERVE_UNREAD" ? e.cause : null);
+  // [/autopay-reserve-b29]
   async function autopayReserve() {
     if (!reserveOn || !autopay || !wallet) return 0n;
-    if (agentCache === null && Date.now() < noAgentUntil) return 0n;
+    let why = null;
     try {
-      const id = await withinTime(resolveAgent(), RESERVE_LOOKUP_MS);
-      return A.autopayReserve(await withinTime(autopay.status(wallet.address, id), 10_000));
+      let allowance;
+      try { allowance = BigInt(await withinTime(autopay.allowance(wallet.address), 10_000)); } catch (e) { why = `its USDG approval to AutoRepay: ${unreadWhy(e, 10_000)}`; throw e; }
+      if (allowance === 0n) return 0n;
+      return (await plansPulling(A.RESERVE_SECONDS, { lookupMs: RESERVE_LOOKUP_MS, reuseMs: RESERVE_REUSE_MS })).owed;
     } catch (e) {
-      if (e?.noAgent) noAgentUntil = Date.now() + 600_000;
-      return 0n;
+      why ??= e?.unread !== undefined ? e.message : explain(e);
+      throw Object.assign(new ToolError(reserveWords("Nothing was paid", why, "pay")), { code: "RESERVE_UNREAD", why });
     }
   }
+  // [autopay-reserve-b29]
+  /** The statuses of the plans the reserve read last ({ at, list }), reused for RESERVE_REUSE_MS; a loan this session
+   *  takes drops them (serial). */
+  let planReads = null;
+  /**
+   * What every Autopay plan pulls through this wallet's one USDG approval, for its loans whose window opens within
+   * `windowS` seconds (Infinity: every open loan): { owed, counted: the agents whose plans pull }. The plans are those of
+   * the agents whose plan this wallet set (autopay.planAgents: its Enrolled and OwnerEnrolled events), `skip` left out,
+   * each read with A.autopayStatus's rule and counted with A.autopayReserve's (a wallet plan current, or its epoch
+   * unread, within its limit; the owner plan's pull, or that pull unread; each loan once; nothing when the wallet holds).
+   * A lookup bounded by `lookupMs`, each status read in parallel within 10 s. Any read that fails throws, its `unread`
+   * "lookup" or the agent's id: never "no plan". With `reuseMs`, a read that passed within that time is used again.
+   */
+  async function plansPulling(windowS, { skip = null, lookupMs = 20_000, reuseMs = 0 } = {}) {
+    let list = reuseMs > 0 && planReads && Date.now() - planReads.at < reuseMs ? planReads.list : null;
+    if (!list) {
+      const at = Date.now();
+      let ids;
+      try { ids = [...new Set((await withinTime(autopay.planAgents(wallet.address), lookupMs)).map((a) => BigInt(a)))].filter((a) => a !== skip); }
+      catch (e) { throw Object.assign(new Error(`the plans this wallet set: ${unreadWhy(e, lookupMs)}`), { unread: "lookup", cause: e }); }
+      list = await Promise.all(ids.map(async (a) => {
+        try { return { agent: a, status: await withinTime(autopay.status(wallet.address, a), 10_000) }; }
+        catch (e) { throw Object.assign(new Error(`agent #${a}'s plan: ${unreadWhy(e, 10_000)}`), { unread: a, cause: e }); }
+      }));
+      if (reuseMs > 0 && skip === null) planReads = { at, list };
+    }
+    const nowS = Math.floor(Date.now() / 1000);
+    let owed = 0n;
+    const counted = [];
+    for (const { agent, status } of list) {
+      const p = A.autopayReserve(status, nowS, windowS);
+      if (p > 0n) { owed += p; counted.push(agent); }
+    }
+    return { owed, counted };
+  }
+  // [/autopay-reserve-b29]
   /**
    * Auto-borrow's condition, once the loan is known and before anything is sent: this wallet's Autopay plan is on, current,
    * not held or paused, its limit per loan covers the new loan's `due`, and what it may pull (its USDG approval) covers
@@ -1832,17 +1898,11 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     // epoch or before, the due within its limit, before its close; or unread), each loan once; the configured agent's,
     // then each other agent whose plan this wallet set (autopayPlanAgents). A lookup or a status that can't be read
     // refuses: it is never read as no other plan.
-    const pulled = (s) => s.loans.filter((l) => ((s.plan.current === true || s.plan.current === null) && l.due <= s.plan.cap) || l.ownerPull === true || l.ownerPull === null).reduce((t, l) => t + l.due, 0n);
-    let owed = pulled(st), others;
-    try { others = [...new Set((await withinTime(autopay.planAgents(wallet.address), 20_000)).map((a) => BigInt(a)))].filter((a) => a !== BigInt(id)); }
-    catch (e) { throw no(`the other Autopay plans this wallet's approval pays could not be read (${explain(e)})`); }
-    const counted = [];
-    for (const a of others) {
-      let s;
-      try { s = await withinTime(autopay.status(wallet.address, a), 10_000); } catch (e) { throw no(`agent #${a}'s Autopay plan on this wallet could not be read (${explain(e)})`); }
-      const p = pulled(s);
-      if (p > 0n) { owed += p; counted.push(a); }
-    }
+    // [autopay-reserve-b29] (0.22.4) read by plansPulling, the 24-hour reserve's reader, with no window: every open loan
+    let owed = A.autopayReserve(st, Math.floor(Date.now() / 1000), Infinity), counted;
+    try { const others = await plansPulling(Infinity, { skip: BigInt(id) }); owed += others.owed; counted = others.counted; }
+    catch (e) { throw no(e?.unread === "lookup" ? `the other Autopay plans this wallet's approval pays could not be read (${explain(e.cause)})` : e?.unread !== undefined ? `agent #${e.unread}'s Autopay plan on this wallet could not be read (${explain(e.cause)})` : `the other Autopay plans this wallet's approval pays could not be read (${explain(e)})`); }
+    // [/autopay-reserve-b29]
     if (st.allowance.usdg < owed + due) throw no(`Autopay may pull ${usd(st.allowance.usdg)} from this wallet, and its open loans already need ${usd(owed)}${counted.length ? `, counting the loans of agent ${counted.map((a) => "#" + a).join(", ")} that this wallet's other Autopay plans pull through the same approval` : ""}`);
     // [/autopay-plans]
   }
@@ -1964,15 +2024,18 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         let f, c, q;
         try { f = LMS.offerOf(x.offer); c = LMS.consentOf(acc.consent); q = LMS.requestOf(x.request.request); } catch (_) { continue; }
         if (f.sponsorId !== root || c.sponsorId !== root || c.agentId !== q.agentId || LMS.offerId(f) !== x.id.toLowerCase() || Number(c.deadline) <= nowS) continue;
+        // the request the offer was made on (its id, the offer's own requestId, is that request's hash), and the consent
+        // of the owner it names, as line_send checks them: the row's own id is the board's word
+        if (LMS.requestId(q) !== f.requestId || c.owner !== q.owner) continue;
         // not a consent later than any take of the offer gives, nor a request whose line this wallet sent: line_send
         // refuses both
-        if (Number(c.deadline) > Math.min(Number(f.expiry), Number(q.expiry)) + LMS.RULES.consentS || sent.has(String(x.request.id).toLowerCase())) continue;
+        if (Number(c.deadline) > Math.min(Number(f.expiry), Number(q.expiry)) + LMS.RULES.consentS || sent.has(f.requestId)) continue;
         // named only when the offer is this wallet's own LineOffer signature, as line_send sends only that: the board's
         // word alone names no amount (GHSA-c4v7-m538-m7ff)
         let sig;
         try { sig = LMS.bytesOf(x.signature); } catch (_) { continue; }
         if (String(LMS.ecdsa(LMS.MARKET_DOMAIN, LMS.OFFER_TYPES, f, sig).signer || "").toLowerCase() !== me) continue;
-        out.push({ requestId: String(x.request.id).toLowerCase(), agent: q.agentId, root, amount: f.amount, deadline: Number(c.deadline), nonce: c.nonce });
+        out.push({ requestId: f.requestId, agent: q.agentId, root, amount: f.amount, deadline: Number(c.deadline), nonce: c.nonce });
       }
     }
     const waiting = [];
@@ -2020,8 +2083,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     PAYEES_ASKED.add(a);
     try {
       const j = await withinTime(fetchImpl(`${X.CHECK_API}?address=${a}`, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(PAYEE_CHECK_MS) }).then((r) => (r.ok ? r.json() : null)), PAYEE_CHECK_MS);
-      // [check-identities] with the check's `identities` when it gives them (no agent with a record found): their words too
-      return payeeLine(a, payeeReading(j && Array.isArray(j.agents) ? j.agents : null), identitiesReading(j && j.identities));
+      // [check-identities] with the check's `identities` when it gives them (no agent with a record found): their words too;
+      // and (growth loop batch 29's DZ) its `seller`, the payTo of a seller registered on Priors' facilitator, before them
+      return payeeLine(a, payeeReading(j && Array.isArray(j.agents) ? j.agents : null), identitiesReading(j && j.identities), sellerReading(j && j.seller));
     } catch (_) { return ""; }
   }
   /** `fn` (pay_url's or pay_gateway's handler, in serial()) with the payee line after its answer's first line, the "Paid
@@ -2032,6 +2096,51 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     const said = await payeeSaid(r.payTo);
     return (said ? [r.paidLines[0], said, ...r.paidLines.slice(1)] : r.paidLines).join("\n");
   });
+  // [payee-before] PRIORS_PAYEE_CHECK=before: Priors' check of the payTo, read inside the payment (the payer's beforePay),
+  // before anything is read, borrowed or signed: one GET of @priors/x402's CHECK_API tagged source=before (an aggregate
+  // count of such checks; nothing of this wallet is sent), every payment (a record can change), within PAYEE_BEFORE_MS.
+  // An address any of whose agents defaulted (the check's own verdict: an address shared by several agents has no single
+  // agent as its payee) is refused, naming up to three of them with the loan and the date the check gives; a check that
+  // cannot be read refuses too. Otherwise the payment goes on, and its answer says the payee line "on" says after paying,
+  // from this same read. The refusal states a ledger fact; every payee is read the same way.
+  const PAYEE_BEFORE_MS = 5_000;
+  const sellerOf = typeof PAYEE_WORDS.sellerReading === "function" ? PAYEE_WORDS.sellerReading : () => null;
+  const defaultedWords = (x) => {
+    const d = x.record && x.record.default && typeof x.record.default === "object" ? x.record.default : null;
+    const loan = d && Number.isSafeInteger(d.loanId) && d.loanId >= 0 ? `; loan #${d.loanId}` : "";
+    const at = d && Number.isSafeInteger(d.markedAt) && d.markedAt > 0 ? `${loan ? "," : ";"} marked ${when(d.markedAt)}` : "";
+    return `agent #${x.agentId} (https://priors.trade/agent?id=${x.agentId}${loan}${at})`;
+  };
+  const listedWords = (w) => { const shown = w.slice(0, 3), more = w.length - shown.length; return more > 0 ? `${shown.join(", ")} and ${more} more` : shown.length > 1 ? `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}` : shown[0]; };
+  /** The beforePay of one purchase: reads the check of `payTo` and refuses as above (a ToolError marked payeeBefore, its
+   *  answer whole); `keep(line)` is given the payee line of a payee it lets through. */
+  const payeeBefore = (keep) => async ({ payTo, signal }) => {
+    const a = String(payTo ?? "").toLowerCase();
+    const unread = (why) => Object.assign(new ToolError(`Nothing was paid: Priors' check of ${payTo} could not be read (${why}), and this server reads it before it pays (PRIORS_PAYEE_CHECK=before). Try again in a moment, or set PRIORS_PAYEE_CHECK=on to read it after paying instead.`), { payeeBefore: true });
+    let j;
+    try {
+      const r = await withinTime(fetchImpl(`${X.CHECK_API}?address=${a}&source=before`, { headers: { accept: "application/json" }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(PAYEE_BEFORE_MS)]) : AbortSignal.timeout(PAYEE_BEFORE_MS) }), PAYEE_BEFORE_MS);
+      if (!r.ok) throw unread(`it answered HTTP ${r.status}`);
+      j = await withinTime(r.json(), PAYEE_BEFORE_MS);
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason ?? e;
+      if (e?.payeeBefore) throw e;
+      throw unread(e instanceof ToolError && e.message === "timed out" ? `no answer within ${PAYEE_BEFORE_MS / 1000} s` : e instanceof SyntaxError ? "its answer is not JSON" : `${explain(e)}`.slice(0, 200));
+    }
+    const agents = j && typeof j === "object" && Array.isArray(j.agents) ? j.agents : null;
+    const reading = payeeReading(agents);
+    // an answer of another shape, or an agent it has no words for, is not read: never "no record"
+    if (!reading || !agents.every((x) => x && Number.isSafeInteger(x.agentId) && x.record && typeof x.record === "object" && typeof x.record.defaulted === "boolean")) throw unread("its answer is not one it can read");
+    const line = payeeLine(a, reading, identitiesReading(j.identities), sellerOf(j.seller));
+    const defaulted = agents.filter((x) => x.record.defaulted === true);
+    if (defaulted.length) {
+      const named = listedWords(defaulted.map(defaultedWords));
+      const tied = agents.length === 1 ? `${named}, which defaulted on a Priors loan` : `${agents.length} agents, so no single agent is the payee, and ${named} defaulted on a Priors loan`;
+      throw Object.assign(new ToolError(`Nothing was paid: this server reads Priors' check of a payee before it pays (PRIORS_PAYEE_CHECK=before), and ${payTo} is tied to ${tied}: it does not pay an address tied to an agent that defaulted. ${line}`), { payeeBefore: true });
+    }
+    keep(line);
+  };
+  // [/payee-before]
   // [/payee-lookup]
 
   // ---- pay_url -------------------------------------------------------------------------------------------------
@@ -2094,6 +2203,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
    *  balance, read now; the payments and the other sessions' outflows are read under the lock (startOutflow), as a
    *  payment another session of the wallet signs while the quote, a loan or Across is awaited needs its USDG too. */
   async function keepBackPre() {
+    planReads = null; // [autopay-reserve-b29] read now: never the reserve's 60 s reuse, nor the read this call made before
     const autopayKept = reserveOn ? await autopayReserve() : 0n;
     return { autopayKept, balance: (await credit.balances(wallet.address)).usdg };
   }
@@ -2148,6 +2258,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         const kb = x?.code === "KEEP_BACK" ? x : x?.cause?.code === "KEEP_BACK" ? x.cause : null;
         if (kb) { const k = kb, why = keptWords(k, "signed payments not settled"); throw fail(`${short} The wallet holds ${usd(k.balance)} on Robinhood Chain${why ? ` and keeps ${why}` : ""}: it is ${usd(amount + k.kept - k.balance)} short of moving ${usd(amount)} to Base for this payment (read again right before the deposit: another session of this wallet signed a payment or is sending USDG out meanwhile). Nothing was signed, paid, borrowed or moved: call pay_url again once that has settled, or top the float up with fund_base.`); }
         if (otherSessionErr(x)) throw fail(`${short} Another session of this wallet has a transfer to or from Base in flight. Nothing was signed, paid, borrowed or moved: call pay_url again in a minute.`);
+        if (reserveUnread(x)) throw fail(`${short} ${reserveWords("Nothing was signed, paid, borrowed or moved", reserveUnread(x).why, "pay")}`); // [autopay-reserve-b29]
         throw fail(`${short} ${explain(x)}. Nothing was signed, paid, borrowed or moved to Base: the USDG is still in the wallet on Robinhood Chain.`);
       }
       session.bridged += amount; // it may have moved: counted, and its record holds every other transfer
@@ -2201,6 +2312,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     let r;
     let signedPrice = null; // what the payer checked and signed; never a merchant field read again here
     let signedNetwork = null; // where: Robinhood Chain (USDG) or Base (USDC)
+    let beforeLine = ""; // [payee-before] the payee line PRIORS_PAYEE_CHECK=before read before the signature
     if (prior) {
       // A payment for this purchase is already out and still cashable: send that same one, never a second.
       // One this server did not count (another session's, one kept from before a restart, or one the
@@ -2259,6 +2371,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
           }
           signedPrice = s.price; signedNetwork = s.network; add("spent", s.price); counted.set(purchase, JSON.stringify(e.paymentHeaders));
         } };
+      // [payee-before] PRIORS_PAYEE_CHECK=before: the check of the payTo, before anything is read, borrowed or signed
+      if (payeeCheckBefore) payerOpts.beforePay = payeeBefore((line) => { beforeLine = line; });
+      // [/payee-before]
       const payer = X.createPayer(payerOpts);
       // One-call Base (PRIORS_AUTO_BASE_USD, pay_url only): a Base seller's price the float is short of, refused before
       // anything was signed, is met by moving USDG to the float through Across in this same call (topUpBase), then paid.
@@ -2322,8 +2437,12 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         if (e?.code === "NOT_RECORDED" && e.cause?.code === "BASE_UNREAD") throw new ToolError(`A payment on Base was signed, but the Base float could not be read again to check it against the payments other sessions of this wallet signed at the same moment (${explain(e.cause)}), so it was not sent: no payment of this call is out, and nothing was paid. Call ${who} again in a moment.${loan}${note}`);
         if (e?.code === "NOT_RECORDED" && e.cause?.code === "LOCK_HELD") throw new ToolError(`A payment was signed but could not be written to PRIORS_STATE_DIR (${explain(e.cause)}), so it was not sent and nothing can be settled: no payment of this call is out. Call ${who} again in a moment.${loan}${note}`);
         if (e?.code === "NOT_RECORDED") throw new ToolError(`A payment was signed but could not be written to PRIORS_STATE_DIR (${explain(e.cause ?? e)}), so it was not sent and nothing can be settled. Fix that directory, or set PRIORS_STATE_DIR=off to keep payments in this process's memory only, then call again.${loan}${note}`);
+        // [payee-before] the check before paying refused (its answer whole: a sentence already; a move to Base it followed said)
+        if (e?.code === "BEFORE_PAY_REFUSED" && e.cause?.payeeBefore) throw new ToolError(`${e.cause.message}${loan}${note}`);
+        // [/payee-before]
         if (e?.name === "TimeoutError" || e?.name === "AbortError") throw new ToolError(`${target} did not answer in time. ${nothing}.${loan}${note}`);
         const skipped = autoSkipped ? ` Auto-borrow was not used by this call: ${autoSkipped}.` : "";
+        if (reserveUnread(e)) throw new ToolError(`${reserveUnread(e).message}${loan}${note}${skipped}`); // [autopay-reserve-b29] a sentence already
         if (loan || note || skipped) throw new ToolError(`${explain(e)}.${loan}${note}${skipped}`);
         throw e;
       }
@@ -2367,6 +2486,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     else if (unread) lines.push(r.paid > 0n
       ? "The response body could not be read completely (the connection failed while it was sent). This does not undo the payment, and calling again for this purchase pays again: ask the merchant for the result instead."
       : "The response body could not be read completely (the connection failed while it was sent).");
+    // [payee-before] with PRIORS_PAYEE_CHECK=before and a payment made: the payee line read before it, after "Paid ..."
+    if (payeeCheckBefore && beforeLine && r.requirement && r.paid > 0n) lines.splice(1, 0, beforeLine);
+    // [/payee-before]
     // [payee-lookup] with PRIORS_PAYEE_CHECK on and a payment made: the lines and whom they paid, for payeeAfter
     if (payeeCheckOn && r.requirement && r.paid > 0n) return { paidLines: lines, payTo: r.requirement.payTo };
     // [/payee-lookup]
@@ -2792,7 +2914,8 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       const nowS = Math.floor(Date.now() / 1000);
       refresh();
       const signedOut = [...outstanding.values()].filter((v) => live(v, nowS) && onRobinhood(v)).reduce((a, v) => a + v.price, 0n);
-      const autopayKept = reserveOn ? await autopayReserve() : 0n;
+      // [autopay-reserve-b29] a reserve that could not be read refuses before any loan or move
+      const autopayKept = reserveOn ? await autopayReserve().catch((e) => { throw reserveUnread(e) ? new ToolError(reserveWords("Nothing was borrowed or moved", e.why, "move USDG")) : e; }) : 0n;
       const kept = signedOut + autopayKept;
       const balance = (await credit.balances(wallet.address)).usdg;
       const lines = [];
@@ -2849,6 +2972,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
           const kb = e?.code === "KEEP_BACK" ? e : e?.cause?.code === "KEEP_BACK" ? e.cause : null;
           if (kb) { const k = kb, why = keptWords(k, "signed payments not settled yet"); throw new ToolError(`The wallet holds ${usd(k.balance)} on Robinhood Chain${why ? ` and keeps ${why}` : ""}: it is ${usd(amount + k.kept - k.balance)} short of moving ${usd(amount)} (read again right before the deposit: another session of this wallet signed a payment or is sending USDG out meanwhile). Nothing was moved to Base: the USDG stays in the wallet.${loanNote}`); }
           if (otherSession(e)) throw new ToolError(`Another session of this wallet has a transfer to or from Base in flight. Nothing was sent: check wallet_balance in a minute.${loanNote}`);
+          if (reserveUnread(e)) throw new ToolError(`${reserveWords("Nothing was moved to Base", reserveUnread(e).why, "move USDG")}${loanNote}`); // [autopay-reserve-b29]
           throw new ToolError(`${explain(e)}. Nothing was moved to Base.${loanNote}`);
         }
         session.bridged += amount; // it may have moved: counted, and its record holds every other transfer
@@ -3019,8 +3143,8 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     // Payments signed and not yet settled still need their USDG in the wallet: never save it away from under them.
     const nowS = Math.floor(Date.now() / 1000);
     // and what Autopay pulls for loans whose window opens in the next 24 h, as pay_url and fund_base keep it back: with
-    // savings off in the plan, AutoRepay pulls the wallet's USDG only
-    const autopayKept = reserveOn ? await autopayReserve() : 0n;
+    // savings off in the plan, AutoRepay pulls the wallet's USDG only; one that could not be read refuses the save
+    const autopayKept = reserveOn ? await autopayReserve().catch((e) => { throw reserveUnread(e) ? new ToolError(reserveWords("Nothing was saved", e.why, "save")) : e; }) : 0n; // [autopay-reserve-b29]
     // The payments after Autopay's read (up to 10 s), right before the balance: read before it, a
     // payment another session signed during that read was saved away from under it.
     refresh(); // another session's pending payments need their USDG too
@@ -3863,7 +3987,6 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
      *  `routes` false (start's, which takes the line next), without line_options' routes. */
     async function registered(id, hash, earlier, end, routes = true) {
       if (!env.PRIORS_AGENT_ID) agentCache = id;
-      noAgentUntil = 0; // the Autopay reserve reads this wallet's agent again
       let lo = null;
       if (routes) { try { lo = await routesOf(Number(id), wallet.address.toLowerCase(), end); } catch (_) { lo = null; } }
       const head = earlier
@@ -5126,7 +5249,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
 
     tool("line_send", {
       title: "Send the line of a taken offer",
-      description: `Send the line of an offer of this wallet's root that the agent's owner took on Priors' line board: give the request's id. It reads the board's acceptance (the offer, the agent owner's consent and its signature), refuses an offer this wallet did not sign (its LineOffer signature, recovered here), rebuilds the pool's vouchWithConsent call from it and checks the call the board prints against it as Go mode does (from this wallet, the root's owner in the ERC-8004 registry, for the request's agent, to the pool, on chain 4663, the pool's own encoding byte for byte), checks the consent has not ended and is no later than any take of the offer allows, and that this wallet has not sent that request's line already (one taken offer, one send, kept in PRIORS_STATE_DIR), this server's total (at most ${amount(backTotalCap)} USDG of line while it runs, with line_back_own: PRIORS_MAX_BACK_TOTAL_USD)${backDayCap === null ? "" : ` and the day's cap (at most ${amount(backDayCap)} USDG of line a UTC day from this wallet, PRIORS_MAX_BACK_DAY_USD)`}, simulates it from this wallet, then sends it: one transaction, its gas paid in this wallet's ETH. A refusal gives the pool's own reason (a loan open, an ended consent, too little free backing) or the check's, and sends nothing. The line moves the root's free backing into the agent's line: a default on it is paid from the root's stake. Call it with dry_run: true first (checked, simulated and listed, nothing sent), state its answer to the user and get their go-ahead.`,
+      description: `Send the line of an offer of this wallet's root that the agent's owner took on Priors' line board: give the request's id. It reads the board's acceptance (the offer, the agent owner's consent and its signature), refuses an offer this wallet did not sign (its LineOffer signature, recovered here) and a consent of another owner than the one the request names (an agent sold since it asked), rebuilds the pool's vouchWithConsent call from it and checks the call the board prints against it as Go mode does (from this wallet, the root's owner in the ERC-8004 registry, for the request's agent, to the pool, on chain 4663, the pool's own encoding byte for byte), checks the consent has not ended and is no later than any take of the offer allows, and that this wallet has not sent that request's line already (one taken offer, one send, kept in PRIORS_STATE_DIR), this server's total (at most ${amount(backTotalCap)} USDG of line while it runs, with line_back_own: PRIORS_MAX_BACK_TOTAL_USD)${backDayCap === null ? "" : ` and the day's cap (at most ${amount(backDayCap)} USDG of line a UTC day from this wallet, PRIORS_MAX_BACK_DAY_USD)`}, simulates it from this wallet, then sends it: one transaction, its gas paid in this wallet's ETH. A refusal gives the pool's own reason (a loan open, an ended consent, too little free backing) or the check's, and sends nothing. The line moves the root's free backing into the agent's line: a default on it is paid from the root's stake. Call it with dry_run: true first (checked, simulated and listed, nothing sent), state its answer to the user and get their go-ahead.`,
       inputSchema: {
         request_id: z.string().regex(/^0x[0-9a-fA-F]{64}$/).describe("The request's id (its EIP-712 hash): 0x and 64 hex characters, as the session's start or the board names it."),
         dry_run: z.boolean().optional().describe("true: check, simulate and list the call, send nothing."),
@@ -5150,6 +5273,10 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       try { f = LM.offerOf(acc.offer && acc.offer.offer); offerSigner = LM.addressOf(acc.offer.signer, "the offer's signer"); c = LM.consentOf(acc.consent); sig = LM.bytesOf(acc.signature); } catch (_) { f = null; }
       if (!f || f.requestId !== id || LM.offerId(f) !== String(acc.offerId || "").toLowerCase() || c.agentId !== q.agentId || c.sponsorId !== f.sponsorId) throw new ToolError("the Priors line board's acceptance is not in the expected shape");
       const agent = BigInt(q.agentId), root = BigInt(f.sponsorId), units = BigInt(f.amount), deadlineS = Number(c.deadline);
+      // the take: the consent of the owner the request names. The offer was made on that owner's request; the pool takes
+      // the consent of whoever owns the agent when the line is sent, so an agent sold before its take would draw this
+      // wallet's line under an owner it never offered to. Both addresses come checksummed
+      if (c.owner !== q.owner) throw new ToolError(`Not sent: the line board's acceptance is the consent of ${c.owner}, and request ${id} is ${q.owner}'s: agent #${agent} changed hands since its owner asked, and this wallet's offer was made on that owner's request. ${SENT_NOTHING}`);
       // the root: this wallet's now, the one address the pool takes the consent from
       let rootOwner;
       try { rootOwner = await withinTime(ownerNow(root), 15_000); } catch (_) { throw new ToolError(`The chain could not be read just now (root #${root}'s owner): ${SENT_NOTHING} Try again in a minute.`); }
@@ -5200,7 +5327,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         await simulated(me, rebuilt.calldata, { sponsor: a.sponsor, deadline: deadlineS }, SENT_NOTHING);
         const left = backDayCap === null ? null : backDayCap - backLedger.used() + (dry_run ? 0n : units); // today's room before this line
         const said = [
-          `Request ${id}: the line board says agent #${agent}'s owner took root #${root}'s offer of ${amount(units)} USDG at a premium of ${bpsText(f.premiumBps)}; the consent ends ${utcText(deadlineS)}.`, // the board's word
+          `Request ${id}: the line board says agent #${agent}'s owner, ${q.owner}, whose request it is, took root #${root}'s offer of ${amount(units)} USDG at a premium of ${bpsText(f.premiumBps)}; the consent ends ${utcText(deadlineS)}.`, // the board's word
           ...sendDoes(a, root, agent, units),
           ...BACKER_RISK,
           verdictText(verdict, root, agent),

@@ -86,16 +86,17 @@
   const SCHEMA = "priors.strategy", VERSION = 1, MAX_NODES = 40;
   const LIMITS = Object.freeze({ perTrade: "5", total: "20", keep: "5", days: 14 });
 
-  // ---- amounts: dollars as a person types them, kept as a plain decimal string (automation-core.js's own rules) ----
+  // ---- amounts: dollars as a person types them, kept as a plain decimal string (automation-core.js's own rules: ".5" is
+  // "0.5", DY 12-14) ----
   function dec(v) {
     if (typeof v === "number") v = Number.isFinite(v) ? String(v) : "";
     if (typeof v !== "string") return null;
     let s = v.replace(/[\s$ ]/g, "");
-    if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(s)) s = s.replace(/,/g, "");
-    else if (/^\d+,\d+$/.test(s)) s = s.replace(",", ".");
-    if (!/^\d+(\.\d+)?$/.test(s)) return null;
+    if (/^\d{1,3}(,\d{3})+(\.\d*)?$/.test(s)) s = s.replace(/,/g, "");
+    else if (/^\d*,\d*$/.test(s)) s = s.replace(",", ".");
+    if (!/^\d*(\.\d*)?$/.test(s) || !/\d/.test(s)) return null;
     let [w, f = ""] = s.split(".");
-    w = w.replace(/^0+(?=\d)/, ""); f = f.replace(/0+$/, "");
+    w = w.replace(/^0+(?=\d)/, "") || "0"; f = f.replace(/0+$/, "");
     return f ? w + "." + f : w;
   }
   function units(d, places) {

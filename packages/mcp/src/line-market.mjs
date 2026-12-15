@@ -11,7 +11,7 @@
 //   the acceptance  exactly CreditPoolV2's own Consent for the offer's root (agentId, sponsorId, owner, maxPremiumBps,
 //                   nonce, deadline), with the agent's current nonce, signed by the agent's owner in the pool's domain
 //                   ("Priors Credit" 2): what vouchWithConsent checks on chain, so it can be used once, by that root's
-//                   owner alone.
+//                   owner alone. That owner is the one the request names: an agent sold since takes no offer on it.
 //
 // For an accepted offer, vouchCall gives the exact vouchWithConsent call the root's owner sends from its own wallet:
 // target, function, args and calldata. Nothing here sends, signs or holds a key: the typed data is built for the owners'
@@ -332,8 +332,9 @@ export async function verifyOffer(body, req, reads, { now = Math.floor(Date.now(
  * verifyRequest answered) checked: the pool's own Consent naming that one root, for that agent, a premium cap from the
  * offer's premium to the request's, the agent's current nonce (`reads.nonces`), a deadline ahead, signed in the pool's
  * domain by the agent's owner in the registry now (its ECDSA signature or, a contract, its ERC-1271 isValidSignature of
- * the pool's consentDigest, as vouchWithConsent checks it); and the offer still standing (its root still a root, still its
- * signer's). { consent, signature, signer, call: vouchCall's }, or a LineError.
+ * the pool's consentDigest, as vouchWithConsent checks it), that owner the one the request names (403 owner_changed for
+ * an agent that changed hands since); and the offer still standing (its root still a root, still its signer's).
+ * { consent, signature, signer, call: vouchCall's }, or a LineError.
  */
 export async function verifyAcceptance(body, { request, offer }, reads, { now = Math.floor(Date.now() / 1000), pool = POOL, chainId = CHAIN_ID } = {}) {
   exactly(body, ["offerId", "consent", "signature"], "the body");
@@ -357,6 +358,10 @@ export async function verifyAcceptance(body, { request, offer }, reads, { now = 
   const [owner, nonce] = await chainRead(Promise.all([reads.ownerOf(consent.agentId), reads.nonces(consent.agentId)]));
   if (own && !same(owner, consent.owner)) throw new LineError(403, "not_consent", `agent #${consent.agentId} is not owned by ${consent.owner} in the ERC-8004 registry`);
   if (!own && (!same(owner, consent.owner) || !(await contractSigned(consent.owner, domain, CONSENT_TYPES, consent, signature, reads)))) throw refusal;
+  // the registry's owner now, and the owner the request names: an offer is made on that owner's request, so an agent
+  // that changed hands since takes none of its offers (X-1's rule: bound at the offer, checked at
+  // the take)
+  if (!same(consent.owner, r.owner)) throw new LineError(403, "owner_changed", `agent #${r.agentId} changed hands since its request: it is ${consent.owner}'s now, and the request ${r.owner}'s; an offer on a request is that owner's to take, so the new owner asks again`);
   if (BigInt(nonce) !== BigInt(consent.nonce)) throw new LineError(400, "wrong_nonce", `the consent's nonce must be the agent's current one (${nonce})`);
   await standingRoot(f.sponsorId, offer.signer, reads);
   return { consent, signature, signer: own ? e.signer : consent.owner, call: vouchCall({ request, offer, consent, signature, pool, chainId }) };

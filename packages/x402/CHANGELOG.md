@@ -1,5 +1,19 @@
 # @priors/x402 changelog
 
+## 0.10.0 (2026-12-15)
+
+No security fix. One addition, opt-in: `priorsCheck()` (below). Without it, every export answers as in 0.9.2.
+
+- **`priorsCheck()`: a ready `beforePay` that reads the payee's Priors record before anything is signed** (growth loop
+  batch 29's DP). `createPayer({ signer, beforePay: priorsCheck() })` reads Priors' check of each payment's payTo
+  (`CHECK_API`, tagged `source=before`) before anything is read, borrowed or signed, and refuses
+  (`BEFORE_PAY_REFUSED`) an address tied to an agent that defaulted, naming up to three such agents with the loan and
+  the date the check gives. It also refuses a check it cannot read within `timeoutMs` (5 s), unless `failOpen`, and a
+  payee with no record when `noRecord: "refuse"`; by default (`noRecord: "allow"`) such a payee is paid, as most sellers
+  have no record yet. It sends the payee's address to priors.trade, which is why it is opt-in. Today it refuses none of
+  the payees on Priors' facilitator. From `@priors/x402` and `@priors/x402/check`. Cases in
+  `scripts/test-x402-priors-check.mjs`.
+
 ## 0.9.2 (2026-12-04)
 
 No security fix. One addition: a contract account (a viem smart account) pays as itself, with its own ERC-1271

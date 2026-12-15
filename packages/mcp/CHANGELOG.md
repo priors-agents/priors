@@ -1,5 +1,51 @@
 # @priors/mcp changelog
 
+## 0.22.4 (2026-12-15)
+
+A security fix; the advisory id is added here when the advisory is published. 0.20.0 to 0.22.3 are affected, with
+`PRIORS_LINE_BOARD=on`. The 24-hour Autopay reserve now counts every plan the wallet's approval pays (RT-19's residual,
+docs/SECURITY-v2.md), and `PRIORS_PAYEE_CHECK` takes a new value, `before`, off unless chosen. It pins `@priors/x402`
+0.10.0 (it pinned 0.9.2).
+
+- **`line_send` sends a taken offer only under the consent of the owner its request names** (a security fix; 0.20.0 to
+  0.22.3 are affected, with `PRIORS_LINE_BOARD=on`). A root's offer is made on a request that names the agent's owner,
+  and the pool takes the consent of whoever owns the agent when the line is sent. An agent sold while its owner's
+  request stood let its buyer post a consent of its own on the line board and take the root's offer made on the
+  seller's request, and `line_send` sent that line from the root owner's wallet, naming no owner. It now refuses the
+  consent of any owner but the request's before anything is read from the chain, dry run or not, saying the agent
+  changed hands since its owner asked, and the answer of a line it sends names the request's owner. The session's start
+  names a taken offer only on the request its offer was made on, with that owner's consent, under that request's id (it
+  used the board row's own id before). The line board refuses such a take too (403 `owner_changed`). Cases in
+  `scripts/test-mcp-backer-runtime.mjs`.
+- **The 24-hour Autopay reserve counts every plan the wallet's approval pays** (`PRIORS_AUTOPAY_RESERVE`, on by default;
+  this closes RT-19's residual). `pay_url`, `pay_gateway`, `fund_base` and `save` kept back the configured agent's pulls
+  only, and nothing at all when a read failed. They now read the wallet's USDG approval to AutoRepay first: at 0 nothing
+  can be pulled, so nothing is kept back and no plan is read. With an approval, they keep back what every plan of the
+  wallet pulls for loans whose window opens in the next 24 h (its wallet plan for each agent it is the declared wallet
+  of, its owner plan for each agent it owns), found and read as auto-borrow's check reads them since 0.22.3. A read that
+  fails refuses the payment, the save or the move, saying so (try again, or set `PRIORS_AUTOPAY_RESERVE=off`), with
+  nothing signed. A read is reused for 60 s in a session, and read again after a loan this server takes and right
+  before a move to Base. `off` is unchanged. Cases in `scripts/test-mcp-autopay-reserve.mjs`.
+- **`PRIORS_PAYEE_CHECK=before`: Priors' check of the payee before `pay_url` and `pay_gateway` sign** (off unless
+  chosen; growth loop batch 29's DP). They read Priors' check of the payTo as part of the payment, within 5 s, and pay
+  nothing to an address tied to an agent that defaulted: the answer starts "Nothing was paid", names up to three of
+  those agents with the loan and the date the check gives, and ends with the check's line; nothing is signed or
+  borrowed. A check that cannot be read within 5 s refuses the payment too, saying so. Otherwise the payment goes on,
+  and the check's line follows its "Paid ..." line; an address with no record is paid, as most sellers have none yet.
+  It sends the payee's address to priors.trade (tagged `source=before`, nothing of this wallet), which is why it is off
+  unless chosen. `on` and unset are unchanged. Cases in `scripts/test-mcp-payee-before.mjs`.
+- **The payee line names a seller registered on Priors' x402 facilitator** (with `PRIORS_PAYEE_CHECK=on` or `before`;
+  growth loop batch 29's DZ). When Priors' check API finds no agent with a record for the address and names it as the
+  payTo of a seller registered on Priors' x402 facilitator (its `seller`), the line adds, after "Priors has no record
+  for this address." and before the identities' words, "The address is the payTo of a seller registered on Priors' x402
+  facilitator (N payments settled there). Not an endorsement." It gives no name or link: those are the seller's own
+  words, which only the hosted `find_agent_by_address` gives, fenced. An answer it has no words for adds nothing
+  (`src/payee-lookup.mjs`, the repository's `sdk/payee-lookup.mjs` byte for byte). Cases in
+  `scripts/test-check-sellers-words.mjs`.
+- The strategy tools (`PRIORS_STRATEGIES=on`) read a typed amount as the site's Trade tab does: `src/trade-core.cjs` is
+  the site's Trade core again, byte for byte, whose amounts read with a digit on either side of the point
+  (".5" is 0.5, "5." is 5, a lone comma is the point; growth loop batch 29's DY).
+
 ## 0.22.3 (2026-12-14)
 
 Security fixes in this package; the advisory ids are added here when the advisories are published. One new setting,

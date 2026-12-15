@@ -596,7 +596,9 @@ Inputs:
   per call, which this can only lower).
 - days: the term of a loan taken for the gap (default 7; with autoBorrow always 14, the owner's setting, or 10 on a
   SeatVaultV5 line).
-- method, body: POST and its body (default GET with no body).`,
+- method, body: POST and its body (default GET with no body).
+- checkPayee: true to read the payee's Priors record before paying, and pay nothing to an address tied to an agent that
+  defaulted (default false: the check sends the payee's address to priors.trade).`,
     schema: PayX402WithCreditSchema,
   })
   async payX402WithCredit(
@@ -714,6 +716,22 @@ Inputs:
         } catch {
           return "Error: x402 would not sign the requirement this URL asks for. Nothing was borrowed or paid.";
         }
+        // [x402-check-before-pay] checkPayee (growth loop batch 29's DP): the payee's Priors record, read before anything
+        // is read, borrowed or signed, by @priors/x402's priorsCheck (its rules and words: an address tied to an agent that
+        // defaulted is refused, and so is a check it cannot read; no record is paid). An @priors/x402 without priorsCheck
+        // (before 0.10.0) refuses too, never pays unchecked.
+        if (args.checkPayee) {
+          const check = (X as unknown as { priorsCheck?: (o: { fetchImpl: typeof fetch }) => (p: { payTo: string; signal?: AbortSignal }) => Promise<void> }).priorsCheck;
+          if (typeof check !== "function")
+            return "Error: checkPayee needs @priors/x402 0.10.0 or later (priorsCheck), and the one installed has none. Nothing was borrowed or paid.";
+          try {
+            await check({ fetchImpl: this.fetchImpl })({ payTo });
+          } catch (error) {
+            const words = String((error as { message?: unknown })?.message ?? error).replace(/^pay: /, "");
+            return `Error: ${words}.`;
+          }
+        }
+        // [/x402-check-before-pay]
         const balance = (await walletProvider.readContract({
           address: USDG,
           abi: erc20Abi,

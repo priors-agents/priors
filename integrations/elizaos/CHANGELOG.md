@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.7 (2026-12-15)
+
+No change of its own. It runs `@priors/mcp` 0.22.4 (it ran 0.22.3), whose fix reaches the payments this plugin makes;
+earlier versions should be upgraded.
+
+- **The 24-hour Autopay reserve counts every plan the wallet's approval pays** (in `@priors/mcp` 0.22.4; RT-19's
+  residual). With Autopay on, a payment this plugin makes kept back the configured agent's pulls only, and nothing when
+  a read failed. It now keeps back what every plan of the wallet pulls for loans whose window opens in the next 24
+  hours, and a payment is refused, saying so, when one of those reads fails (`PRIORS_AUTOPAY_RESERVE`, on by default,
+  read from the process env).
+- 0.22.4's other changes reach this plugin only through settings it leaves to the process env: `PRIORS_PAYEE_CHECK`
+  (`before` reads Priors' check of the payee before paying; `on`'s line can name a seller registered on Priors' x402
+  facilitator). `line_send`'s fix does not reach it: the plugin offers no line board tool.
+
 ## 0.4.6 (2026-12-14)
 
 A security fix; the advisory id and its reporter are added here when the advisory is published. Every earlier version is

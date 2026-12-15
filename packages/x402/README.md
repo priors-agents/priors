@@ -391,9 +391,35 @@ const payer = createPayer({
 });
 ```
 
-A ready-made payee check: [`@x402identity/payee`](https://www.npmjs.com/package/@x402identity/payee)'s `payeeCheck`,
-from `@x402identity/payee/priors`, refuses a payee whose `payee-name` (an ENS name it reads on chain itself) does not
-hold.
+**Read the payee's Priors record first (`priorsCheck`).** One line has the payer read the seller's record before it pays,
+and refuse one tied to an agent that defaulted:
+
+```js
+import { createPayer, priorsCheck } from "@priors/x402";
+const payer = createPayer({ signer, beforePay: priorsCheck() }); // refuse: ["defaulted"], noRecord: "allow"
+```
+
+It reads Priors' check API (`CHECK_API`, https://priors.trade/api/check) for the requirement's `payTo`, once a payment,
+before anything is read, borrowed or signed, and refuses with `BEFORE_PAY_REFUSED`:
+
+- a payee tied to an agent that defaulted: any agent the address owns or declared as its wallet, as the check's own
+  verdict counts them (an address shared by several agents has no single agent as its payee). The refusal names up to
+  three of them, with the loan and the date the check gives;
+- with `noRecord: "refuse"`, a payee with no agent with a record. By default (`"allow"`) such a payee is paid: most
+  sellers have no record yet, and an ERC-8004 identity or a seller registered on Priors' facilitator that the check names
+  is not a Priors record;
+- a check it cannot read within `timeoutMs` (5000 by default), unless `failOpen: true`.
+
+The error's `check` holds what was read: `outcome`, the check's `agents`, and `defaulted` (the ids of the agents that
+defaulted). `onCheck(reading)` is told every outcome (`"allowed"`, `"no_record"`, `"defaulted"`, `"unread"`), with the
+check's `agents`, and its `identities` and `seller` as they came. Opt-in, because the check sends the payee's address to
+priors.trade (tagged `source=before`, for an aggregate count of such checks; nothing of the payer is sent). The refusal
+states a ledger fact, never a judgement of the seller, and every payee is read the same way. `checkUrl` points it at
+another deployment of the check.
+
+Another ready-made payee check: [`@x402identity/payee`](https://www.npmjs.com/package/@x402identity/payee)'s
+`payeeCheck`, from `@x402identity/payee/priors`, refuses a payee whose `payee-name` (an ENS name it reads on chain
+itself) does not hold.
 
 It is given `{ requirement, extensions, x402Version, resource, price, payTo, network, asset, payer, signal }`.
 `requirement` is a frozen deep copy (`extra` included): the payer always signs its own copy, so a hook cannot change

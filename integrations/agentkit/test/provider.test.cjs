@@ -1062,3 +1062,53 @@ test("src/fence.js is the repository's sdk/fence.mjs byte for byte (the fence @p
   if (!sdk) return t.skip("no repository checkout beside this package");
   assert.equal(fs.readFileSync(path.resolve(__dirname, "../src/fence.js"), "utf8"), fs.readFileSync(sdk, "utf8"));
 });
+
+// [x402-check-before-pay] checkPayee (growth loop batch 29's DP): the payee's Priors record read before anything is read,
+// borrowed or signed, by @priors/x402's priorsCheck. The check API is answered here (priors.trade), every request kept.
+const checked = [];
+const DEFAULT_437 = { loanId: 51691, principalUsdg: 5, backer: 8646, dueAt: 1794746970, graceEnd: 1795006170, markedAt: 1795007243 };
+const checkAnswer = (agents) => ({ query: { address: PAY_TO }, verdict: agents.some((a) => a.record.defaulted) ? "defaulted" : agents.length ? "repaid" : "no record", agents });
+const agentEntry = (id, defaulted, dflt) => ({ agentId: id, name: `agent ${id}`, matchedAs: ["owner", "declared wallet"], record: { loansRepaid: 7, volumeRepaidUsdg: 35, activeLoans: 0, defaulted, ...(dflt ? { default: dflt } : {}) } });
+/** The seller `seller`, and the check API answering `answer` (an object, or an HTTP status). */
+const withCheck = (seller, answer) => async (input, init) => {
+  const r = new Request(input, init);
+  if (new URL(r.url).hostname !== "priors.trade") return seller(input, init);
+  checked.push(r.url);
+  return typeof answer === "number" ? new Response("{}", { status: answer }) : new Response(JSON.stringify(answer), { status: 200, headers: { "content-type": "application/json" } });
+};
+
+test("checkPayee: a payee tied to an agent that defaulted: nothing read, borrowed, signed or paid; the answer names the agent, its loan and date [breaks if: checkPayee is ignored or read after the signature]", async () => {
+  paid.length = 0; checked.length = 0;
+  const reads = [];
+  const w = wallet({ balanceOf: (...a) => { reads.push("balanceOf"); return 0n; } });
+  const out = await priorsActionProvider(withCheck(ask402("50000"), checkAnswer([agentEntry(437, true, DEFAULT_437)]))).payX402WithCredit(w, { url: URL_, agentId: 437, maxPrice: "0.10", maxBorrow: "5", checkPayee: true });
+  assert.equal(out, `Error: Priors' check of ${PAY_TO} finds agent #437 (https://priors.trade/agent?id=437; loan #51691, marked 2026-11-18T13:07:23Z), which defaulted on a Priors loan. priorsCheck refuses a payee tied to an agent that defaulted: nothing was read, borrowed or signed.`);
+  assert.deepEqual(checked, [`https://priors.trade/api/check?address=${PAY_TO}&source=before`]);
+  assert.deepEqual(paid, [], "nothing paid");
+  assert.deepEqual(w.sent, [], "nothing sent");
+  assert.deepEqual(reads, [], "the balance not read");
+});
+
+test("checkPayee: a clean record is paid as before, one check read; without checkPayee no check is read, a defaulted payee included [breaks if: the check is on by default]", async () => {
+  paid.length = 0; checked.length = 0;
+  const ok = await priorsActionProvider(withCheck(ask402("50000"), checkAnswer([agentEntry(5, false)]))).payX402WithCredit(wallet({ balanceOf: 1000000n }), { url: URL_, agentId: 437, maxPrice: "0.10", checkPayee: true });
+  assert.match(ok, /^Paid 0\.05 USDG/, ok);
+  assert.equal(checked.length, 1);
+  checked.length = 0;
+  URL_ = `${URL_}&again=1`;
+  const off = await priorsActionProvider(withCheck(ask402("50000"), checkAnswer([agentEntry(437, true)]))).payX402WithCredit(wallet({ balanceOf: 1000000n }), { url: URL_, agentId: 437, maxPrice: "0.10" });
+  assert.match(off, /^Paid 0\.05 USDG/, off);
+  assert.deepEqual(checked, [], "no check without checkPayee");
+});
+
+test("checkPayee: a check that cannot be read refuses, nothing paid; the schema offers checkPayee, false by default [breaks if: an unread check pays]", async () => {
+  paid.length = 0; checked.length = 0;
+  const out = await priorsActionProvider(withCheck(ask402("50000"), 503)).payX402WithCredit(wallet({ balanceOf: 1000000n }), { url: URL_, agentId: 437, maxPrice: "0.10", checkPayee: true });
+  assert.match(out, /^Error: Priors' check of 0x[0-9a-f]{40} could not be read \(the check API answered HTTP 503\)\. priorsCheck refuses when it cannot read the check/, out);
+  assert.deepEqual(paid, []);
+  const { PayX402WithCreditSchema } = require("../dist/schemas.js");
+  assert.equal(PayX402WithCreditSchema.safeParse({ url: URL_, agentId: 437, maxPrice: "0.10", checkPayee: true }).data.checkPayee, true);
+  assert.equal(PayX402WithCreditSchema.safeParse({ url: URL_, agentId: 437, maxPrice: "0.10" }).data.checkPayee, undefined);
+  assert.match(PayX402WithCreditSchema.shape.checkPayee.description, /Default false/);
+});
+// [/x402-check-before-pay]

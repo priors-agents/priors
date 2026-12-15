@@ -36,3 +36,41 @@ export declare function requireRecord(opts?: RecordCheckOptions): (req: any, res
 export declare function withRecord<A extends any[]>(handler: (request: Request, ...rest: A) => Response | Promise<Response>, opts?: RecordCheckOptions): (request: Request, ...rest: A) => Promise<Response>;
 /** Hono middleware; use it before the x402 paymentMiddleware. */
 export declare function honoRecord(opts?: RecordCheckOptions): (c: any, next: () => Promise<void>) => Promise<Response | void>;
+
+// [x402-check-before-pay] The payer's side (growth loop batch 29's DP): a ready `beforePay` for createPayer.
+import type { BeforePayInput } from "./index.js";
+
+export interface PriorsCheckOptions {
+  /** What refuses a payee: "defaulted" (a payee tied to an agent that defaulted). Default ["defaulted"]; [] refuses none for it. */
+  refuse?: Array<"defaulted">;
+  /** A payee whose check finds no agent with a record: "allow" (default) or "refuse". */
+  noRecord?: "allow" | "refuse";
+  /** Pay when the check cannot be read (default false: BEFORE_PAY_REFUSED). */
+  failOpen?: boolean;
+  /** The check API (default CHECK_API, https://priors.trade/api/check); https, or http on localhost. */
+  checkUrl?: string;
+  /** How long the check may take, in ms (default 5000). */
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  /** Told each outcome; an error it throws is ignored. */
+  onCheck?: (r: PriorsCheckReading) => void;
+}
+
+/** What the check found for a payee. `agents`, `identities` and `seller` are the check API's own fields, as they came
+ *  (null when absent, or when the check could not be read). */
+export interface PriorsCheckReading {
+  payTo: string;
+  outcome: "allowed" | "no_record" | "defaulted" | "unread";
+  agents: Array<Record<string, any>> | null;
+  identities: Record<string, any> | null;
+  seller: Record<string, any> | null;
+  verdict: string | null;
+  /** with outcome "unread": why */
+  why?: string;
+}
+
+/** A `beforePay` that reads the payee's Priors record before anything is signed. A refusal is a PayError
+ *  BEFORE_PAY_REFUSED with `check` (the reading; `defaulted`: the ids of the agents that defaulted). Options it cannot
+ *  read throw a TypeError here. */
+export declare function priorsCheck(opts?: PriorsCheckOptions): (payment: BeforePayInput) => Promise<void>;
+// [/x402-check-before-pay]

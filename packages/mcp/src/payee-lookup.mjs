@@ -16,6 +16,12 @@
 // registry's own files tie this address to:", each identity ("#26927, an ERC-8004 identity with no Priors record yet (its
 // page): the address is its declared wallet."), "And {n} more." past three, then "Not an endorsement.". It says whom the
 // registry's own files tie the address to, never whether to pay it.
+// The seller registered on Priors' x402 facilitator whose payTo the address is (growth loop batch 29's DZ: the check's
+// `seller`, which the data Worker gives only for an address no agent with a record owns or declared, where its
+// CHECK_SELLERS serves the host): read by the same rule, under "Priors has no record for this address.", before the
+// identities: "The address is the payTo of a seller registered on Priors' x402 facilitator (90 payments settled there).",
+// then "Not an endorsement."; its name and link are its own words, which only a caller with a fence says, and its status
+// there is data, never words. It says whom the facilitator's own registry ties the address to, never whether to pay it.
 // One source for both servers: the hosted find_agent_by_address imports this file (mcp-worker/tools.mjs, PAYEE_LOOKUP), and
 // @priors/mcp's payee line after pay_url's and pay_gateway's payment (PRIORS_PAYEE_CHECK) imports
 // packages/mcp/src/payee-lookup.mjs, a byte-for-byte copy (scripts/test-payee-lookup-package.mjs fails on any drift).
@@ -92,10 +98,35 @@ export function identityFacts(x) {
 export const identitiesWords = (ids) => (ids ? [IDENTITIES_LEAD, ...ids.identities.map(identityFacts), moreWords(ids.more), IDENTITIES_NOTE].filter(Boolean) : []);
 // [/check-identities]
 
+// [check-sellers] the seller registered on Priors' x402 facilitator behind an address (growth loop batch 29's DZ)
+/** What a caller with a fence says before the seller's name and link. */
+export const SELLER_OWN = "Its name and link are its own words:";
+export const SELLER_NOTE = "Not an endorsement.";
+const SELLER_STATUS = new Set(["approved", "review", "hidden"]);
+/**
+ * The check's `seller` field as these words read it: { status, count, name, url }, or null when there is no field or one
+ * it has no words for (a status other than approved, review and hidden, no name, a settled count that is not a whole
+ * number). `name` and `url` are the check's, as they came (a caller fences them); `status` is data, never words.
+ */
+export function sellerReading(field) {
+  if (!field || typeof field !== "object" || typeof field.name !== "string" || !field.name || !SELLER_STATUS.has(field.status)) return null;
+  const count = field.settled && typeof field.settled === "object" ? field.settled.count : null;
+  if (!Number.isSafeInteger(count) || count < 0) return null;
+  return { status: field.status, count, name: field.name, url: typeof field.url === "string" && field.url ? field.url : null };
+}
+/** One seller: "The address is the payTo of a seller registered on Priors' x402 facilitator (90 payments settled there)." */
+export function sellerFacts(s) {
+  return `The address is the payTo of a seller registered on Priors' x402 facilitator (${s.count} ${s.count === 1 ? "payment" : "payments"} settled there).`;
+}
+/** The seller's words for a line with no fence (no name), in order: its facts, the note; none without a reading. */
+export const sellerWords = (s) => (s ? [sellerFacts(s), SELLER_NOTE] : []);
+// [/check-sellers]
+
 /** @priors/mcp's one line after a payment to `payTo` (PRIORS_PAYEE_CHECK): "" when the check was not read. With `ids`
- *  (identitiesReading's) and no agent found, the identities' words after "Priors has no record for this address.". */
-export function payeeLine(payTo, reading, ids = null) {
+ *  (identitiesReading's) and no agent found, the identities' words after "Priors has no record for this address."; with
+ *  `seller` (sellerReading's) and no agent found, the seller's words before them. */
+export function payeeLine(payTo, reading, ids = null, seller = null) {
   if (!reading) return "";
-  if (reading.none) return [`Priors' check of ${payTo}: ${NO_RECORD}`, ...identitiesWords(ids)].join(" ");
+  if (reading.none) return [`Priors' check of ${payTo}: ${NO_RECORD}`, ...sellerWords(seller), ...identitiesWords(ids)].join(" ");
   return [`Priors' check of ${payTo}:`, ...reading.agents.map(agentFacts), moreWords(reading.more), NOT_ENDORSED].filter(Boolean).join(" ");
 }

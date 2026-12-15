@@ -444,3 +444,6 @@ export declare function recordFromCheck(body: any): PriorsRecord;
 export declare function judge(record: PriorsRecord, policy?: { refuseDefaulted?: boolean; minRepaid?: number; minScore?: number | null }): { ok: boolean; reason?: string; message?: string };
 export declare function priceFor(record: PriorsRecord, base: string, tiers?: Array<{ minRepaid: number; price: string }>): string;
 export declare const CHECK_API: string;
+// [x402-check-before-pay] the payer's side: a ready beforePay that reads the payee's Priors record (growth loop batch 29's DP)
+export { priorsCheck } from "./check.js";
+export type { PriorsCheckOptions, PriorsCheckReading } from "./check.js";

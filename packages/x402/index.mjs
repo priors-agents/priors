@@ -5,4 +5,6 @@ export { registerUsdg, priorsFacilitator, priorsFacilitatorClient, createResourc
 export { createPayer, createUsdgClient, resend, readCapped, MAX_BODY_BYTES, DEFAULT_TIMEOUT_MS, CappedExactEvmScheme, toX402Signer, pickV1Requirement, pickV2Requirement, signPaymentV1, SKEW_SECONDS, purchaseKey } from "./src/payer.mjs";
 export { PayError, settleLoans } from "./src/credit.mjs";
 export { recordGate, payerOf, recordFromCheck, judge, priceFor, CHECK_API } from "./src/gate.mjs";
+// [x402-check-before-pay] the payer's side: a ready beforePay that reads the payee's Priors record (growth loop batch 29's DP)
+export { priorsCheck } from "./src/check.mjs";
 export { repayWindow, autopayReserve, defaultCap as autopayDefaultCap } from "./src/autopay.mjs";

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 (2026-12-15)
+
+No security fix. One option, off by default: `checkPayee` (below). It depends on `@priors/x402` 0.10.0 (it depended on
+0.8.8).
+
+- **`checkPayee` on `pay_x402_with_priors_credit`** (default false; growth loop batch 29's DP). With `checkPayee: true`,
+  the action reads the seller's Priors record before anything is read, borrowed or signed, through `@priors/x402`
+  0.10.0's `priorsCheck`, and pays nothing to an address tied to an agent that defaulted, nor when the record cannot be
+  read, saying so. An address with no record is paid. It sends the payee's address to priors.trade, which is why it is
+  off by default. Without it, the action's own code is 0.3.2's; the dependency's changes since 0.8.8 are in
+  `@priors/x402`'s CHANGELOG.
+
 ## 0.3.2 (2026-12-14)
 
 Security fixes from the private reports of 2026-12-12 by @Miielp1 (GHSA-vrgp-g65h-3653, filed twice:

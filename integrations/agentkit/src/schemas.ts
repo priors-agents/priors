@@ -62,6 +62,14 @@ export const PayX402WithCreditSchema = z
       .describe(
         "Request body, e.g. an OpenAI-style chat completion request as JSON; sent as application/json when it parses",
       ),
+    // [x402-check-before-pay] growth loop batch 29's DP
+    checkPayee: z
+      .boolean()
+      .optional()
+      .describe(
+        "Default false. true: read the payee's Priors record before paying (it sends the payee's address to priors.trade), and pay nothing to an address tied to an agent that defaulted, nor when the record cannot be read",
+      ),
+    // [/x402-check-before-pay]
   })
   .describe(
     "Pay an x402 URL in USDG on Robinhood Chain, borrowing the gap from the Priors line if needed",

@@ -22,6 +22,10 @@
 // and a v1 header naming different payers (a v2 paywall reads one, a v1 paywall the other). A header that does not
 // decode is refused too: whichever decoder the paywall uses, it never sees a payment the check did not judge.
 import { payerOf, judge, recordGate } from "./gate.mjs";
+// [x402-check-before-pay] the payer's side (priorsCheck, below)
+import { PayError } from "./credit.mjs";
+import { CHECK_API, recordFromCheck } from "./gate.mjs";
+// [/x402-check-before-pay]
 
 /** The headers x402 carries a payment in: v2 `PAYMENT-SIGNATURE`, v1 `X-PAYMENT`. Both are read when both are sent. */
 const PAYMENT_HEADERS = ["payment-signature", "x-payment"];
@@ -146,3 +150,104 @@ export function honoRecord(opts = {}) {
     await next();
   };
 }
+
+// [x402-check-before-pay] The payer's side (growth loop batch 29's DP): a ready `beforePay` for createPayer that reads the
+// payee's Priors record before anything is read, borrowed or signed.
+//
+//   import { createPayer, priorsCheck } from "@priors/x402";
+//   createPayer({ ..., beforePay: priorsCheck() });                       // refuse: ["defaulted"], noRecord: "allow"
+//
+// One GET of the check API (CHECK_API by default) for the requirement's payTo, tagged source=before (an aggregate count
+// of such checks; nothing of the payer is sent). It refuses, with BEFORE_PAY_REFUSED and nothing signed:
+//   - a payee tied to an agent that defaulted: any agent the address owns or declared as its wallet, the check's own
+//     "defaulted" (a shared address has no single agent as its payee: every agent of it counts the same), naming up to
+//     three of them with the loan and the date the check gives (record.default, where its DEFAULT_FACTS serves);
+//   - with noRecord "refuse", a payee with no agent with a record (an ERC-8004 identity or a seller registered on Priors'
+//     facilitator the check names is not a Priors record);
+//   - a check it cannot read (an HTTP error, a body that is not a check answer, a network error, no answer within
+//     timeoutMs), unless failOpen.
+// The refusal states a ledger fact (a loan that defaulted, its date), never a judgement; the payee's own words never
+// reach it (only its address, which the payer has read as one). onCheck is told each outcome: "allowed", "no_record",
+// "defaulted" or "unread", with the check's agents, and its identities and seller as they came (null when absent).
+
+const REFUSABLE = new Set(["defaulted"]);
+const SHOWN = 3;
+const agentPage = (id) => `https://priors.trade/agent?id=${id}`;
+const isoOf = (s) => new Date(Number(s) * 1000).toISOString().replace(".000Z", "Z");
+/** "agent #437 (https://priors.trade/agent?id=437; loan #51691, marked 2026-11-18T13:07:23Z)", the loan and the date only
+ *  when the check gives them. */
+function defaultedWords(a) {
+  const d = a.record && a.record.default && typeof a.record.default === "object" ? a.record.default : null;
+  const loan = d && Number.isSafeInteger(d.loanId) && d.loanId >= 0 ? `; loan #${d.loanId}` : "";
+  const at = d && Number.isSafeInteger(d.markedAt) && d.markedAt > 0 ? `${loan ? "," : ";"} marked ${isoOf(d.markedAt)}` : "";
+  return `agent #${a.agentId} (${agentPage(a.agentId)}${loan}${at})`;
+}
+/** "A", "A and B", "A, B and C", "A, B, C and 2 more". */
+function listed(words) {
+  const shown = words.slice(0, SHOWN), more = words.length - shown.length;
+  if (more > 0) return `${shown.join(", ")} and ${more} more`;
+  return shown.length > 1 ? `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}` : shown[0];
+}
+const localHttp = (u) => u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+
+/**
+ * A `beforePay` for createPayer: { refuse = ["defaulted"], noRecord = "allow", failOpen = false, checkUrl = CHECK_API,
+ * timeoutMs = 5000, fetchImpl = globalThis.fetch, onCheck = null }. Options it cannot read throw a TypeError here, never at
+ * a payment.
+ */
+export function priorsCheck(opts = {}) {
+  const { refuse = ["defaulted"], noRecord = "allow", failOpen = false, checkUrl = CHECK_API, timeoutMs = 5_000, fetchImpl = globalThis.fetch, onCheck = null } = opts;
+  if (!Array.isArray(refuse) || !refuse.every((r) => REFUSABLE.has(r))) throw new TypeError(`priorsCheck: refuse must be a list of ${[...REFUSABLE].map((r) => JSON.stringify(r)).join(", ")}`);
+  if (noRecord !== "allow" && noRecord !== "refuse") throw new TypeError('priorsCheck: noRecord must be "allow" or "refuse"');
+  if (typeof failOpen !== "boolean") throw new TypeError("priorsCheck: failOpen must be true or false");
+  if (!(Number.isFinite(timeoutMs) && timeoutMs > 0)) throw new TypeError("priorsCheck: timeoutMs must be a number of milliseconds above 0");
+  let base;
+  try { base = new URL(checkUrl); } catch (_) { throw new TypeError("priorsCheck: checkUrl must be a URL"); }
+  if (base.protocol !== "https:" && !localHttp(base)) throw new TypeError("priorsCheck: checkUrl must be https (http only for localhost)");
+  if (typeof fetchImpl !== "function") throw new TypeError("priorsCheck: fetchImpl must be a function");
+  if (onCheck !== null && onCheck !== undefined && typeof onCheck !== "function") throw new TypeError("priorsCheck: onCheck must be a function");
+  const refuseDefaulted = refuse.includes("defaulted");
+  const tell = (r) => { if (onCheck) { try { onCheck(r); } catch (_) { /* an observer: its error is not the payment's */ } } };
+  const done = " nothing was read, borrowed or signed";
+
+  return async function priorsCheckBeforePay({ payTo, signal } = {}) {
+    const u = new URL(base.href);
+    u.searchParams.set("address", String(payTo).toLowerCase());
+    u.searchParams.set("source", "before");
+    const timeout = AbortSignal.timeout(timeoutMs);
+    let body, why = null, timer;
+    try {
+      const late = new Promise((_, no) => { timer = setTimeout(() => no(Object.assign(new Error("late"), { late: true })), timeoutMs); });
+      const r = await Promise.race([fetchImpl(u.href, { method: "GET", headers: { accept: "application/json" }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout }), late]);
+      if (!r.ok) why = `the check API answered HTTP ${r.status}`;
+      else {
+        try { body = await Promise.race([r.json(), late]); } catch (e) { if (e?.late) throw e; why = `the check API answered HTTP ${r.status} with a body that is not JSON`; }
+        if (why === null) recordFromCheck(body); // throws on a body that is not a check answer: unread, never "no record"
+      }
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason ?? e; // the caller stopped: not the check's answer
+      why = e?.late || timeout.aborted ? `the check API did not answer within ${Math.max(1, Math.round(timeoutMs / 1000))} s` : String(e?.message || e).slice(0, 200);
+    } finally { clearTimeout(timer); }
+    if (why !== null) {
+      tell({ payTo, outcome: "unread", why, agents: null, identities: null, seller: null, verdict: null });
+      if (failOpen) return;
+      throw new PayError("BEFORE_PAY_REFUSED", `pay: Priors' check of ${payTo} could not be read (${why}). priorsCheck refuses when it cannot read the check (failOpen: true pays without it):${done}`, { check: { payTo, outcome: "unread", why } });
+    }
+    const agents = body.agents;
+    const reading = { payTo, agents, identities: body.identities ?? null, seller: body.seller ?? null, verdict: body.verdict ?? null };
+    const defaulted = agents.filter((a) => a.record.defaulted === true);
+    if (refuseDefaulted && defaulted.length) {
+      tell({ ...reading, outcome: "defaulted" });
+      const named = listed(defaulted.map(defaultedWords));
+      const finds = agents.length === 1 ? `${named}, which defaulted on a Priors loan` : `${agents.length} agents tied to this address, so no single agent is the payee, and ${named} defaulted on a Priors loan`;
+      throw new PayError("BEFORE_PAY_REFUSED", `pay: Priors' check of ${payTo} finds ${finds}. priorsCheck refuses a payee tied to an agent that defaulted:${done}`, { check: { ...reading, outcome: "defaulted", defaulted: defaulted.map((a) => a.agentId) } });
+    }
+    if (!agents.length) {
+      tell({ ...reading, outcome: "no_record" });
+      if (noRecord === "refuse") throw new PayError("BEFORE_PAY_REFUSED", `pay: Priors has no record for ${payTo}: its check finds no agent with a record. priorsCheck({ noRecord: "refuse" }) refuses such a payee:${done}`, { check: { ...reading, outcome: "no_record" } });
+      return;
+    }
+    tell({ ...reading, outcome: "allowed" });
+  };
+}
+// [/x402-check-before-pay]
