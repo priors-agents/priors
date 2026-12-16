@@ -323,7 +323,7 @@ its `sdk/store.mjs`, byte for byte, the same code Go mode's Storage tab runs):
 
 | Tool | What it does |
 |---|---|
-| `store_file(base64 \| path, name?, encrypt?)` | encrypts the file to this wallet's key (AES-256-GCM; its name, size and sha256 sealed in the manifest; `encrypt: false` writes it in clear), sends it in chunks of up to 94,000 bytes to a codeless address, one transaction each, then the manifest, and returns `{ manifest: { tx, block, index }, sha256, bytes, gas }`. Files up to 10 MB, as much as one call can write at the pace below |
+| `store_file(base64 \| path, name?, encrypt?)` | encrypts the file to this wallet's key (AES-256-GCM; its name, size and sha256 sealed in the manifest; `encrypt: false` writes it in clear, only with `PRIORS_STORE_CLEAR=on`), reads a `path` only inside `PRIORS_STORE_DIR`, sends it in chunks of up to 94,000 bytes to a codeless address, one transaction each, then the manifest, and returns `{ manifest: { tx, block, index }, sha256, bytes, gas }`. Files up to 10 MB, as much as one call can write at the pace below |
 | `read_file(tx \| block + index)` | reads the manifest and each chunk by its block and index (every full node keeps those; a node's hash index does not keep them forever), checks each chunk's hash, sender, recipient and length and the whole file's sha256, decrypts it with this wallet's key, and returns it as base64 with its name. Read-only |
 
 The wallet pays the gas in ETH: about 41,000 gas per KB at the calldata floor (EIP-7623, on for Robinhood Chain). No
@@ -332,6 +332,20 @@ a burst never raises the base fee for everyone; a file whose paced writes do not
 anything is sent, with the size that fits. What stays public: the encrypted size, the times and this wallet as the
 sender. What is written stays in the chain's history: never store personal data, even encrypted. Without the switch
 nothing changes: no tool, no sentence in the instructions, nothing of it loaded.
+
+What a model can make these tools do is bounded by three settings of yours, read only with `PRIORS_STORE=on` (from
+0.23.1; 0.23.0 read any path it was given, a `.env` or `/proc/self/environ` with the key included, and wrote
+it in clear when asked):
+
+| variable | default | |
+|---|---|---|
+| `PRIORS_STORE_DIR` | none: no path is read | the only directory `store_file` reads a `path` in (absolute, or starting with `~/`; a relative `path` is read from it). Its real path counts: a link or `..` that leads out of it is refused, and so is any hidden file or directory under it (a name starting with `.`: `.env`, `.ssh`, `.git`). Unset, a `path` is refused and `base64` still works. Name a directory that holds only what the agent may store |
+| `PRIORS_STORE_CLEAR` | `off` | `on`: `encrypt: false` writes in clear, readable by anyone for good; off, it is refused before anything is read |
+| `PRIORS_MAX_STORE_GAS_TOTAL` | `30000000` | the most gas `store_file` spends while the server runs (about 730 KB stored), each file's floor gas held to it before anything is sent; `0` stores nothing |
+
+Whatever the settings, a file holding this wallet's key (its hex with or without `0x`, in any case, or its raw bytes) is
+never written by `store_file` nor returned by `read_file`. A value of these settings the server cannot read stops the
+start.
 
 ## Trading agents (off by default)
 
@@ -641,7 +655,8 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_MAX_PRICE_USD` | `1.00` | ceiling on what `pay_url` (and `pay_gateway`) may be told to pay per call |
 | `PRIORS_MAX_BORROW_USD` | `25` | ceiling on `borrow`, on `pay_url`'s (and `pay_gateway`'s) `max_borrow_usd`, and on one `line_key_spend` payment |
 | `PRIORS_MAX_SPEND_USD` | `5` | most `pay_url` (with `pay_gateway`) may sign in total while the server runs (counted when signed) |
-| `PRIORS_PAY_PRIORS_MAX` | none: never | (0.23.0) the most PRIORS `pay_url` may pay a seller in one payment, in whole PRIORS (`25`, `2.5`). Set, `pay_url` pays a seller's PRIORS offer (x402 `exact` by Permit2, at the seller's own amount) within it when the wallet's allowance to Permit2 and its PRIORS cover it, and USDG as before otherwise; when a seller offered PRIORS and was paid in USDG, the answer says why. PRIORS payments count against none of the USD caps: the allowance to Permit2 bounds them. That approval is the operator's own step, made once with `@priors/x402`'s `approvePermit2`. A value that is not an amount above 0 stops the start. tools/list and the instructions are unchanged. The seller's facilitator must settle PRIORS: Priors' does only with its `PRIORS_PERMIT2` switch, not on in production yet |
+| `PRIORS_PAY_PRIORS_MAX` | none: never | (0.23.0) the most PRIORS `pay_url` may pay a seller in one payment, in whole PRIORS (`25`, `2.5`). Set, `pay_url` pays a seller's PRIORS offer (x402 `exact` by Permit2, at the seller's own amount) within it when the wallet's allowance to Permit2 and its PRIORS cover it, and USDG as before otherwise; when a seller offered PRIORS and was paid in USDG, the answer says why. PRIORS payments count against none of the USD caps: `PRIORS_PAY_PRIORS_TOTAL` bounds them while the server runs, and the allowance to Permit2 bounds them all together. That approval is the operator's own step, made once with `@priors/x402`'s `approvePermit2`. A value that is not an amount above 0 stops the start. tools/list and the instructions are unchanged. The seller's facilitator must settle PRIORS: Priors' does only with its `PRIORS_PERMIT2` switch, not on in production yet |
+| `PRIORS_PAY_PRIORS_TOTAL` | five times `PRIORS_PAY_PRIORS_MAX` | (0.23.1) read only with `PRIORS_PAY_PRIORS_MAX` set: the most `pay_url` pays in PRIORS in total while the server runs, counted when signed (a payment sent again counts once); a seller's PRIORS amount past what it leaves is paid in USDG as before, under the USD caps, and the answer says why; `0` pays none in PRIORS; a value that is not an amount stops the start. In 0.23.0 nothing bounded the process's PRIORS payments but the allowance |
 | `PRIORS_MAX_BORROW_TOTAL_USD` | `25` | most `borrow`, `pay_url` (and `pay_gateway`) and `line_key_spend` may borrow in total while the server runs (a borrow sent whose answer was lost counts: it may have opened a loan) |
 | `PRIORS_MAX_SPEND_DAY_USD` | none | (0.8.0) most `pay_url` (with `pay_gateway`) may sign per UTC day for the agent and for its wallet, across restarts and every process sharing `PRIORS_STATE_DIR`; needs `PRIORS_AGENT_ID` and a state directory, or the server does not start; (0.12.0) `first_line`'s bond counts against it too, and so does a `line_key_spend` payment |
 | `PRIORS_MAX_BORROW_DAY_USD` | none | (0.8.0) most `borrow`, `pay_url`, `pay_gateway`, `fund_base` and `line_key_spend` may borrow per UTC day for the agent and for its wallet, the same way; `0` turns borrowing off. It also counts the pool's record of today's loans, whichever client took them: the agent's, and for the wallet those of every agent it owned when each was taken (see "Limits per day") |
@@ -656,7 +671,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_AUTOREPAY` | the bundled deployments file's `autoRepay` (AutoRepay v2, `0x72B510AF4e66e5960aB9b975e0BdCf80239e83A0`, deployed 2026-10-20; versions published before then bundle none) | AutoRepay v2's address, for `autopay_on`, `autopay_off` and the Autopay lines of `credit_status`; AutoRepay v1 (retired before use) is refused |
 | `PRIORS_V5`, `PRIORS_V5_ROOT` | the bundled deployments file's `seatVaultV5` and `seatVaultV5AgentId` (none until V5 is deployed) | SeatVaultV5 and its root's agent id: a borrow on a V5 line (the `borrow` tool, `pay_url`) refreshes it first, for a term of at most 10 days (a longer one is refused before anything is sent). The agent's key may refresh and borrow 24 hours after V5 recorded it (`noteDelegate`, sent for it when needed); until then V5 lends it nothing, whatever the line's room, and the tool says when the key can borrow |
 | `PRIORS_MAX_AUTOPAY_USD` | `25` | the most `autopay_on` enrolls per loan (stage 0) |
-| `PRIORS_AUTOPAY_RESERVE` | on | with Autopay on, `pay_url`, `fund_base` and `save` keep back what loans whose window opens in the next 24 h will pull from this wallet, and say so when a payment, a save or a move would cut into it; `off` turns that off. Every plan that pulls through the wallet's one USDG approval to AutoRepay counts (from 0.22.4; the configured agent's alone before): its wallet plan for each agent it is the declared wallet of and its owner plan for each agent it owns, found and read as auto-borrow's check reads them. The approval is read first: at 0 nothing can pull, so nothing is kept and no plan is read. With an approval, a read that fails refuses the payment, the save or the move, saying so (before 0.22.4 it kept nothing back and paid). A read is reused for 60 s in a session, and read again after a loan this server takes |
+| `PRIORS_AUTOPAY_RESERVE` | on | with Autopay on, `pay_url`, `fund_base` and `save` keep back what loans whose window opens in the next 24 h will pull from this wallet, and say so when a payment, a save or a move would cut into it; `off` turns that off. Every plan that pulls through the wallet's one USDG approval to AutoRepay counts (from 0.22.4; the configured agent's alone before): its wallet plan for each agent it is the declared wallet of and its owner plan for each agent it owns, found and read as auto-borrow's check reads them. The approval is read first: at 0 nothing can pull, so nothing is kept and no plan is read. With an approval, a read that fails refuses the payment, the save or the move, saying so (before 0.22.4 it kept nothing back and paid). A read is reused for 60 s in a session, and read again after a loan this server takes and after an `autopay_on`, `autopay_off` or `repay` call (before 0.23.1, a save or payment right after `autopay_on` could use the read from before it) |
 | `PRIORS_PT` | on | `off` (or `false`, `0`, `no`) removes the PT-USDG tools |
 | `PRIORS_MAX_PT_USD` | `50` | most USDG one `pt_buy` may spend (sales and redemptions only turn the wallet's PT back into USDG) |
 | `PRIORS_MAX_PT_TOTAL_USD` | `200` | most USDG `pt_buy` and `pt_buy_and_deposit` may spend in total while the server runs, counted from the call's check (a buy whose swap was sent counts, even if its answer is lost; one whose swap did nothing counts nothing) |
@@ -704,7 +719,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.23.0"],
+      "args": ["-y", "@priors/mcp@0.23.1"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -726,7 +741,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.23.0"],
+      "args": ["-y", "@priors/mcp@0.23.1"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -739,7 +754,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.23.0' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.23.1' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -847,7 +862,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.23.0"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.23.1"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -859,7 +874,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.23.0"]
+    args: ["-y", "@priors/mcp@0.23.1"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -886,7 +901,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.23.0 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.23.1 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

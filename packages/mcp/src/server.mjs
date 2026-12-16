@@ -27,6 +27,9 @@
 //                          says why); unset or "", never. The one approval of PRIORS to Permit2 is the operator's own step
 //                          (@priors/x402 approvePermit2) and bounds every PRIORS payment together; PRIORS payments count
 //                          against none of the USD caps
+//   PRIORS_PAY_PRIORS_TOTAL  with PRIORS_PAY_PRIORS_MAX set: the most pay_url pays in PRIORS in total while the server
+//                          runs, counted when signed (default five times PRIORS_PAY_PRIORS_MAX; "0": none); a seller's
+//                          PRIORS amount past it is paid in USDG, and the answer says why (0.23.1)
 //   PRIORS_MAX_BORROW_TOTAL_USD  most borrowed in total per process (default 25)
 //   PRIORS_MAX_SPEND_DAY_USD   most pay_url may sign per UTC day for the agent (and for its wallet), across restarts and
 //                          every process that shares PRIORS_STATE_DIR (src/daily.mjs; default: no daily limit). Needs
@@ -502,14 +505,15 @@ function envDollars(env, name, dflt) {
   return X.toAtomicUsdg(`$${String(raw).trim()}`);
 }
 
-/** The most PRIORS one pay_url payment may take (PRIORS_PAY_PRIORS_MAX): null when unset or "" (pay_url never pays PRIORS). */
-function envPriors(env, name) {
+/** The most PRIORS one pay_url payment may take (PRIORS_PAY_PRIORS_MAX): null when unset or "" (pay_url never pays PRIORS).
+ *  `zero`: 0 is a value (PRIORS_PAY_PRIORS_TOTAL's "none"). */
+function envPriors(env, name, { zero = false } = {}) {
   const raw = env[name];
   if (raw === undefined || raw === null || String(raw).trim() === "") return null;
   const s = String(raw).trim();
   if (!/^\d+(\.\d{1,18})?$/.test(s)) throw new Error(`${name} must be an amount of PRIORS like 25 or 2.5 (whole PRIORS, at most 18 decimals)`);
   const a = X.toAtomicPriors(`${s} PRIORS`, name);
-  if (a <= 0n) throw new Error(`${name} must be above 0 (unset, pay_url never pays in PRIORS)`);
+  if (a <= 0n && !zero) throw new Error(`${name} must be above 0 (unset, pay_url never pays in PRIORS)`);
   return a;
 }
 
@@ -615,6 +619,11 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   const spendCap = envDollars(env, "PRIORS_MAX_SPEND_USD", 5);
   // PRIORS by Permit2 in pay_url (@priors/x402 createPayer prefer "PRIORS"): null, never, unless set
   const priorsMax = envPriors(env, "PRIORS_PAY_PRIORS_MAX");
+  // 0.23.1: the most pay_url pays in PRIORS while the server runs, counted when signed (P-2's rule: each tool that
+  // commits new money has a total of its own, and PRIORS counts against none of the USD caps). Read only with
+  // PRIORS_PAY_PRIORS_MAX set: unset, five times it (as PRIORS_MAX_SPEND_USD's 5 is five calls at PRIORS_MAX_PRICE_USD's 1);
+  // "0", none. A seller's PRIORS amount it has no room for is paid in USDG, as one above PRIORS_PAY_PRIORS_MAX is.
+  const priorsTotal = priorsMax === null ? null : envPriors(env, "PRIORS_PAY_PRIORS_TOTAL", { zero: true }) ?? priorsMax * 5n;
   const borrowTotalCap = envDollars(env, "PRIORS_MAX_BORROW_TOTAL_USD", 25);
   const maxSaveCeiling = envDollars(env, "PRIORS_MAX_SAVE_USD", 50);
   const saveTotalCap = envDollars(env, "PRIORS_MAX_SAVE_TOTAL_USD", 200);
@@ -770,6 +779,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   const storeRaw = String(env.PRIORS_STORE ?? "").trim().toLowerCase();
   if (storeRaw && !/^(on|true|1|yes|off|false|0|no|none)$/.test(storeRaw)) throw new Error(looksLikeKey(storeRaw) ? "PRIORS_STORE holds what looks like a private key: take it out of that variable" : "PRIORS_STORE must be on or off");
   const STO = /^(on|true|1|yes)$/.test(storeRaw) ? await import("./store-tools.mjs") : null;
+  // 0.23.1: PRIORS_STORE_DIR, PRIORS_STORE_CLEAR and PRIORS_MAX_STORE_GAS_TOTAL, read only with it on; the key in use
+  // and PRIORS_KEY (as redact() takes them) are never written by store_file nor returned by read_file
+  const storeSettings = STO ? STO.storeSettingsOf(env, { looksLikeKey, keys: [rawKey ?? "", typeof env.PRIORS_KEY === "string" ? env.PRIORS_KEY : ""] }) : null;
   // [/store]
   // [payee-lookup] PRIORS_PAYEE_CHECK (growth loop batch 20's CJ; off by default, because the check sends the payee's
   // address to priors.trade): "on" alone turns it on; any other value, or none, leaves it off, and then no request leaves
@@ -783,7 +795,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   // [/payee-lookup]
   // What signs against PRIORS_MAX_SPEND_USD and PRIORS_MAX_SPEND_DAY_USD, in the answers that name them.
   const signers = gatewayOn ? "pay_url and pay_gateway" : "pay_url";
-  const session = { spent: 0n, borrowed: 0n, saved: 0n, ptBought: 0n, bridged: 0n, stocks: 0n };
+  const session = { spent: 0n, borrowed: 0n, saved: 0n, ptBought: 0n, bridged: 0n, stocks: 0n, priors: 0n };
   const allowLocal = env.PRIORS_ALLOW_LOCAL === "1";
   // 0.8.0: the hosts pay_url may pay (pay-hosts.mjs; unset: any public https host, as before). A bad entry stops the
   // start, so a typo never widens the list; a value shaped like a key is refused without being echoed.
@@ -925,10 +937,13 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       // Right before this call's borrow is sent: the day's borrow limit with the pool's record of the agent's loans.
       const poolDay = (nothing) => poolHolds(day, nothing);
       // this call's own nonce pin (TurnWallet, GHSA-27fm): a call running beside it never reads, replaces or empties it
-      const own = { turn: null };
+      // (`pulls`: the call changed what Autopay pulls from the wallet, movesPulls, 0.23.1)
+      const own = { turn: null, pulls: false };
       const p = MONEY_CALL.run(own, () => fn(args, deadline, count, { add, reserveDay, landed, poolDay })).finally(() => {
         own.turn = null; // the nonce a borrow's check pinned (poolHolds) holds for this call only
-        if (did.borrowed > 0n) planReads = null; // [autopay-reserve-b29] the 24-hour reserve reads its loan at the next call
+        // [autopay-reserve-b29] the 24-hour reserve reads its loan at the next call, and a plan or loan this call changed
+        // (0.23.1), whether its write answered, failed or lost its answer
+        if (did.borrowed > 0n || own.pulls) planReads = null;
         for (const k of Object.keys(kept)) session[k] -= kept[k];
         if (day) ledger.settle(day, did.spent, did.borrowed, loans);
       });
@@ -1861,8 +1876,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
    *  approval is read first: at 0 nothing can pull, so nothing is kept and no plan is read (one eth_call, the common
    *  case). With an approval, a read that fails refuses (RESERVE_UNREAD, the caller's words): nothing is ever paid with 0
    *  kept because a read failed (0.22.3 kept nothing back then). The plans' lookup gets a quarter of the call's budget
-   *  (10 s at most), each status 10 s; a read that passed is reused for RESERVE_REUSE_MS (60 s) and the approval read
-   *  again at each call. pay_url, pay_gateway, fund_base (and its check right before the deposit) and save keep it. */
+   *  (10 s at most), each status 10 s; a read that passed is reused for RESERVE_REUSE_MS (60 s), until this server
+   *  takes a loan or changes what Autopay pulls (planReads), and the approval read again at each call. pay_url,
+   *  pay_gateway, fund_base (and its check right before the deposit) and save keep it. */
   const RESERVE_LOOKUP_MS = Math.min(10_000, Math.floor(callBudgetMs / 4));
   // [autopay-reserve-b29]
   const RESERVE_REUSE_MS = deps.reserveReuseMs ?? 60_000;
@@ -1889,8 +1905,12 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   }
   // [autopay-reserve-b29]
   /** The statuses of the plans the reserve read last ({ at, list }), reused for RESERVE_REUSE_MS; a loan this session
-   *  takes drops them (serial). */
+   *  takes, and an autopay_on, autopay_off or repay call, drop them when the call ends (serial; 0.23.1). */
   let planReads = null;
+  /** Marks the money call running now (serial) as one that changes what Autopay pulls from the wallet: a plan turned on
+   *  or off, its limit, a loan repaid. planReads is dropped when that call ends, as after a loan, whatever its write
+   *  answered (before 0.23.1, autopay_on left the 60 s read of the plans from before it in place). */
+  const movesPulls = () => { const call = MONEY_CALL.getStore(); if (call) call.pulls = true; else planReads = null; };
   /**
    * What every Autopay plan pulls through this wallet's one USDG approval, for its loans whose window opens within
    * `windowS` seconds (Infinity: every open loan): { owed, counted: the agents whose plans pull }. The plans are those of
@@ -2238,7 +2258,8 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     return payPurchase({ who: "pay_url", autoBase: autoBase !== null, same: "the same method, URL and body", target: `${method} ${u.href}`, url, init, purchase, urlOnly, maxPrice, maxBorrow, auto, useSavings: use_savings, signer,
       // Base (when on): a USDC requirement there is paid from the Base float, never from a loan or savings, and never
       // from USDC a return to Robinhood Chain still in flight may pull (baseHeld)
-      payerOpts: { ...(baseOn ? { networks, baseProvider, baseReserve: baseHeld } : {}), ...(priorsMax ? { prefer: "PRIORS", maxPriors: priorsMax } : {}) },
+      payerOpts: { ...(baseOn ? { networks, baseProvider, baseReserve: baseHeld } : {}) },
+      priors: true, // a seller's PRIORS offer, with PRIORS_PAY_PRIORS_MAX set, within PRIORS_PAY_PRIORS_TOTAL (payPurchase)
       pay: (payer) => payer.pay(url, init), paidFor: () => `for ${method} ${u.href}` }, deadline, count, ops);
   })));
 
@@ -2378,10 +2399,13 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       const priorKey = JSON.stringify(prior.paymentHeaders);
       const stays = `Nothing was sent: that payment stays on file until ${when(prior.validBefore + X.SKEW_SECONDS)}.`;
       const onFileText = `A payment of ${money(prior.price, prior.network, prior.asset)} to ${prior.payTo} for this purchase was signed earlier and is on file`;
-      // a payment in PRIORS counts against none of the USD caps (the allowance to Permit2 bounds them)
+      // a payment in PRIORS counts against none of the USD caps: against PRIORS_PAY_PRIORS_TOTAL (0.23.1)
       if (counted.get(purchase) !== priorKey && !isPriors(prior)) {
         if (session.spent + prior.price > spendCap) throw new ToolError(`${onFileText}, and this server has not counted it: sending it would bring what ${signers} signed in this session to ${usd(session.spent + prior.price)}, above ${usd(spendCap)} (PRIORS_MAX_SPEND_USD). ${stays}`);
         reserveDay(prior.price, 0n);
+      }
+      if (counted.get(purchase) !== priorKey && isPriors(prior) && priorsTotal !== null && session.priors + prior.price > priorsTotal) {
+        throw new ToolError(`${onFileText}, and this server has not counted it: sending it would bring what pay_url paid in PRIORS in this session to ${X.formatPriors(session.priors + prior.price)} PRIORS, above ${X.formatPriors(priorsTotal)} PRIORS (PRIORS_PAY_PRIORS_TOTAL). ${stays}`);
       }
       if (stateFile && prior.network === X.BASE_USDC.network) {
         let held, float;
@@ -2391,7 +2415,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         } catch (err) { throw new ToolError(`${onFileText}, and the Base float could not be read to check it before sending it again (${explain(err)}). ${stays} Call ${who} again in a moment.`); }
         if (float < held + prior.price) throw new ToolError(`${onFileText}. The wallet's Base float holds ${X.formatUsdg(float)} USDC, and ${X.formatUsdg(held)} of it is held for payments on Base signed before it or not settled yet, leaving less than its price. ${stays} wallet_balance shows the float; call ${who} again once it covers the payment.`);
       }
-      if (counted.get(purchase) !== priorKey) { if (!isPriors(prior)) add("spent", prior.price); counted.set(purchase, priorKey); }
+      if (counted.get(purchase) !== priorKey) { add(isPriors(prior) ? "priors" : "spent", prior.price); counted.set(purchase, priorKey); }
       r = await X.createPayer({ signer, fetchImpl: payFetch, pendingRetries: 2, maxSleepMs: 10_000, timeoutMs: requestTimeoutMs, signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())), ...(sleep ? { sleep } : {}) }).resend(url, prior.paymentHeaders, init);
       r = { ...r, requirement: { payTo: prior.payTo }, paid: r.response.ok ? prior.price : 0n, borrowed: 0n, signed: prior, resent: true, network: prior.network, ...(r.response.ok ? { settlement: settlementOf(r.response) } : {}) };
       signedPrice = prior.price;
@@ -2406,6 +2430,11 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       // the day's limits, across restarts and sessions: refused here, nothing is signed (auto: the borrow is dropped)
       if (reserveDay(maxPrice, maxBorrow, { orNoBorrow: auto }) !== maxBorrow) { autoSkipped = `today's borrow limit (${usd(dayBorrowCap)}, PRIORS_MAX_BORROW_DAY_USD) has no room for it`; maxBorrow = 0n; }
       count("spent", maxPrice); count("borrowed", maxBorrow); // the most it may sign and borrow, until it ends (GHSA-cq9v)
+      // pay_url's PRIORS (PRIORS_PAY_PRIORS_MAX): each payment within it, and all of them within what PRIORS_PAY_PRIORS_TOTAL
+      // leaves, reserved until the call ends like the caps above (0.23.1); none left, the seller is paid in USDG
+      const priorsLeft = o.priors && priorsTotal !== null && priorsTotal > session.priors ? priorsTotal - session.priors : 0n;
+      const callPriors = priorsLeft < (priorsMax ?? 0n) ? priorsLeft : (priorsMax ?? 0n);
+      if (callPriors > 0n) count("priors", callPriors);
       let agentId;
       // auto: the agent is PRIORS_AGENT_ID (no read), and its checks run only once the wallet is short (beforeBorrow), so a
       // call that needs no loan costs no extra read
@@ -2416,6 +2445,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       const topUp = o.useSavings && autoSavings && typeof credit.topUp === "function" ? (need) => topUpWithin(need, deadline) : undefined;
       const payerOpts = { signer, maxPrice, maxBorrow, fetchImpl: payFetch, pendingRetries: 2, maxSleepMs: 10_000, timeoutMs: requestTimeoutMs, signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())), ...(sleep ? { sleep } : {}), ...(maxBorrow > 0n ? { pool: addresses.pool, agentId, ...v5 } : {}), ...(beforeBorrow ? { beforeBorrow } : {}), ...(auto && maxBorrow > 0n ? { termSeconds: AUTO_TERM_S, fitTerm: true } : {}), ...(topUp ? { topUp } : {}), ...(reserveOn && autopay ? { reserve: autopayReserve } : {}),
         ...o.payerOpts, // the tool's own: Base for pay_url (when on), Keyring's gateway for pay_gateway
+        ...(callPriors > 0n ? { prefer: "PRIORS", maxPriors: callPriors } : {}),
         // Recorded, then counted, when signed, at the price the payer checked and signed (a v1 requirement's `amount` is the
         // merchant's text). A record that cannot be kept throws, and the payer does not send the payment. A payment on
         // either chain counts against PRIORS_MAX_SPEND_USD.
@@ -2427,7 +2457,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
           if (stateFile && s.network === X.BASE_USDC.network) {
             try { await baseStillFree(purchase, e, signer); } catch (x) { if (x?.kept) { add("spent", s.price); counted.set(purchase, JSON.stringify(e.paymentHeaders)); } throw x; }
           }
-          signedPrice = s.price; signedNetwork = s.network; signedAsset = s.asset ?? null; if (!isPriors(s)) add("spent", s.price); counted.set(purchase, JSON.stringify(e.paymentHeaders));
+          signedPrice = s.price; signedNetwork = s.network; signedAsset = s.asset ?? null; add(isPriors(s) ? "priors" : "spent", s.price); counted.set(purchase, JSON.stringify(e.paymentHeaders));
         } };
       // [payee-before] PRIORS_PAYEE_CHECK=before: the check of the payTo, before anything is read, borrowed or signed
       if (payeeCheckBefore) payerOpts.beforePay = payeeBefore((line) => { beforeLine = line; });
@@ -2507,8 +2537,10 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       savingsLines(r.savings, lines);
       lines.push(...toppedUp);
       // PRIORS_PAY_PRIORS_MAX set and the seller offered PRIORS, yet paid in USDG: why (a seller that offers no PRIORS needs no word)
-      const skipped = { PRIORS_ABOVE_MAX: `the seller's PRIORS amount is above PRIORS_PAY_PRIORS_MAX (${priorsMax ? X.formatPriors(priorsMax) : "0"} PRIORS)`, PERMIT2_ALLOWANCE: "this wallet's allowance to Permit2 is short of the seller's PRIORS amount (the operator approves Permit2 once, with @priors/x402's approvePermit2)", PRIORS_BALANCE: "this wallet holds less PRIORS than the seller's amount" }[r.preferSkipped];
+      const totalCut = priorsMax !== null && callPriors < priorsMax; // 0.23.1: the room PRIORS_PAY_PRIORS_TOTAL left
+      const skipped = { PRIORS_ABOVE_MAX: totalCut ? `the seller's PRIORS amount is above the ${X.formatPriors(callPriors)} PRIORS that PRIORS_PAY_PRIORS_TOTAL (${X.formatPriors(priorsTotal)} PRIORS while the server runs) leaves` : `the seller's PRIORS amount is above PRIORS_PAY_PRIORS_MAX (${priorsMax ? X.formatPriors(priorsMax) : "0"} PRIORS)`, PERMIT2_ALLOWANCE: "this wallet's allowance to Permit2 is short of the seller's PRIORS amount (the operator approves Permit2 once, with @priors/x402's approvePermit2)", PRIORS_BALANCE: "this wallet holds less PRIORS than the seller's amount" }[r.preferSkipped];
       if (skipped) lines.push(`Paid in USDG, not PRIORS: ${skipped}.`);
+      else if (o.priors && priorsMax !== null && callPriors === 0n && r.requirement) lines.push(`Not in PRIORS: PRIORS_PAY_PRIORS_TOTAL (${X.formatPriors(priorsTotal)} PRIORS while the server runs) is used up, so this server pays no seller in PRIORS until it restarts.`);
       if (r.signed && signedPrice === null) { // onSigned counted and recorded it; should it not have, the most this call could sign
         signedPrice = maxPrice; signedNetwork = r.network ?? null; add("spent", maxPrice);
         if (r.paid === 0n) await recordSent(purchase, { ...r.signed, price: maxPrice, payTo: r.requirement.payTo, borrowed: r.borrowed || 0n, loanId: r.loanId ?? null, network: r.network, asset: r.asset });
@@ -2890,6 +2922,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     // PRIORS_AGENT_ID alone is not proof: a stale or mistyped id would point at someone else's agent.
     const id = await resolveAgent();
     await needPayer(id, "paid");
+    movesPulls(); // a loan repaid is no longer pulled: the reserve reads its plans at the next call (0.23.1)
     // Only loans the agent's current owner took: one opened while someone else held the agent is theirs (the pool marks
     // them if it defaults), and an identity that changed hands can arrive carrying it (GHSA-mmp8).
     const holder = String(await credit.agentOwner(id)).toLowerCase();
@@ -3134,6 +3167,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     let useSavings = use_savings;
     if (useSavings === undefined) { try { useSavings = autoSavings && (await credit.savedOf(wallet.address)) > 0n; } catch (_) { useSavings = false; } }
     if (useSavings && savingsProblem) throw new ToolError(savingsProblem);
+    movesPulls(); // a plan on, or its limit raised: the reserve reads it at the next call (0.23.1)
     const r = await ap.on(id, { cap, useSavings, late, budget, ceiling: maxAutopayCap });
     return `Autopay is on for agent #${id}: each loan up to ${usd(r.cap)} is repaid from ${wallet.address}${useSavings ? ", then its savings," : ""} in the 6 hours before it is due${late ? ", and in the grace period if it is late" : ""}, while the wallet holds enough. Budget approved: ${usd(r.budget)}; call autopay_on again to approve more when it runs low. credit_status shows the next loan it pays.${r.hashes.length ? ` Tx ${r.hashes.join(", ")}.` : ""}`;
   }));
@@ -3147,6 +3181,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     needWallet("autopay_off");
     const ap = needAutopay();
     const id = await resolveAgent();
+    movesPulls(); // a plan off: the reserve reads it at the next call (0.23.1)
     const r = await ap.off(id, { clearBudget: clear_budget });
     return `Autopay is off for agent #${id}: AutoRepay no longer repays its loans from ${wallet.address}${clear_budget ? ", and its allowances to AutoRepay are 0" : ""}. Repay open loans with the repay tool before their due date.${r.hashes.length ? ` Tx ${r.hashes.join(", ")}.` : ""}`;
   }));
@@ -5486,8 +5521,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   if (TKR) TKR.registerTokenRouterTools({ tool, ToolError, provider, withinTime, settings: tokenRouters });
   // [/eg]
   // [store] storage on Robinhood Chain (PRIORS_STORE=on; ./store-tools.mjs): store_file writes from this wallet (its gas
-  // in ETH, paced, in the money calls' queue so its nonces never cross theirs), read_file reads; no gate, no daily cap
-  if (STO) STO.registerStoreTools({ tool, serial, needWallet, provider, ToolError, key, callBudgetMs, sleep: deps.storeSleep });
+  // in ETH, paced, in the money calls' queue so its nonces never cross theirs), read_file reads; no gate, no daily cap,
+  // the operator's settings bounding what it reads, writes in clear and spends (0.23.1)
+  if (STO) STO.registerStoreTools({ tool, serial, needWallet, provider, ToolError, key, callBudgetMs, sleep: deps.storeSleep, settings: storeSettings });
   // [/store]
   return server;
 }

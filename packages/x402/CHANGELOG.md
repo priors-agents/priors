@@ -1,5 +1,34 @@
 # @priors/x402 changelog
 
+## 0.11.1 (2026-12-16)
+
+Security fixes; the advisory ids are added here when the advisories are published. 0.2.7 to 0.11.0 should be upgraded,
+and a caller of 0.11.0's `createPriorsClient` through `@x402/fetch` or `@x402/mcp` should use the client's own
+`wrapFetch` or `wrapMCPClient`.
+
+- **An empty `FormData` sent again is resent, never signed again** (a security fix; 0.2.7 to 0.11.0 are affected; P-24's
+  root cause in docs/SECURITY-v2.md). A form with no field had no part for `purchaseKey`'s multipart arm to read, so it
+  was keyed by its bytes, its boundary included, and undici writes a new random boundary every time a request is built:
+  `pay()` called again for the same purchase after a lost answer, and `createUsdgClient`'s `wrapFetch` (from 0.9.0)
+  called again, signed another authorization, each within `maxPrice`, which a merchant that had taken the first could
+  settle too. A form with a field was keyed by its fields and resent. An empty form is now one purchase whatever its
+  boundary: a body whose first delimiter closes it (`--`, then only spaces or tabs up to a CRLF or the end; Node 20
+  writes no CRLF, Node 22 and later one). Any other body that is not a well-formed form is still keyed by its bytes. A
+  payment an earlier version recorded for an empty form (`onSigned`'s `purchase`) is not matched after the upgrade until
+  it expires. Cases in `scripts/test-packages.mjs` and `scripts/test-x402-one-payment.mjs`.
+- **`createPriorsClient`'s fetch and MCP client keep one payment per purchase** (a security fix; 0.11.0 is affected;
+  P-68's root cause in docs/SECURITY-v2.md). 0.11.0's PRIORS client had neither, so `@x402/fetch`'s
+  `wrapFetchWithPayment` (or `@x402/mcp`'s `wrapMCPClientWithPayment`) over it was the only way to use it outside
+  `createPayer`, and that wrapper never shows the client the request: the same request (or tool call) sent again after
+  the merchant took the payment and its answer was lost signed a second Permit2 authorization, each within `maxPriors`,
+  which a merchant whose facilitator settles PRIORS could settle too. The client now has `createUsdgClient`'s
+  `wrapFetch(fetch)` and `wrapMCPClient(mcpClient, options, { server })`, under the same rules: the payment signed for a
+  purchase is sent again, never signed again, until a 2xx (or a result that is not an error) answers it or until its
+  Permit2 `deadline` plus `SKEW_SECONDS`; at most 1,000 kept per client; no redirect followed unless `init.redirect`
+  says so. `createPayer({ prefer: "PRIORS" })` and `@priors/mcp`'s `pay_url` kept one payment per purchase already and
+  are unchanged. Over the client alone, `@x402`'s wrappers still sign on every call (README). Cases in
+  `scripts/test-x402-one-payment.mjs`.
+
 ## 0.11.0 (2026-12-16)
 
 No security fix. One addition: paying in PRIORS by x402 `exact` with Permit2, only when chosen (growth loop batch 31's

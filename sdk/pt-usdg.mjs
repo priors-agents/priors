@@ -34,6 +34,8 @@
 // "insufficient funds" (an ordinary error, nothing sent) from a transaction already taken; with a wallet that sends
 // itself, any failure but its user declining is TX_UNCONFIRMED, and its deadline runs from the moment it is asked (its
 // user's approval included). `onSend(hash, what)` is told of each step as it leaves.
+// With both `account` and `wallet`, the wallet must send from that account: another is refused before anything is read
+// or sent (GHSA-qggf-jcw4-33pf).
 import { formatUnits, getAddress, parseUnits, encodeFunctionData, decodeFunctionResult, keccak256 } from "viem";
 import { PENDLE, PENDLE_ADDR, ORACLE_ABI, PT_ABI, buildBuy, buildSell, buildRedeem, quoteBuy, quoteSell, marketOf, maturedMarkets } from "./pendle-pt.mjs";
 import PT from "../deployments/pt-usdg.4663.json" with { type: "json" };
@@ -181,6 +183,16 @@ async function accountOf(account, wallet) {
   if (wallet && typeof wallet.getAddress === "function") return getAddress(await wallet.getAddress()); // ethers Signer
   throw new Error("give the account that signs (account) or a wallet to send with");
 }
+/** With both `account` and `wallet`, the wallet must send from `account`: the trade's reads, its simulations and its
+ *  receiver are that account's, so another wallet would pay for it (GHSA-qggf-jcw4-33pf). Refused before anything is
+ *  read or sent; `account` alone (the calls only) is any address, and a wallet that names no address is not checked. */
+async function sendsAs(account, wallet) {
+  if (!account || !wallet) return;
+  const own = wallet.account && wallet.account.address ? getAddress(wallet.account.address) // viem WalletClient
+    : typeof wallet.getAddress === "function" ? getAddress(await wallet.getAddress()) : null; // ethers Signer
+  const a = getAddress(account);
+  if (own !== null && own !== a) throw new Error(`the account (${a}) is not the address of the wallet that sends (${own}): the calls pay the account and the wallet pays for them. Give the wallet alone, or its own address as the account. Nothing was sent`);
+}
 
 // ---- sending: a step whose broadcast may have gone through is never given back as a bare error ----
 // A caller that retries a bare error after the node took the transaction trades twice (GHSA-g5cv's class, for PT-USDG).
@@ -320,6 +332,7 @@ export async function sendCalls(client, wallet, calls, from, { waitTimeoutMs = 1
 }
 
 async function bundle(client, { kind, account, wallet, amount, slippageBps, minOut, approve = "auto", now, market, waitTimeoutMs, onSend }) {
+  await sendsAs(account, wallet); // GHSA-qggf-jcw4-33pf
   const from = await accountOf(account, wallet);
   const t = now ?? (await chainNow(client));
   let m = market != null ? marketOf(market) : VIEW;

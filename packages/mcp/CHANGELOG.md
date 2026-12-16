@@ -1,5 +1,51 @@
 # @priors/mcp changelog
 
+## 0.23.1 (2026-12-16)
+
+Security fixes; the advisory ids are added here when the advisories are published. 0.23.0 should be upgraded: with
+`PRIORS_STORE=on`, its `store_file` could write the wallet's key on chain (below). The Autopay reserve's fix reaches
+0.22.4 and 0.23.0, with `PRIORS_AUTOPAY_RESERVE` on (the default) and the wallet's USDG approval to AutoRepay already
+above 0 when `autopay_on` is called. New settings, each read only with its switch on: `PRIORS_PAY_PRIORS_TOTAL` (with
+`PRIORS_PAY_PRIORS_MAX`), `PRIORS_STORE_DIR`, `PRIORS_STORE_CLEAR` and `PRIORS_MAX_STORE_GAS_TOTAL` (with
+`PRIORS_STORE=on`). It pins `@priors/x402` 0.11.1 (it pinned 0.11.0), whose two security fixes (an empty `FormData` sent
+again, and `createPriorsClient`'s fetch and MCP client) no tool of this package reached: `pay_url` and `pay_gateway`
+send no multipart form, and `pay_url` pays PRIORS through `createPayer`.
+
+- **`store_file` reads only what the operator names, and never writes or returns the wallet's key** (a security fix;
+  0.23.0 is affected, with `PRIORS_STORE=on`). 0.23.0's `store_file` read any local path it was given and, with
+  `encrypt: false`, wrote it on chain in clear: a model steered by a page could publish a `.env`, the key file, or on
+  Linux `/proc/self/environ`, which holds `PRIORS_KEY` in the README's own setups, for anyone to read; `read_file`
+  returned whatever it opened as base64, where `redact()` cannot see the key; and no total bounded the gas a process
+  spent. Now, read only with `PRIORS_STORE=on`: a `path` is read only inside `PRIORS_STORE_DIR`, by its real path, with
+  no hidden file or directory under it (unset: no path is read; `base64` still works); bytes holding this wallet's key
+  are never written nor returned; `encrypt: false` writes only with `PRIORS_STORE_CLEAR=on`; and
+  `PRIORS_MAX_STORE_GAS_TOTAL` (default 30,000,000; `0` none) bounds the gas `store_file` spends while the server runs.
+  A caller that stored a `path` with 0.23.0 sets `PRIORS_STORE_DIR` to that file's directory. Cases in
+  `scripts/test-mcp-store-guard.mjs`.
+- **`pay_url`'s PRIORS payments have a total of their own: `PRIORS_PAY_PRIORS_TOTAL`** (a security fix; 0.23.0 is
+  affected, with `PRIORS_PAY_PRIORS_MAX` set; P-2's rule in docs/SECURITY-v2.md). 0.23.0 bounded each PRIORS payment by
+  `PRIORS_PAY_PRIORS_MAX` and counted none of them in any total (they count against none of the USD caps), so a steered
+  model could have `pay_url` pay at that cap again and again, up to the wallet's allowance to Permit2: 20 purchases at
+  25 PRIORS signed 500 PRIORS in the report. Now, with `PRIORS_PAY_PRIORS_MAX` set, `PRIORS_PAY_PRIORS_TOTAL` is the
+  most `pay_url` pays in PRIORS while the server runs (default five times `PRIORS_PAY_PRIORS_MAX`, as
+  `PRIORS_MAX_SPEND_USD`'s 5 is five calls at `PRIORS_MAX_PRICE_USD`'s 1; `0` pays none in PRIORS), counted when signed,
+  a payment sent again once. A seller's PRIORS amount past what it leaves is paid in USDG as before, under the USD caps,
+  and the answer says why. Cases in `scripts/test-mcp-pay-priors-total.mjs`.
+- **The 24-hour Autopay reserve reads the plans again after `autopay_on`, `autopay_off` and `repay`** (a security fix;
+  0.22.4 and 0.23.0 are affected, with `PRIORS_AUTOPAY_RESERVE` on, the default). Since 0.22.4 a read of the plans was
+  reused for 60 s, and read again only after a loan this server took. `autopay_on` (a plan turned on, or its limit
+  raised over a loan's due) left that read in place, so a `save`, `pay_url` or `pay_gateway` call in the next 60 s kept
+  back only what Autopay pulled before it: with 100 USDG in the wallet and a loan of 5.05 opening within 24 hours,
+  `save` 1, `autopay_on`, then `save` 99 passed, where 93.95 is the most the second `save` can take with Autopay on. A
+  call to `autopay_on`, `autopay_off` or `repay` now ends the reuse when it ends, whether its transaction answered,
+  failed or lost its answer: the next call reads the plans again, and keeps back what is pulled now (no longer what
+  `autopay_off` or a repayment stopped). `fund_base` and `pay_url`'s move to Base read them again right before the
+  deposit already. Cases in `scripts/test-mcp-autopay-reserve.mjs`.
+- **`src/pt-usdg.mjs` and `src/stock-trade.mjs` refuse a wallet whose address is not the `account` named**, before
+  anything is read or sent (defence in depth: the report behind it was not a vulnerability, the guard is added anyway).
+  They are the repository's `sdk/` files, byte for byte. This server's PT-USDG and stock tools name no account but the
+  wallet's own, so no tool's answer changes.
+
 ## 0.23.0 (2026-12-16)
 
 No security fix. New settings, each off by default; tools/list and the instructions are unchanged without them. It pins

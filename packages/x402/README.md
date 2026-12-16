@@ -720,6 +720,13 @@ const { response, paid, asset, preferSkipped } = await payer.pay("https://api.ex
   `PRIORS_PERMIT2` switch is on (not in production yet).
 - **Also exported**: `createPriorsClient({ signer, maxPriors })` (an `x402Client` that pays PRIORS by Permit2 alone),
   `PriorsPermit2Scheme`, `pickPriorsRequirement`, `toAtomicPriors` (`"25 PRIORS"` or atomic units) and `formatPriors`.
+  Like `createUsdgClient`'s, the client has `wrapFetch(fetch)` and `wrapMCPClient(mcpClient, options)` (0.11.1), which
+  keep one payment per purchase across calls: a request or tool call sent again after the merchant took the payment and
+  its answer was lost sends the same Permit2 authorization again and signs none, until a 2xx (or a result that is not an
+  error) answers it or until its `deadline` plus `SKEW_SECONDS`. In 0.11.0 the client had neither, and
+  `wrapFetchWithPayment(fetch, createPriorsClient(…))` signed a second authorization for such a call. Over
+  the client alone, `wrapFetchWithPayment` and `wrapMCPClientWithPayment` still sign on every call, retries included,
+  each within `maxPriors`.
   `createPayer` refuses any other `prefer`, or `"PRIORS"` without `maxPriors`, with `BAD_PREFER`.
 
 `@priors/mcp` pays this way with `PRIORS_PAY_PRIORS_MAX` (its README).

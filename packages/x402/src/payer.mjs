@@ -175,8 +175,9 @@ export function createUsdgClient({ signer, maxPrice = DEFAULT_MAX_PRICE, maxVali
 const MAX_KEPT_PAYMENTS = 1000;
 
 /**
- * The payments one createUsdgClient client keeps, by purchase, for its `wrapFetch` and its `wrapMCPClient` alike: the
- * rule createPayer keeps for its own.
+ * The payments one createUsdgClient (or createPriorsClient) client keeps, by purchase, for its `wrapFetch` and its
+ * `wrapMCPClient` alike: the rule createPayer keeps for its own. `who` names the client in its refusals. A payment's
+ * end is its EIP-3009 `validBefore`, or its Permit2 `deadline` (createPriorsClient's, from 0.11.1).
  *   - `take(purchase, paymentRequired)` gives the payment kept for that purchase, or signs one through the client (its
  *     spend controls, `maxPrice`, and its hooks, like any) and keeps it. A kept payment is sent again, never signed
  *     again, whatever the next 402 asks; it is kept before its signature is awaited, so a second call for the same
@@ -191,20 +192,22 @@ const MAX_KEPT_PAYMENTS = 1000;
  * expires (at most 660 s). Upgrade trigger: a caller that needs either: an onSigned record as createPayer's, or a cap
  * of its own.
  */
-function keptPayments(client) {
+function keptPayments(client, who = "createUsdgClient") {
   const kept = new Map(); // keccak256(purchase) -> { payload: Promise<PaymentPayload>, validBefore }
   return {
+    who,
     async take(purchase, paymentRequired) {
       const nowS = Math.floor(Date.now() / 1000);
       for (const [k, v] of kept) if (v.validBefore + SKEW_SECONDS <= nowS) kept.delete(k);
       let out = kept.get(purchase);
       if (out) return out;
-      if (kept.size >= MAX_KEPT_PAYMENTS) throw new PayError("TOO_MANY_UNSETTLED", `createUsdgClient: ${MAX_KEPT_PAYMENTS} payments of this client may still settle; nothing is signed for a new purchase until one settles or expires`);
+      if (kept.size >= MAX_KEPT_PAYMENTS) throw new PayError("TOO_MANY_UNSETTLED", `${who}: ${MAX_KEPT_PAYMENTS} payments of this client may still settle; nothing is signed for a new purchase until one settles or expires`);
       // kept before its signature is awaited: a second call for the same purchase waits for this one
       out = { payload: client.createPaymentPayload(paymentRequired), validBefore: Infinity };
       kept.set(purchase, out);
       try {
-        const validBefore = Number((await out.payload)?.payload?.authorization?.validBefore);
+        const p = (await out.payload)?.payload;
+        const validBefore = Number(p?.authorization?.validBefore ?? p?.permit2Authorization?.deadline);
         out.validBefore = Number.isSafeInteger(validBefore) ? validBefore : nowS + MAX_VALIDITY_SECONDS;
       } catch (e) {
         if (kept.get(purchase) === out) kept.delete(purchase); // nothing was signed
@@ -236,7 +239,7 @@ function keptPayments(client) {
  */
 function keepOnePayment(client, payments) {
   return (fetchImpl = globalThis.fetch) => {
-    if (typeof fetchImpl !== "function") throw new PayError("NO_FETCH", "createUsdgClient: wrapFetch needs a fetch implementation");
+    if (typeof fetchImpl !== "function") throw new PayError("NO_FETCH", `${payments.who}: wrapFetch needs a fetch implementation`);
     return async (input, init) => {
       // no redirect followed unless the caller's `init.redirect` names one, as pay(): a 3xx is the answer, so a payment
       // is never made to, nor a signed header sent to, a host the caller did not name (P-3's rule)
@@ -294,11 +297,11 @@ function mcpPurchase(server, tool, args) {
  */
 function keepOneMcpPayment(client, payments) {
   return async (mcpClient, options, { server } = {}) => {
-    if (!mcpClient || typeof mcpClient.callTool !== "function") throw new PayError("NO_MCP_CLIENT", "createUsdgClient: wrapMCPClient needs an MCP client (@modelcontextprotocol/sdk's Client)");
-    if (server !== undefined && (typeof server !== "string" || server === "")) throw new PayError("BAD_MCP_SERVER", "createUsdgClient: wrapMCPClient's `server` names the MCP server for every client to it (its URL, say): a non-empty string");
+    if (!mcpClient || typeof mcpClient.callTool !== "function") throw new PayError("NO_MCP_CLIENT", `${payments.who}: wrapMCPClient needs an MCP client (@modelcontextprotocol/sdk's Client)`);
+    if (server !== undefined && (typeof server !== "string" || server === "")) throw new PayError("BAD_MCP_SERVER", `${payments.who}: wrapMCPClient's \`server\` names the MCP server for every client to it (its URL, say): a non-empty string`);
     let wrapMCPClientWithPayment;
     try { ({ wrapMCPClientWithPayment } = await import("@x402/mcp")); } catch (e) {
-      throw new PayError("NO_X402_MCP", "createUsdgClient: wrapMCPClient needs @x402/mcp, an optional peer dependency (npm install @x402/mcp)", { cause: e });
+      throw new PayError("NO_X402_MCP", `${payments.who}: wrapMCPClient needs @x402/mcp, an optional peer dependency (npm install @x402/mcp)`, { cause: e });
     }
     if (server === undefined && !mcpServerIds.has(mcpClient)) mcpServerIds.set(mcpClient, ++mcpServerCount);
     const serverId = server !== undefined ? `named ${server}` : `client ${mcpServerIds.get(mcpClient)}`;
@@ -307,7 +310,7 @@ function keepOneMcpPayment(client, payments) {
     // the client as @x402/mcp sees it: all of it the client's own, but the payload is the call's purchase's
     const forMcp = Object.create(client, { createPaymentPayload: { value: async (paymentRequired) => {
       const purchase = paymentRequired && typeof paymentRequired === "object" ? purchases.get(paymentRequired) : undefined;
-      if (purchase === undefined) throw new PayError("MCP_CALL_UNKEYED", "createUsdgClient: wrapMCPClient was asked to pay a 402 it cannot tie to a tool call; nothing was signed");
+      if (purchase === undefined) throw new PayError("MCP_CALL_UNKEYED", `${payments.who}: wrapMCPClient was asked to pay a 402 it cannot tie to a tool call; nothing was signed`);
       const kept = await payments.take(purchase, paymentRequired);
       const payload = await kept.payload;
       sent.set(payload, { purchase, kept });
@@ -393,6 +396,13 @@ export class PriorsPermit2Scheme {
  * An `x402Client` that pays PRIORS on eip155:4663 by Permit2 only (PriorsPermit2Scheme), at most `maxPriors` a payment
  * (atomic PRIORS, or "25 PRIORS"; required, above 0). It reads nothing: the allowance to Permit2 and the balance are the
  * caller's to check (createPayer does).
+ * Its `wrapFetch(fetch)` and `await wrapMCPClient(mcpClient, options, { server })` are createUsdgClient's, under the same
+ * rules: one payment per purchase across calls, a payment sent again (never signed again) until a 2xx (or a result that
+ * is not an error) answers it or until its Permit2 deadline plus SKEW_SECONDS, at most 1,000 kept, no redirect followed
+ * unless the caller's `init.redirect` says so (0.11.1: 0.11.0's client had neither, and @x402/fetch's wrapper over it
+ * signed a second authorization for a request sent again after a merchant took the payment and dropped its answer).
+ * `wrapFetchWithPayment(fetch, client)` and `wrapMCPClientWithPayment(mcpClient, client)` over the client alone still
+ * sign a new payment on every call, retries included, each within `maxPriors`.
  * @param {{ signer: any, maxPriors: bigint|number|string, maxValiditySeconds?: number, priors?: string, x402Signer?: any }} o
  */
 export function createPriorsClient({ signer, maxPriors, maxValiditySeconds = MAX_VALIDITY_SECONDS, priors = robinhood.priors, x402Signer } = {}) {
@@ -401,6 +411,9 @@ export function createPriorsClient({ signer, maxPriors, maxValiditySeconds = MAX
   if (cap <= 0n) throw new PayError("BAD_PREFER", "createPriorsClient: maxPriors, the most PRIORS one payment may take, must be above 0");
   const client = new x402Client();
   client.register(robinhood.network, new PriorsPermit2Scheme(x402Signer || signer, { maxValiditySeconds, priors }));
+  const payments = keptPayments(client, "createPriorsClient");
+  client.wrapFetch = keepOnePayment(client, payments); // as createUsdgClient's: one payment per purchase
+  client.wrapMCPClient = keepOneMcpPayment(client, payments);
   return client.setSpendControls({ allowedAssets: [{ network: robinhood.network, asset: priors, maxAmountPerPayment: cap.toString() }] });
 }
 
@@ -690,8 +703,11 @@ function extValue(v) {
  * encoding that is not the identity, an RFC 8187 parameter such as filename*, as written) and its value's bytes, the
  * parts sorted by name (stably: repeated fields keep their order, as URLSearchParams.sort does). The boundary, the
  * preamble and the epilogue, header names' case, whether a name is quoted, parameter order and spelling, and part
- * headers no form parser reads (GHSA-cpvc) do not count. Anything that is not a well-formed form returns null, and the
- * body is then keyed by its bytes.
+ * headers no form parser reads (GHSA-cpvc) do not count. A form with no field is one form whatever its boundary: its
+ * first delimiter closes it (`--`, then only spaces or tabs up to a CRLF or the end, as RFC 2046 writes a close
+ * delimiter), which is what undici writes for an empty FormData, with a new random boundary every time a request is
+ * built (before 0.11.1: keyed by its bytes, the same call sent again signed again). Anything else that is not a
+ * well-formed form returns null, and the body is then keyed by its bytes.
  */
 function multipartFields(bytes, boundary) {
   const s = Buffer.from(bytes).toString("latin1");
@@ -699,7 +715,8 @@ function multipartFields(bytes, boundary) {
   const at = s.startsWith(d) ? 0 : s.indexOf("\r\n" + d);
   if (at < 0) return null;
   const segments = s.slice(at === 0 ? d.length : at + 2 + d.length).split("\r\n" + d);
-  if (segments.length < 2 || !segments.pop().startsWith("--")) return null; // no part, or no closing delimiter
+  if (segments.length === 1) return /^--[ \t]*(?:\r\n|$)/.test(segments[0]) ? "[]" : null; // no part: an empty form, or none
+  if (!segments.pop().startsWith("--")) return null; // no closing delimiter
   const parts = [];
   for (const seg of segments) {
     const m = /^[ \t]*\r\n([\s\S]*?)\r\n\r\n([\s\S]*)$/.exec(seg);

@@ -35,7 +35,9 @@
 // again on the same pool: a refusal then, or a quote under the first plan's minimum, stops the trade, and the error says
 // the approval stands (its spender pulls only from its caller, so only this account's own swap can use it).
 // `beforeSend(plan)` is called once a plan has passed every check, before anything is signed (a throw stops the trade
-// with nothing sent); `onSend(hash, what, step)` as each step leaves ("approve" or "swap").
+// with nothing sent); `onSend(hash, what, step)` as each step leaves ("approve" or "swap"). With both `account` and
+// `wallet`, the wallet must send from that account: another is refused (ACCOUNT) before anything is read or sent
+// (GHSA-qggf-jcw4-33pf).
 //
 // Rialto's route (docs/STOCK-ZAP-SPEC.md 18, "Rialto's route"; only with `rialto: { url?, fetch?, timeoutMs? }`, which
 // @priors/mcp passes with PRIORS_RIALTO=on; without it nothing here changes and nothing is asked). Once today's plan has
@@ -462,11 +464,20 @@ export function planText(p) {
   return `${fmt(p.amountIn, inD)} ${inN} -> about ${fmt(p.out, outD)} ${outN} (at least ${fmt(p.minOut, outD)}, ${p.slippageBps / 100}% slippage), ${p.label}${p.impactBps !== null ? `, price impact ${(p.impactBps / 100).toFixed(2)}%` : ""}; Chainlink's ${p.symbol} round ${Math.round(p.priceAge / 60)} min old, the trade ${(p.deviationBps / 100).toFixed(2)}% from it; block ${p.block}.`;
 }
 
-/** The account that signs: `account`, else the wallet's own address. */
+/** The account that signs: `account`, else the wallet's own address. With both, the wallet must send from `account`:
+ *  the plan reads that account's balances, allowance, ETH and nonce and the swap pays it, so another wallet would pay
+ *  for it (GHSA-qggf-jcw4-33pf). Refused (ACCOUNT) before anything is read or sent; `account` alone (a plan) is any
+ *  address. */
 async function accountOf(account, wallet) {
-  if (account) return getAddress(account);
-  if (wallet && wallet.account && wallet.account.address) return getAddress(wallet.account.address); // viem WalletClient
-  if (wallet && typeof wallet.getAddress === "function") return getAddress(await wallet.getAddress()); // ethers Signer
+  let own = null;
+  if (wallet && wallet.account && wallet.account.address) own = getAddress(wallet.account.address); // viem WalletClient
+  else if (wallet && typeof wallet.getAddress === "function") own = getAddress(await wallet.getAddress()); // ethers Signer
+  if (account) {
+    const a = getAddress(account);
+    if (own !== null && own !== a) throw new StockTradeError("ACCOUNT", `stock trade: the account (${a}) is not the address of the wallet that sends (${own}): the swap pays the account and the wallet pays for it. Give the wallet alone, or its own address as the account. Nothing was sent`);
+    return a;
+  }
+  if (own !== null) return own;
   throw new StockTradeError("ACCOUNT", "stock trade: give the account that signs (account) or a wallet to send with");
 }
 

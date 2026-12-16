@@ -388,8 +388,13 @@ export declare class PriorsPermit2Scheme implements SchemeNetworkClient {
   readonly scheme: "exact";
   createPaymentPayload(x402Version: number, requirements: PaymentRequirements): Promise<any>;
 }
-/** An x402Client that pays PRIORS by Permit2 only, at most `maxPriors` a payment. */
-export declare function createPriorsClient(opts: { signer: any; maxPriors: PriorsAmount; maxValiditySeconds?: number; priors?: string; x402Signer?: any }): x402Client;
+/** An x402Client that pays PRIORS by Permit2 only, at most `maxPriors` a payment. Its `wrapFetch(fetch)` and
+ *  `wrapMCPClient(mcpClient)` (0.11.1) are createUsdgClient's, under the same rules (UsdgClient): one payment per purchase
+ *  across calls, kept until a 2xx (or a result that is not an error) answers it or until its Permit2 `deadline` plus
+ *  `SKEW_SECONDS`, and no redirect followed unless `init.redirect` says so. `wrapFetchWithPayment(fetch, client)` and
+ *  `wrapMCPClientWithPayment(mcpClient, client)` over the client alone sign a new payment on every call, retries
+ *  included, each within `maxPriors`. */
+export declare function createPriorsClient(opts: { signer: any; maxPriors: PriorsAmount; maxValiditySeconds?: number; priors?: string; x402Signer?: any }): UsdgClient;
 /** The plain words shown before the one approval of PRIORS to Permit2. */
 export declare function permit2ApprovalPrompt(amount: PriorsAmount): string;
 /** PRIORS.approve(Permit2, amount) from `signer`, only after `confirm(permit2ApprovalPrompt(amount))` answers true. */
