@@ -18,6 +18,12 @@ export interface RobinhoodConstants {
   readonly facilitatorUrl: string;
   /** Public JSON-RPC endpoint of Robinhood Chain. */
   readonly rpcUrl: string;
+  /** PRIORS on Robinhood Chain (18 decimals; no EIP-3009 or EIP-2612: an x402 payment in it is by Permit2). */
+  readonly priors: string;
+  readonly priorsDecimals: number;
+  /** The canonical Permit2, and the canonical x402ExactPermit2Proxy (the spender of a Permit2 payment). */
+  readonly permit2: string;
+  readonly permit2Proxy: string;
   /** Priors v2 CreditPoolV2. */
   readonly pool: `0x${string}`;
   /** Priors v2 CreditLensV2 (score). */
@@ -45,6 +51,11 @@ export declare const TRANSFER_WITH_AUTHORIZATION_TYPES: { readonly TransferWithA
 export type UsdgAmount = bigint | number | string;
 export declare function toAtomicUsdg(v: UsdgAmount, what?: string): bigint;
 export declare function formatUsdg(units: bigint | number | string): string;
+/** Atomic PRIORS (bigint, safe integer, digit string) or whole PRIORS written "1.5 PRIORS" (18 decimals). */
+export type PriorsAmount = bigint | number | string;
+export declare function toAtomicPriors(v: PriorsAmount, what?: string): bigint;
+/** Atomic PRIORS as whole PRIORS without trailing zeros ("25", "1.5"). */
+export declare function formatPriors(units: bigint | number | string): string;
 
 // ---- networks ----------------------------------------------------------------------------------------------
 
@@ -90,6 +101,8 @@ export interface PriorsFacilitatorOptions {
 /** Config for `new HTTPFacilitatorClient(...)`, with per-path auth headers {verify, settle, supported}. */
 export declare function priorsFacilitator(opts?: PriorsFacilitatorOptions): FacilitatorConfig;
 export declare function priorsFacilitatorClient(opts?: PriorsFacilitatorOptions): HTTPFacilitatorClient;
+/** A second offer in PRIORS at the seller's own amount (x402 exact, eip155:4663, by Permit2), for a route's `accepts`. */
+export declare function priorsOffer(opts: { amount: PriorsAmount; payTo: string; maxTimeoutSeconds?: number; priors?: string }): { scheme: "exact"; network: "eip155:4663"; payTo: string; price: { amount: string; asset: string; extra: { assetTransferMethod: "permit2" } }; maxTimeoutSeconds?: number };
 /** Where `confirm` reads each settlement's receipt, and how long it waits for one. */
 export interface ConfirmSettlementsOptions {
   /** A chain 4663 JSON-RPC endpoint. Default robinhood.rpcUrl (https; http for localhost only). */
@@ -109,6 +122,11 @@ export declare function createResourceServer(opts?: PriorsFacilitatorOptions & {
 // ---- agent -------------------------------------------------------------------------------------------------
 
 export interface CreatePayerOptions {
+  /** "USDG" (the default) or "PRIORS": pay a seller's PRIORS offer by Permit2 when its amount is within `maxPriors` and
+   *  the wallet's allowance to Permit2 and its PRIORS cover it; USDG otherwise, as without it (PayResult.preferSkipped). */
+  prefer?: "USDG" | "PRIORS";
+  /** With prefer "PRIORS" (required then, above 0): the most PRIORS one payment may take. */
+  maxPriors?: PriorsAmount;
   /** ethers v6 Signer connected to a Robinhood Chain provider: the payer, and the controller of `agentId`. */
   signer: any;
   /** Priors agent id to borrow for (needed only to borrow). */
@@ -202,8 +220,12 @@ export interface GatewayPurchase {
 export interface SavingsTopUp { withdrawn: bigint; hash?: string | null; short?: bigint; saved?: bigint; inKind?: boolean; error?: unknown }
 
 export interface PayResult {
+  /** prefer "PRIORS" and paid in USDG all the same: why (no PRIORS offer, above maxPriors, the allowance to Permit2 or
+   *  the wallet's PRIORS short of the amount). */
+  preferSkipped?: "NO_PRIORS_OFFER" | "PRIORS_ABOVE_MAX" | "PERMIT2_ALLOWANCE" | "PRIORS_BALANCE";
   response: Response;
-  /** Atomic units paid (0 unless the paid response is 2xx): USDG on Robinhood Chain, USDC on Base (both 6 decimals). */
+  /** Atomic units paid (0 unless the paid response is 2xx): USDG on Robinhood Chain, USDC on Base (both 6 decimals), or
+   *  PRIORS (18 decimals) when `asset` is PRIORS (prefer "PRIORS"). */
   paid: bigint;
   /** Atomic USDG borrowed for this purchase (0 if none; always 0 on Base). */
   borrowed: bigint;
@@ -358,6 +380,20 @@ export declare function toX402Signer(signer: any, address?: string): { address: 
  *  seller offers both. */
 export declare function pickV2Requirement(accepts: unknown, asset?: string, opts?: { networks?: string[] }): PaymentRequirements | null;
 export declare function pickV1Requirement(accepts: unknown, asset?: string): Record<string, any> | null;
+/** First v2 `exact` PRIORS requirement on eip155:4663 by `permit2` (taken only with createPayer's prefer "PRIORS"). */
+export declare function pickPriorsRequirement(accepts: unknown, priors?: string): PaymentRequirements | null;
+/** ExactEvmScheme (client) for PRIORS by Permit2 alone, its deadline capped at maxValiditySeconds (at most 600 s). */
+export declare class PriorsPermit2Scheme implements SchemeNetworkClient {
+  constructor(signer: any, opts?: { maxValiditySeconds?: number; priors?: string });
+  readonly scheme: "exact";
+  createPaymentPayload(x402Version: number, requirements: PaymentRequirements): Promise<any>;
+}
+/** An x402Client that pays PRIORS by Permit2 only, at most `maxPriors` a payment. */
+export declare function createPriorsClient(opts: { signer: any; maxPriors: PriorsAmount; maxValiditySeconds?: number; priors?: string; x402Signer?: any }): x402Client;
+/** The plain words shown before the one approval of PRIORS to Permit2. */
+export declare function permit2ApprovalPrompt(amount: PriorsAmount): string;
+/** PRIORS.approve(Permit2, amount) from `signer`, only after `confirm(permit2ApprovalPrompt(amount))` answers true. */
+export declare function approvePermit2(opts: { signer: any; amount: PriorsAmount; confirm: (prompt: string) => boolean | Promise<boolean>; priors?: string }): Promise<{ txHash: string; amount: bigint }>;
 export declare function signPaymentV1(signer: any, req: Record<string, any>, opts?: { now?: number; chainId?: number; maxValiditySeconds?: number }): Promise<string>;
 
 export declare class PayError extends Error {

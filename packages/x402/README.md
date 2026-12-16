@@ -9,7 +9,8 @@ when an agent is short, it can borrow the gap from its [Priors](https://priors.t
 - `createPayer({ signer, … }).pay(url, init)`: a fetch that pays x402 USDG (v2, and legacy v1 `robinhood` bodies)
   and borrows the gap when you allow it.
 - `robinhood`: the constants (network and its legacy v1 name, chain id, USDG address and decimals, EIP-712 domain,
-  facilitator URL, public RPC URL, Priors pool, lens, identity registry and stock vault addresses).
+  facilitator URL, public RPC URL, Priors pool, lens, identity registry and stock vault addresses; PRIORS' address and
+  decimals, Permit2 and the x402ExactPermit2Proxy).
 - `@priors/x402/check`: refuse a payer with a bad Priors record in one line, in front of any x402 paywall (Express,
   Hono, Cloudflare Workers).
 
@@ -309,7 +310,7 @@ back, is short of the price: nothing was signed; `price`, `balance`, `reserve`, 
 `BAD_BEFORE_PAY` (`beforePay` is not a function), `BEFORE_PAY_REFUSED` (`beforePay` threw an error that is not a
 `PayError`: nothing was read, borrowed or signed), `NOT_CONTROLLER` (`repayLoan`, `settleLoans`), `NOT_OWNERS_LOAN` (`repayLoan`, 0.6.3), `NOT_AGENTS_WALLET` (`repayLoan`,
 `settleLoans`, `borrowGap`, `borrowLine`, 0.8.1). The
-bridge and `payViaGateway` (below) add their own codes. The credit helpers add
+bridge, `payViaGateway` and PRIORS by Permit2 (below) add their own codes. The credit helpers add
 `LOAN_SIZE_OUT_OF_RANGE` (`quoteBorrow`, `borrowLine`), `LOAN_NOT_ACTIVE`, `INSUFFICIENT_USDG`, `REPAY_WOULD_REVERT`
 (`repayLoan`), `REPAY_UNCONFIRMED` and `APPROVAL_UNCONFIRMED` (`repayLoan`, `settleLoans`: not refusals, see below) and
 `NO_STOCK_VAULT` (`stockPosition`, `stockAssets`).
@@ -658,6 +659,71 @@ onto each seller's request. Make one small live call before relying on it, then 
 
 Which route to use when, and Dexter as a merchant's facilitator: `docs/X402-ROUTES.md` in the repository.
 
+## PRIORS by Permit2 (`priorsOffer`, `prefer: "PRIORS"`)
+
+Since 0.11.0, and off unless you ask for it. **It needs the facilitator's `PRIORS_PERMIT2`
+switch, which is not on in production yet:** until then the Priors facilitator refuses a PRIORS payment
+(`invalid_exact_evm_asset_mismatch`), so a merchant on it should not add the PRIORS offer yet.
+
+PRIORS (`robinhood.priors`, 18 decimals) has neither EIP-3009 nor EIP-2612, so x402 `exact` pays it by Permit2
+(`assetTransferMethod: "permit2"`). The wallet approves the canonical Permit2 (`robinhood.permit2`) once, then signs a
+Permit2 witness transfer for each payment: for the canonical x402ExactPermit2Proxy (`robinhood.permit2Proxy`), to the
+offer's `payTo`, for the offer's amount.
+
+A merchant adds a second offer in PRIORS beside its USDG one. The amount is the seller's own: Priors publishes no rate
+and converts nothing. The Priors facilitator's seller check still asks for the USDG offer, so a PRIORS-only seller is
+not listed.
+
+```js
+import { robinhood, priorsOffer } from "@priors/x402";
+
+const payTo = "0xYourAddress";
+app.use(paymentMiddleware({
+  "GET /report": {
+    accepts: [{ scheme: "exact", price: "$0.05", network: robinhood.network, payTo }, priorsOffer({ amount: "25 PRIORS", payTo })],
+    description: "One report",
+  },
+}, server)); // the server of "Merchant: Express" above
+```
+
+A payer approves Permit2 once, on its operator's yes, then chooses PRIORS:
+
+```js
+import { ethers } from "ethers";
+import { approvePermit2, createPayer, robinhood } from "@priors/x402";
+
+const signer = new ethers.Wallet(process.env.AGENT_KEY, new ethers.JsonRpcProvider(robinhood.rpcUrl));
+// once: shows permit2ApprovalPrompt(amount) to the operator; sends PRIORS.approve(Permit2, amount) only on true
+await approvePermit2({ signer, amount: "100 PRIORS", confirm: async (prompt) => askTheOperator(prompt) });
+
+const payer = createPayer({ signer, maxPrice: "$0.10", prefer: "PRIORS", maxPriors: "25 PRIORS" });
+const { response, paid, asset, preferSkipped } = await payer.pay("https://api.example.com/report");
+```
+
+- **`prefer`** is `"USDG"` (the default: everything as before) or `"PRIORS"`, which needs `maxPriors` (atomic PRIORS,
+  or `"25 PRIORS"`; above 0). With `"PRIORS"`, a v2 402 that offers PRIORS by Permit2 (`pickPriorsRequirement`) is
+  paid in PRIORS when its amount is within `maxPriors` and the wallet's allowance to Permit2 and its PRIORS cover it,
+  both read before anything is signed. Otherwise the payer pays USDG exactly as before, and the result's
+  `preferSkipped` says why: `NO_PRIORS_OFFER`, `PRIORS_ABOVE_MAX`, `PERMIT2_ALLOWANCE` or `PRIORS_BALANCE`.
+- **A PRIORS payment** is bounded by `maxPriors`, not `maxPrice`. It has no loan, savings top-up or Autopay reserve
+  (those are USDG's), and keeps the payer's other rules: `beforePay`, one signature per purchase, recorded by
+  `onSigned` before it leaves and resent while the merchant answers pending, and a deadline capped at
+  `maxValiditySeconds` (at most 600 s). The result's `asset` is PRIORS, and `paid` is atomic PRIORS (18 decimals).
+  `payViaGateway` and Base never pay in PRIORS.
+- **Signatures**: the Priors facilitator reads them as Permit2 does. An address without code signs by ECDSA; one with
+  code (a smart account, or an EIP-7702 delegation) by ERC-1271 alone.
+- **`approvePermit2({ signer, amount, confirm })`** sends `PRIORS.approve(Permit2, amount)` from the signer, at its own
+  ETH gas, only when `confirm(permit2ApprovalPrompt(amount))` answers `true`, and returns `{ txHash, amount }`. Nothing
+  is sent without `confirm` (`BAD_CONFIRM`), on any other answer (`NOT_CONFIRMED`), or for an amount of 0
+  (`BAD_AMOUNT`); a transaction that fails is `APPROVE_FAILED`. The allowance bounds every PRIORS payment together, and
+  Permit2 moves nothing that was not signed. Priors' gas gate sponsors a Go mode account's one approval where its own
+  `PRIORS_PERMIT2` switch is on (not in production yet).
+- **Also exported**: `createPriorsClient({ signer, maxPriors })` (an `x402Client` that pays PRIORS by Permit2 alone),
+  `PriorsPermit2Scheme`, `pickPriorsRequirement`, `toAtomicPriors` (`"25 PRIORS"` or atomic units) and `formatPriors`.
+  `createPayer` refuses any other `prefer`, or `"PRIORS"` without `maxPriors`, with `BAD_PREFER`.
+
+`@priors/mcp` pays this way with `PRIORS_PAY_PRIORS_MAX` (its README).
+
 ## Tests
 
 `npm run test:packages` in the Priors repository: unit tests with mocks, and, with `RPC_URL` set, an anvil fork of
@@ -668,3 +734,6 @@ against the live check API. `scripts/test-x402-base.mjs` (also part of `npm test
 bridge; with `--fork`, `BASE_RPC_URL` settles a seller's USDC 402 on a Base fork, and `RPC_URL` deposits into the real Across spoke on a
 Robinhood Chain fork. `scripts/test-x402-before-pay.mjs` (part of `npm test`, network-free) runs `beforePay` through `createPayer` against a mock merchant and a mock chain. `scripts/test-x402-routes.mjs` (part of `npm test`) runs `payViaGateway` against a mock Keyring
 and a mock Base seller, and pays 4663 merchants whose facilitator is a mock of Dexter's.
+`scripts/test-x402-priors-payer.mjs` (part of `npm test`, network-free) covers PRIORS by Permit2 (amounts, the
+picker, `priorsOffer`, the signature, `prefer`, `approvePermit2`), and `npm run test:permit2-fork` pays a merchant in
+PRIORS through the facilitator on an anvil fork of chain 4663.

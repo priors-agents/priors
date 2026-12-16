@@ -1,22 +1,46 @@
 # @priors/mcp changelog
 
+## 0.23.0 (2026-12-16)
+
+No security fix. New settings, each off by default; tools/list and the instructions are unchanged without them. It pins
+`@priors/x402` 0.11.0 (it pinned 0.10.0).
+
+- **`pay_url` can pay a seller's PRIORS offer by Permit2** (growth loop batch 31's EE). With `PRIORS_PAY_PRIORS_MAX` set
+  (in whole PRIORS, e.g. "25"), `pay_url` pays within it when the wallet's PRIORS and its allowance to Permit2 cover it,
+  else USDG as before; a PRIORS payment counts against none of the USD caps and is named in PRIORS in every answer
+  (unset: `pay_url` never pays PRIORS). The seller's facilitator must settle PRIORS: Priors' facilitator does so only
+  with its `PRIORS_PERMIT2` switch, which is not on in production yet. Cases in `scripts/test-x402-priors-payer.mjs`.
+- **A launched token's fee router** (growth loop batch 31's EG): `token_router_create`, `token_router_read`,
+  `token_split` and `token_stake_read`, behind `PRIORS_TOKEN_ROUTERS` (and `PRIORS_TOKEN_STAKERS` for the last). None of
+  them signs or sends anything, and until the router factory is deployed each says it is not deployed yet. Cases in
+  `scripts/test-mcp-token-routers.mjs`.
+- **Storage on Robinhood Chain** (growth loop batch 31's ED): `store_file` and `read_file` write a file as transaction
+  data from the agent's own wallet (encrypted to its key by default, its gas paced) and read it back from chain data
+  alone, in docs/STORAGE.md's format, behind `PRIORS_STORE` (local, opt-in). Cases in `scripts/test-mcp-store.mjs`.
+- **A shared file brought in line with its copy in the repository; this server's tools, answers and instructions do
+  not change with it.** `src/line-options.mjs`, the routes-to-a-line computation the hosted server runs too, adds a
+  reading of treasury v5's move for route 1 of an agent treasury v4 lined that has a Priors record and no line
+  (`readMoveFacts`, growth loop batch 30's EC), given only to a caller that hands in the repository's reader of the move
+  (this server does not).
+- The 0.22.4 and 0.22.3 entries below name their published advisories and reporters.
+
 ## 0.22.4 (2026-12-15)
 
-A security fix; the advisory id is added here when the advisory is published. 0.20.0 to 0.22.3 are affected, with
+A security fix (GHSA-f4qx-m58x-5q3h, reported by @z121245017-ai), in this package. 0.20.0 to 0.22.3 are affected, with
 `PRIORS_LINE_BOARD=on`. The 24-hour Autopay reserve now counts every plan the wallet's approval pays (RT-19's residual,
 docs/SECURITY-v2.md), and `PRIORS_PAYEE_CHECK` takes a new value, `before`, off unless chosen. It pins `@priors/x402`
 0.10.0 (it pinned 0.9.2).
 
 - **`line_send` sends a taken offer only under the consent of the owner its request names** (a security fix; 0.20.0 to
-  0.22.3 are affected, with `PRIORS_LINE_BOARD=on`). A root's offer is made on a request that names the agent's owner,
-  and the pool takes the consent of whoever owns the agent when the line is sent. An agent sold while its owner's
-  request stood let its buyer post a consent of its own on the line board and take the root's offer made on the
-  seller's request, and `line_send` sent that line from the root owner's wallet, naming no owner. It now refuses the
-  consent of any owner but the request's before anything is read from the chain, dry run or not, saying the agent
-  changed hands since its owner asked, and the answer of a line it sends names the request's owner. The session's start
-  names a taken offer only on the request its offer was made on, with that owner's consent, under that request's id (it
-  used the board row's own id before). The line board refuses such a take too (403 `owner_changed`). Cases in
-  `scripts/test-mcp-backer-runtime.mjs`.
+  0.22.3 are affected, with `PRIORS_LINE_BOARD=on`; GHSA-f4qx-m58x-5q3h, reported by @z121245017-ai). A root's offer is
+  made on a request that names the agent's owner, and the pool takes the consent of whoever owns the agent when the line
+  is sent. An agent sold while its owner's request stood let its buyer post a consent of its own on the line board and
+  take the root's offer made on the seller's request, and `line_send` sent that line from the root owner's wallet,
+  naming no owner. It now refuses the consent of any owner but the request's before anything is read from the chain, dry
+  run or not, saying the agent changed hands since its owner asked, and the answer of a line it sends names the
+  request's owner. The session's start names a taken offer only on the request its offer was made on, with that owner's
+  consent, under that request's id (it used the board row's own id before). The line board refuses such a take too (403
+  `owner_changed`). Cases in `scripts/test-mcp-backer-runtime.mjs`.
 - **The 24-hour Autopay reserve counts every plan the wallet's approval pays** (`PRIORS_AUTOPAY_RESERVE`, on by default;
   this closes RT-19's residual). `pay_url`, `pay_gateway`, `fund_base` and `save` kept back the configured agent's pulls
   only, and nothing at all when a read failed. They now read the wallet's USDG approval to AutoRepay first: at 0 nothing
@@ -48,30 +72,31 @@ docs/SECURITY-v2.md), and `PRIORS_PAYEE_CHECK` takes a new value, `before`, off 
 
 ## 0.22.3 (2026-12-14)
 
-Security fixes in this package; the advisory ids are added here when the advisories are published. One new setting,
-`PRIORS_MAX_BACK_TOTAL_USD`, read only with `PRIORS_LINE_BOARD=on`. It still pins `@priors/x402` 0.9.2.
+Security fixes (GHSA-vqrh-64h6-63x6, reported by @roicha890; GHSA-2f7j-4hxq-mpjx, reported by @aben00), in this
+package. One new setting, `PRIORS_MAX_BACK_TOTAL_USD`, read only with `PRIORS_LINE_BOARD=on`. It still pins
+`@priors/x402` 0.9.2.
 
-- **Auto-borrow's Autopay check counts every plan that pulls through the wallet's approval** (a security fix; 0.15.0
-  to 0.22.2 are affected, with `PRIORS_AUTO_BORROW_USD` set and the wallet holding another Autopay plan; the root cause
-  of GHSA-v2qx-gg34-mhq3, in this package). AutoRepayV2 pulls every plan of a wallet through the wallet's one USDG
-  approval to it: the wallet plans of the agents it is the declared wallet of, and its owner plan for the agents it owns.
-  The check counted the configured agent's loans alone, so a wallet that is also another agent's declared wallet with
-  its plan on, or that owns an agent with its owner plan on, borrowed on an approval those plans already needed (6 USDG
-  approved, another plan's loan of 5.05 to pull, a new loan of 5.01 due borrowed), and Autopay could then miss one of
-  the loans, left to be repaid by hand before its due date. It now also counts each other agent whose plan this wallet
-  set (AutoRepay's `Enrolled` and `OwnerEnrolled` events by this wallet, read from AutoRepay's deploy block the first
-  time, then only what came since in the session: about 1.3 s on Robinhood Chain's public node): the loans its wallet
-  plan on this wallet pulls (on and current, or current but for AutoRepay's epoch, unread; the due within its limit) and
-  those this wallet's owner plan pulls (`@priors/x402`'s `ownerPull`: on, the loan marked in the plan's epoch or
-  before, the due within its limit, before its close; or unread), each loan once, and the configured agent's own loan
-  that the owner plan pulls above the wallet plan's limit. A lookup or a status that can't be read refuses the borrow,
-  with nothing signed. Cases in `scripts/test-mcp-auto-borrow.mjs`.
+- **Auto-borrow's Autopay check counts every plan that pulls through the wallet's approval** (a security fix; 0.15.0 to
+  0.22.2 are affected, with `PRIORS_AUTO_BORROW_USD` set and the wallet holding another Autopay plan; the root cause of
+  GHSA-v2qx-gg34-mhq3, in this package; GHSA-vqrh-64h6-63x6, reported by @roicha890). AutoRepayV2 pulls every plan of a
+  wallet through the wallet's one USDG approval to it: the wallet plans of the agents it is the declared wallet of, and
+  its owner plan for the agents it owns. The check counted the configured agent's loans alone, so a wallet that is also
+  another agent's declared wallet with its plan on, or that owns an agent with its owner plan on, borrowed on an
+  approval those plans already needed (6 USDG approved, another plan's loan of 5.05 to pull, a new loan of 5.01 due
+  borrowed), and Autopay could then miss one of the loans, left to be repaid by hand before its due date. It now also
+  counts each other agent whose plan this wallet set (AutoRepay's `Enrolled` and `OwnerEnrolled` events by this wallet,
+  read from AutoRepay's deploy block the first time, then only what came since in the session: about 1.3 s on Robinhood
+  Chain's public node): the loans its wallet plan on this wallet pulls (on and current, or current but for AutoRepay's
+  epoch, unread; the due within its limit) and those this wallet's owner plan pulls (`@priors/x402`'s `ownerPull`: on,
+  the loan marked in the plan's epoch or before, the due within its limit, before its close; or unread), each loan once,
+  and the configured agent's own loan that the owner plan pulls above the wallet plan's limit. A lookup or a status that
+  can't be read refuses the borrow, with nothing signed. Cases in `scripts/test-mcp-auto-borrow.mjs`.
 - **The backing tools have a total of their own** (a security fix; 0.20.0 to 0.22.2 are affected, with
-  `PRIORS_LINE_BOARD=on`; P-51's shape, at another call site): with `PRIORS_LINE_BOARD=on`, `line_send` and
-  `line_back_own` counted their lines only against `PRIORS_MAX_BACK_DAY_USD`, none by default, so one process could send
-  a root's whole free backing. `PRIORS_MAX_BACK_TOTAL_USD` (default 50 USDG; `0` sends none) is now the most they send in
-  all while the server runs, counted from the broadcast; a line past it is refused before anything is signed, dry run
-  or not. A case in `scripts/test-mcp-backer-runtime.mjs`.
+  `PRIORS_LINE_BOARD=on`; P-51's shape, at another call site; GHSA-2f7j-4hxq-mpjx, reported by @aben00): with
+  `PRIORS_LINE_BOARD=on`, `line_send` and `line_back_own` counted their lines only against `PRIORS_MAX_BACK_DAY_USD`,
+  none by default, so one process could send a root's whole free backing. `PRIORS_MAX_BACK_TOTAL_USD` (default 50 USDG;
+  `0` sends none) is now the most they send in all while the server runs, counted from the broadcast; a line past it is
+  refused before anything is signed, dry run or not. A case in `scripts/test-mcp-backer-runtime.mjs`.
 - Docs: `src/market-bids.mjs`'s comment says what the 14-day market hold spans: a sale on v1 holds the agent on V2 too,
   not the reverse (v1 never reads V2).
 

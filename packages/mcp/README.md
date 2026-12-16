@@ -293,6 +293,46 @@ on delivery, or rejects the delivery with a reason. Awarding, rejecting, cancell
 client's, in Go mode. Without the switch nothing changes: no tool, no sentence in the instructions, nothing of it loaded,
 and `PRIORS_WORK_URL` is not read.
 
+<!-- [eg] -->
+## A launched token's fee router (off by default; since 0.23.0)
+
+An agent that launched a token on Priors' lab can sell services for it with the token's fee router as their x402 `payTo`:
+each payment is split on chain into Priors' share (1%, fixed when the router is made), up to three shares the agent sets
+(the token's stake distributor, or a co-builder agent's payout, for example) under a cap it chooses once (at most 50% of
+each payment), and the rest to its payout (the agent's income box by default). A change to the shares or the payout waits
+48 hours on chain before it can be applied, and anyone can read it while it waits. With `PRIORS_TOKEN_ROUTERS=on`:
+
+| Tool | What it does |
+|---|---|
+| `token_router_create(token, capBps, shares?, payout?)` | prepares, unsigned, the factory's `createRouter` for the launch's agent's current registry owner (named in the answer), the only wallet that can send it; it moves no USDG. Refused in words before anything is prepared: a cap above the factory's `maxCapBps`, shares that add up to more than the cap, more than three shares, a share or a payout that is the zero address, the token, USDG, PRIORS or the launch's pool, a token that has its router already, a launch with no agent, a token never launched |
+| `token_router_read(token)` | the token's router and agent, its cap and Priors' share, its split of each payment as the router's own `quote` reads it (in % of a payment), a change queued and from when it can be applied, and what it split so far in USDG and in PRIORS. Read-only |
+| `token_split(token, asset)` | prepares, unsigned, `split(USDG)` or `split(PRIORS)` on the router, which anyone may send, with what arrived since the last split and was not split yet |
+| `token_stake_read(token, account)` | with `PRIORS_TOKEN_STAKERS=on` too: an account's stake in the token's stake distributor, what it can claim now in USDG and in PRIORS, and when each stream ends (what reaches the distributor is streamed to the token's stakers over a week or more). Read-only |
+
+None of them signs or sends anything: the transactions they prepare are for the wallet that may send them. Until the
+router factory is deployed (the owner's step: `deployments/launch-fees.4663.json` names none yet), each says it is not
+deployed yet. Without the switch nothing changes: no tool, no sentence in the instructions, nothing of it loaded, and
+`PRIORS_TOKEN_STAKERS` and `PRIORS_TOKEN_ROUTERS_FACTORY` are not read.
+<!-- [/eg] -->
+
+## Storing a file on Robinhood Chain (off by default, since 0.23.0)
+
+With `PRIORS_STORE=on` (local, opt-in), this server writes files to Robinhood Chain as transaction data from its own
+wallet and reads them back from chain data alone. The format is the repository's `docs/STORAGE.md` (`src/store.mjs` is
+its `sdk/store.mjs`, byte for byte, the same code Go mode's Storage tab runs):
+
+| Tool | What it does |
+|---|---|
+| `store_file(base64 \| path, name?, encrypt?)` | encrypts the file to this wallet's key (AES-256-GCM; its name, size and sha256 sealed in the manifest; `encrypt: false` writes it in clear), sends it in chunks of up to 94,000 bytes to a codeless address, one transaction each, then the manifest, and returns `{ manifest: { tx, block, index }, sha256, bytes, gas }`. Files up to 10 MB, as much as one call can write at the pace below |
+| `read_file(tx \| block + index)` | reads the manifest and each chunk by its block and index (every full node keeps those; a node's hash index does not keep them forever), checks each chunk's hash, sender, recipient and length and the whole file's sha256, decrypts it with this wallet's key, and returns it as base64 with its name. Read-only |
+
+The wallet pays the gas in ETH: about 41,000 gas per KB at the calldata floor (EIP-7623, on for Robinhood Chain). No
+gate and no daily cap apply, but the writes are paced at most 10% of the chain's speed limit (700,000 gas a second), so
+a burst never raises the base fee for everyone; a file whose paced writes do not fit in one call is refused before
+anything is sent, with the size that fits. What stays public: the encrypted size, the times and this wallet as the
+sender. What is written stays in the chain's history: never store personal data, even encrypted. Without the switch
+nothing changes: no tool, no sentence in the instructions, nothing of it loaded.
+
 ## Trading agents (off by default)
 
 With `PRIORS_MARKET=on`, the agent's own key trades agents on Priors' agent market: it reads an agent, lists one it
@@ -601,6 +641,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_MAX_PRICE_USD` | `1.00` | ceiling on what `pay_url` (and `pay_gateway`) may be told to pay per call |
 | `PRIORS_MAX_BORROW_USD` | `25` | ceiling on `borrow`, on `pay_url`'s (and `pay_gateway`'s) `max_borrow_usd`, and on one `line_key_spend` payment |
 | `PRIORS_MAX_SPEND_USD` | `5` | most `pay_url` (with `pay_gateway`) may sign in total while the server runs (counted when signed) |
+| `PRIORS_PAY_PRIORS_MAX` | none: never | (0.23.0) the most PRIORS `pay_url` may pay a seller in one payment, in whole PRIORS (`25`, `2.5`). Set, `pay_url` pays a seller's PRIORS offer (x402 `exact` by Permit2, at the seller's own amount) within it when the wallet's allowance to Permit2 and its PRIORS cover it, and USDG as before otherwise; when a seller offered PRIORS and was paid in USDG, the answer says why. PRIORS payments count against none of the USD caps: the allowance to Permit2 bounds them. That approval is the operator's own step, made once with `@priors/x402`'s `approvePermit2`. A value that is not an amount above 0 stops the start. tools/list and the instructions are unchanged. The seller's facilitator must settle PRIORS: Priors' does only with its `PRIORS_PERMIT2` switch, not on in production yet |
 | `PRIORS_MAX_BORROW_TOTAL_USD` | `25` | most `borrow`, `pay_url` (and `pay_gateway`) and `line_key_spend` may borrow in total while the server runs (a borrow sent whose answer was lost counts: it may have opened a loan) |
 | `PRIORS_MAX_SPEND_DAY_USD` | none | (0.8.0) most `pay_url` (with `pay_gateway`) may sign per UTC day for the agent and for its wallet, across restarts and every process sharing `PRIORS_STATE_DIR`; needs `PRIORS_AGENT_ID` and a state directory, or the server does not start; (0.12.0) `first_line`'s bond counts against it too, and so does a `line_key_spend` payment |
 | `PRIORS_MAX_BORROW_DAY_USD` | none | (0.8.0) most `borrow`, `pay_url`, `pay_gateway`, `fund_base` and `line_key_spend` may borrow per UTC day for the agent and for its wallet, the same way; `0` turns borrowing off. It also counts the pool's record of today's loans, whichever client took them: the agent's, and for the wallet those of every agent it owned when each was taken (see "Limits per day") |
@@ -629,6 +670,9 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_STRATEGIES_URL` | `https://test.priors.trade/api/strategies` | read only with `PRIORS_STRATEGIES=on`: the strategy board; https, or http for localhost only, with no credentials, query or fragment; any other value stops the start |
 | `PRIORS_WORK` | off | (0.21.0) `on`: `work_mine`, `work_take` and `work_deliver` (the work board, above); any value other than on or off stops the start |
 | `PRIORS_WORK_URL` | `https://priors.trade/api/work` | (0.21.0) read only with `PRIORS_WORK=on`: the work board; https, or http for localhost only, with no credentials, query or fragment; any other value stops the start |
+| `PRIORS_TOKEN_ROUTERS` | off | `on`: `token_router_create`, `token_router_read` and `token_split` (a launched token's fee router, above); any value other than on or off stops the start |
+| `PRIORS_TOKEN_STAKERS` | off | read only with `PRIORS_TOKEN_ROUTERS=on`: `on` also offers `token_stake_read`, and names a share to the token's stake distributor as the token's stakers'; any value other than on or off stops the start |
+| `PRIORS_TOKEN_ROUTERS_FACTORY` | the record's (none yet) | read only with `PRIORS_TOKEN_ROUTERS=on`: the router factory's address instead of `deployments/launch-fees.4663.json`'s (tests); any value that is not an address stops the start |
 | `PRIORS_PAY_NETWORKS` | `eip155:4663` | networks `pay_url` pays on, comma-separated; add `eip155:8453` for USDC on Base (also needs `PRIORS_BRIDGE`). Robinhood Chain is always on |
 | `PRIORS_BRIDGE` | `off` | `across`: `fund_base` moves money out through Across (`relay`, the Relay route out, is not built yet); `return_to_robinhood` goes through Relay either way |
 | `PRIORS_BASE_RPC` | `https://mainnet.base.org` | Base JSON-RPC endpoint, read only (a private URL is redacted from every answer) |
@@ -660,7 +704,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.22.4"],
+      "args": ["-y", "@priors/mcp@0.23.0"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -682,7 +726,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.22.4"],
+      "args": ["-y", "@priors/mcp@0.23.0"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -695,7 +739,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.22.4' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.23.0' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -803,7 +847,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.22.4"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.23.0"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -815,7 +859,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.22.4"]
+    args: ["-y", "@priors/mcp@0.23.0"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -842,7 +886,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.22.4 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.23.0 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`
@@ -867,3 +911,5 @@ caps, one money call at a time, a restart with a transfer in flight, and the def
 `scripts/test-mcp-stocks.mjs` covers the stock tools: off and without the statement exactly as before, each refusal
 before anything is signed, the day's count across two servers, the plan again after the approval; and
 `scripts/test-stocks-fork.mjs` buys and sells through them and through the SDK on a fork of Robinhood Chain.
+`scripts/test-mcp-token-routers.mjs` covers the token router tools: off exactly as before, in process and over stdio,
+each refusal before anything is prepared, and the reads on a stand-in chain.

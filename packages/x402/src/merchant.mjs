@@ -7,7 +7,7 @@
 //     .register(robinhood.network, registerUsdg(new ExactEvmScheme()));
 import { HTTPFacilitatorClient, x402ResourceServer } from "@x402/core/server";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
-import { robinhood } from "./robinhood.mjs";
+import { robinhood, toAtomicPriors } from "./robinhood.mjs";
 
 /**
  * Teach an `ExactEvmScheme` (server side, from `@x402/evm/exact/server`) that a Money price ("$0.05", "0.05", 0.05)
@@ -28,6 +28,23 @@ export function registerUsdg(scheme, { asset = robinhood.usdg } = {}) {
     return { amount: dollarsToUnits(amount), asset, extra: { name: robinhood.eip712.name, version: robinhood.eip712.version } };
   });
   return scheme;
+}
+
+/**
+ * A second offer in PRIORS, at the seller's own amount, to put in a route's `accepts` beside its USDG one (@x402's
+ * paymentMiddleware, createPaymentWrapper): x402 `exact` on eip155:4663 for PRIORS by Permit2 (`assetTransferMethod`
+ * "permit2"; PRIORS has no EIP-3009), as an AssetAmount `price` @x402's server scheme passes through as it is. The amount
+ * is the seller's alone: Priors publishes no rate and converts nothing. The Priors facilitator settles it where its
+ * PRIORS_PERMIT2 switch is on, and its seller check still asks for the USDG offer (a PRIORS-only seller is not listed).
+ *   accepts: [{ scheme: "exact", price: "$0.05", network: robinhood.network, payTo }, priorsOffer({ amount: "25 PRIORS", payTo })]
+ * @param {{ amount: bigint|number|string, payTo: string, maxTimeoutSeconds?: number, priors?: string }} o  amount: atomic
+ *   PRIORS, or "25 PRIORS"; above 0
+ */
+export function priorsOffer({ amount, payTo, maxTimeoutSeconds, priors = robinhood.priors } = {}) {
+  const a = toAtomicPriors(amount, "priorsOffer amount");
+  if (a <= 0n) throw new RangeError("priorsOffer: the amount must be above 0");
+  if (typeof payTo !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(payTo)) throw new TypeError("priorsOffer: payTo must be a 0x address");
+  return { scheme: "exact", network: robinhood.network, payTo, price: { amount: a.toString(), asset: priors, extra: { assetTransferMethod: "permit2" } }, ...(maxTimeoutSeconds !== undefined ? { maxTimeoutSeconds } : {}) };
 }
 
 /** "0.05" (the decimal string ExactEvmScheme hands a money parser) → "50000". */

@@ -1,5 +1,20 @@
 # @priors/x402 changelog
 
+## 0.11.0 (2026-12-16)
+
+No security fix. One addition: paying in PRIORS by x402 `exact` with Permit2, only when chosen (growth loop batch 31's
+EE). The seller's facilitator must settle PRIORS: Priors' facilitator does so only with its `PRIORS_PERMIT2` switch,
+which is not on in production yet (README, "PRIORS by Permit2").
+
+- **Pay a seller's PRIORS offer by Permit2 when the operator chose it.** `createPayer({ prefer: "PRIORS", maxPriors })`
+  pays a seller's PRIORS offer when its amount is within `maxPriors` and the wallet's PRIORS and its allowance to Permit2
+  cover it; otherwise it pays USDG as before, and `preferSkipped` says why. Without `prefer`, nothing changes. New:
+  `pickPriorsRequirement`, `PriorsPermit2Scheme`, `createPriorsClient`, `toAtomicPriors`, `formatPriors`.
+- **The one approval to Permit2, asked first.** `approvePermit2` sends `PRIORS.approve(Permit2, amount)` only after
+  `confirm(permit2ApprovalPrompt(...))` answers yes.
+- **A merchant's second offer in PRIORS.** `priorsOffer` adds an offer in PRIORS at the seller's own amount beside its
+  USDG one. USDG stays EIP-3009.
+
 ## 0.10.0 (2026-12-15)
 
 No security fix. One addition, opt-in: `priorsCheck()` (below). Without it, every export answers as in 0.9.2.

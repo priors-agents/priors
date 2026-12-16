@@ -18,6 +18,11 @@
 // through the data Worker's routes, the data Worker from its own store) and hands them to it.
 // Behind each server's LINE_OPTIONS_NEXT (growth loop batch 11's AN; docs/growth/line-options.md), routes 1 and 3 give an
 // identity with no Priors record next steps it can take itself (lineOptions' `next`); off, every word is what it was.
+// [line-way-back] Behind each server's LINE_WAY_BACK (growth loop batch 30's EC, docs/growth/line-options.md "The way
+// back: treasury v5's move"), route 1 of an agent treasury v4 lined that has a Priors record and no line reads treasury
+// v5's move the way the SDK's moveToTreasuryV5 checks it: one more eth_call (readMoveFacts) and the SDK's own reader,
+// which the server hands in (lineOptionsAnswer's `wayBack`: sdk/treasury-v5-move.mjs moveRefusal, kept out of this file
+// so that its copy in @priors/mcp, packages/mcp/src/line-options.mjs, needs nothing more); off, every word is what it was.
 import { encodeFunctionData, decodeFunctionResult, parseAbi } from "viem";
 import DEP from "../deployments/4663.v2.json" with { type: "json" };
 
@@ -35,6 +40,11 @@ const ABI = parseAbi([
   "function settings() view returns (bool openBacking, uint256 premiumCap, uint256 maxSwapUsdg, uint256 openRoom, uint256 raiseRoom, uint256 vouchCap, uint8 minDrawK, bool premiumCheck, uint64 pausedUntil)",
   // V5's Gen is all static words: its answer is read by word (bookOf)
   "function getGen(uint256 id, uint32 gen) view",
+  // [line-way-back] the move's reads (readMoveFacts): the pool's record, both treasuries' flags and v5's score, the
+  // backing free at v5's root, InviteBond (v1)'s bond (its first three words, which v1 and V2 both return)
+  "function getAgent(uint256) view returns ((bool enrolled, bool isRoot, bool defaulted, bool frozen, bool importedFromV1, uint64 enrolledAt, uint64 lastBorrowAt, uint64 lastRepayAt, uint256 sponsor, uint256 delegatedIn, uint256 delegatedOut, uint256 principalOut, uint256 activeLoans, uint256 premiumBps, uint256 premiumCap, uint256 loansRepaid, uint256 volumeRepaid, uint256 feesPaid, uint256 recourseHonored, uint256 childrenDefaulted, uint256 qualifiedRepaid, uint256 dollarSecondsRepaid))",
+  "function freeBacking(uint256) view returns (uint256)", "function seeded(uint256) view returns (bool)", "function score(uint256) view returns (uint256)",
+  "function bonds(uint256) view returns ((address depositor, uint64 at, uint256 amount))", "function unusedReleaseAt(uint256) view returns (uint256)",
 ]);
 const MC_ABI = parseAbi(["struct Call3 { address target; bool allowFailure; bytes callData; }", "struct Result { bool success; bytes returnData; }", "function aggregate3(Call3[] calls) payable returns (Result[] returnData)"]);
 
@@ -94,6 +104,37 @@ export async function readLineFacts(client, { agentId, owner }) {
   return f;
 }
 
+// [line-way-back] What moveToTreasuryV5 reads before its first write, for agent `agentId`, through `client`, in one
+// eth_call to Multicall3's aggregate3 of views (treasury v4's firstLined, v5's rules and the owner's defaults are
+// readLineFacts'): { read, agent (the pool's getAgent), v5Lined, v4Seeded, v5Seeded, score (v5's), room (v5's epochRoom),
+// free (the pool's freeBacking of v5's root), v1 (InviteBond v1's bond), v1At (its unusedReleaseAt), bond (InviteBondV2's
+// amount) }, each null when not read; { read: false } when nothing could be.
+export async function readMoveFacts(client, { agentId }) {
+  if (!client) return { read: false };
+  const id = BigInt(agentId), c = (key, to, fn, args) => ({ key, to, fn, args });
+  try {
+    const f = await aggregate(client, [
+      c("agent", A.pool, "getAgent", [id]), c("v5Lined", A.treasuryV5, "firstLined", [id]), c("v4Seeded", A.treasury, "seeded", [id]), c("v5Seeded", A.treasuryV5, "seeded", [id]),
+      c("score", A.treasuryV5, "score", [id]), c("room", A.treasuryV5, "epochRoom"), c("free", A.pool, "freeBacking", [BigInt(ROOTS.treasuryV5)]),
+      c("v1", A.bond, "bonds", [id]), c("v1At", A.bond, "unusedReleaseAt", [id]), c("bond", DEP.inviteBondV2, "amount"),
+    ]);
+    return { ...f, read: true };
+  } catch (_) { return { read: false }; } // the node's own text can carry its URL (a secret): never shown
+}
+/** The move's reading for lineOptions' `move`: the facts read (readMoveFacts) and readLineFacts' `chain` handed to the
+ *  SDK's reader `wayBack` (sdk/treasury-v5-move.mjs moveRefusal) at `now`: { read, out (its answer), rules, bond, room,
+ *  free }; { read: false } when the move's reads failed. */
+async function wayBackOf(wayBack, client, { agentId, chain, now }) {
+  const m = await readMoveFacts(client, { agentId });
+  if (!m.read) return { read: false };
+  const r5 = chain.rulesV5, rules = r5 ? { firstLine: r5[1], secondLine: r5[2], minSeasoning: r5[5], minQualified: r5[6], minScore: r5[7] } : null;
+  const seeded = m.v4Seeded === true || m.v5Seeded === true ? true : m.v4Seeded === false && m.v5Seeded === false ? false : null;
+  const v1ReleaseAt = !m.v1 ? undefined : /^0x0{40}$/i.test(String(m.v1.depositor)) ? null : m.v1At == null ? undefined : m.v1At;
+  const out = wayBack({ agent: m.agent, v4Root: BigInt(ROOTS.treasury), v4Lined: chain.lined, v5Lined: m.v5Lined, ownerMarked: chain.ownerDefaults == null ? null : chain.ownerDefaults > 0n, seeded, rules, score: m.score, room: m.room, free: m.free, v1ReleaseAt, now: BigInt(now) });
+  return { read: true, out, rules, bond: m.bond, room: m.room, free: m.free };
+}
+// [/line-way-back]
+
 // ---- V5's own math (src/v5/V5Math.sol, V5Types.sol): the line the owner's $PRIORS opens, as open() opens it ----------
 const Q96 = 1n << 96n, STEP = 5_000_000n, MIN_LINE = 25_000_000n;
 /** V5's ceilings by tier (C.ceiling): 50, 100, 175, 300 and 500 USDG. */
@@ -142,6 +183,26 @@ const STEPS_RULE = "A bigger line comes by steps: 3 loans of at least half the s
 const BURN = "If the agent misses a payment, three quarters of its owner's $PRIORS behind it burns.";
 const QUOTE_ONLY = "This quote moves nothing and touches no score.";
 const RECORD_UNREAD = "its Priors record could not be read just now; agent_record shows it";
+// [line-way-back] Route 1 read as treasury v5's move (lineOptions' `move`, wayBackOf's) on `r`, for agent `id` with links
+// `L`: its data (`via`, the figures, the check that stops it and the SDK's words for it) and its state; returns its body
+// (the move and the raise, and Builder mode as the next step) where every check passes, else "". A reading, never an
+// offer: the owner signs the consent and posts the bond in Builder mode, and nothing moves here.
+const LINED_BEFORE = "the treasury lined it before, and it gives one first line per identity";
+function wayBackRoute(r, mv, id, L) {
+  Object.assign(r, { via: "treasury_v5_move", raisedTo: null, free: null, check: null, refusal: null });
+  const unread = () => { r.open = null; r.why = `${LINED_BEFORE}; whether treasury v5 takes it back could not be read from the chain just now; Builder mode reads it live: ${L.builder}`; return ""; };
+  if (!mv.read) return unread();
+  const R = mv.rules, out = mv.out;
+  r.line = R ? usd(R.firstLine) : null; r.bond = mv.bond != null ? usd(mv.bond) : null; r.room = mv.room != null ? usd(mv.room) : null;
+  r.firstLines = R && mv.room != null && R.firstLine > 0n ? Number(mv.room / R.firstLine) : null;
+  r.raisedTo = R ? usd(R.secondLine) : null; r.free = mv.free != null ? usd(mv.free) : null;
+  if (out) r.check = out.check;
+  if (out && out.unread) return unread();
+  if (out) { r.refusal = out.why; r.open = false; r.why = `${LINED_BEFORE}; treasury v5 takes back an agent the treasury lined, but not this one now: ${out.why}`; return ""; }
+  r.open = true; r.next = { url: L.agentPage };
+  return `Treasury v5 takes it back to a ${r.line} USDG line, for ${r.bond ? `a ${r.bond} USDG bond` : "a bond (its amount could not be read just now)"} its owner posts (it stays as long as the line, and a default forfeits it), and raises it to ${r.raisedTo} USDG by rule, as its record meets treasury v5's raise rules now (${R.minQualified} qualified loans repaid, ${Number(R.minSeasoning) / 86_400} days since it enrolled, a score of ${R.minScore}). Next: the wallet that owns agent #${id} runs the move and the raise in Builder mode: ${L.agentPage}`;
+}
+// [/line-way-back]
 
 /**
  * line_options' answer, { text, data }, from what was read. In:
@@ -192,7 +253,10 @@ export function lineOptions(o) {
     const r = { route: "treasury_invite", open: null, why: null, line: null, bond: null, room: null, firstLines: null, refillsAt: null, next: null };
     const fl = ch.rules ? ch.rules[1] : null, epochLength = ch.rules ? ch.rules[4] : null;
     let body = "";
+    // [line-way-back] an agent treasury v4 lined, with a record and no line: treasury v5's move, where the server read it
+    const mv = o.move && !common && ch.lined === true && o.recordRead && rec && rec.line === 0n ? o.move : null;
     if (common) close(r, common);
+    else if (mv) body = wayBackRoute(r, mv, id, L);
     else if (ch.lined === true) close(r, "the treasury lined it before, and it gives one first line per identity");
     else if (!o.recordRead) unknown(r, RECORD_UNREAD);
     else if (rec && rec.sponsor) close(r, `it has a line from ${backer.words} now; the treasury's first line is for an identity with no line`);
@@ -430,21 +494,27 @@ const isoOrNull = (t) => (t ? iso(t) : null);
  *   agent: the snapshot's agent with this id (or its lineFields), null without one; stocks: /api/stocks, null when not
  *   read; lane: the Ethos lane's status (null when not read, { off: true } when its site answered 404); client: the
  *   chain (an EIP-1193 `request`; null: none); builderUrl, appUrl (linksOf); next: lineOptions' (AN's next steps; null
- *   or absent, the words as before).
+ *   or absent, the words as before); wayBack ([line-way-back] the server's LINE_WAY_BACK: the SDK's reader,
+ *   sdk/treasury-v5-move.mjs moveRefusal; null or absent, the words as before and no more read).
  */
-export async function lineOptionsAnswer({ agentId, reg, snap, agent, stocks, lane, client, builderUrl, appUrl, next = null }) {
+export async function lineOptionsAnswer({ agentId, reg, snap, agent, stocks, lane, client, builderUrl, appUrl, next = null, wayBack = null }) {
   const regRead = !!(reg && typeof reg === "object" && !reg.__status);
   if (regRead && !reg.item && !agent) return { status: 404, error: `No identity #${agentId} in the ERC-8004 registry on Robinhood Chain (the Directory knows ${Number(reg.n) || 0}, ids 0 to ${Math.max(0, (Number(reg.n) || 0) - 1)}).` };
   if (!regRead && !agent) return { status: 503, error: `Agent #${agentId}: the ERC-8004 registry (the Priors Directory) could not be read just now${snap ? "" : ", nor the Priors snapshot"}, so whether this identity exists is not known: try again in a minute.` };
   const owner = (regRead && reg.item ? addrOf(reg.item.owner) : null) || (agent ? addrOf(agent.owner) : null);
   const chain = await readLineFacts(client, { agentId, owner });
   const meta = (snap && snap.meta) || {};
+  const now = Number(meta.timestamp) || Math.floor(Date.now() / 1000);
+  // [line-way-back] the move's reads, only for an agent treasury v4 lined with a record, no line and no stop of its own
+  const rec = recordOf(agent);
+  const move = wayBack && snap && rec && rec.line === 0n && !rec.defaulted && !rec.isRoot && !rec.frozen && chain.read && chain.lined === true && !(chain.ownerDefaults > 0n)
+    ? await wayBackOf(wayBack, client, { agentId, chain, now }) : null;
   return {
     answer: lineOptions({
       agentId, owner, record: recordOf(agent), recordRead: !!snap, chain, stocks, lane, minLoan: snap && snap.params && snap.params.minLoan != null ? Number(snap.params.minLoan) : null,
       links: linksOf(builderUrl, appUrl, agentId),
       asOf: { snapshot: snap ? isoOrNull(meta.takenAt ?? meta.timestamp) : null, stocks: stocks ? isoOrNull(stocks.updatedAt) : null, directoryBlock: regRead ? Number(reg.block) || null : null },
-      now: Number(meta.timestamp) || Math.floor(Date.now() / 1000), next,
+      now, next, ...(move ? { move } : {}),
     }),
   };
 }

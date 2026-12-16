@@ -17,6 +17,14 @@ export const robinhood = Object.freeze({
   facilitatorUrl: "https://facilitator.priors.trade",
   /** The public JSON-RPC endpoint (no token in it). */
   rpcUrl: "https://rpc.mainnet.chain.robinhood.com",
+  /** PRIORS on Robinhood Chain (deployments/4663.v2.json `priors`): 18 decimals, no EIP-3009 and no EIP-2612 (read on
+   *  chain), so an x402 payment in it is by Permit2 (`assetTransferMethod` "permit2"). */
+  priors: "0xeDBf91223639800BCd5756815CAf908Df3b890bE",
+  priorsDecimals: 18,
+  /** The canonical Permit2, and the canonical x402ExactPermit2Proxy (the spender a Permit2 payment names; its PERMIT2()
+   *  is Permit2): both on Robinhood Chain (read on chain; x402 specs/schemes/exact/scheme_exact_evm.md, section 2). */
+  permit2: "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+  permit2Proxy: "0x402085c248EeA27D92E8b30b2C58ed07f9E20001",
   /** Priors v2 on chain 4663 (deployments/4663.v2.json). */
   pool: "0x281210097f0de7A8FB6F87310AF0f089c9C8DE21",
   lens: "0x9d7035722bd42C551f82FEB9FDDd17453AEF3D9B",
@@ -85,4 +93,39 @@ export function formatUsdg(units) {
   let frac = (a % 1_000_000n).toString().padStart(6, "0").replace(/0+$/, "");
   if (frac.length < 2) frac = frac.padEnd(2, "0");
   return `${neg ? "-" : ""}${a / 1_000_000n}.${frac}`;
+}
+
+/**
+ * An amount of PRIORS as atomic units (18 decimals). A bigint, a safe integer number or a digit string is taken as atomic
+ * units, as toAtomicUsdg takes them; a string ending in " PRIORS" ("25 PRIORS", "0.5 PRIORS") is whole PRIORS, at most 18
+ * decimals. Priors converts nothing: an amount of PRIORS is only ever one a seller or a payer states.
+ * @param {bigint|number|string} v
+ * @param {string} [what]
+ * @returns {bigint}
+ */
+export function toAtomicPriors(v, what = "amount") {
+  if (typeof v === "bigint") {
+    if (v < 0n) throw new RangeError(`${what} must not be negative`);
+    return v;
+  }
+  if (typeof v === "number") {
+    if (!Number.isSafeInteger(v) || v < 0) throw new RangeError(`${what}: a number is atomic PRIORS and must be a non-negative integer (use "1.5 PRIORS" for whole PRIORS)`);
+    return BigInt(v);
+  }
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (/^\d+$/.test(s)) return BigInt(s);
+    const m = /^(\d+)(?:\.(\d{1,18}))?\s*PRIORS$/.exec(s);
+    if (m) return BigInt(m[1]) * 10n ** 18n + BigInt((m[2] || "").padEnd(18, "0"));
+  }
+  throw new TypeError(`${what}: not an amount of PRIORS: ${JSON.stringify(String(v))} (atomic units, or "1.5 PRIORS")`);
+}
+
+/** Atomic PRIORS as whole PRIORS, without trailing zeros ("25", "1.5", "0.000000000000000001"). */
+export function formatPriors(units) {
+  const u = BigInt(units);
+  const neg = u < 0n;
+  const a = neg ? -u : u;
+  const frac = (a % 10n ** 18n).toString().padStart(18, "0").replace(/0+$/, "");
+  return `${neg ? "-" : ""}${a / 10n ** 18n}${frac ? `.${frac}` : ""}`;
 }

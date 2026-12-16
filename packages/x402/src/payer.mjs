@@ -32,11 +32,19 @@
 // catalog (most of them paid in USDC on Base) with one USDG payment on Robinhood Chain. The gateway's quote is checked
 // first (maxPrice, and its fee over the seller's own listed price); its 402 is then paid by the same path as any
 // Robinhood Chain merchant's, with every rule above, and must ask no more than the quote.
+//
+// PRIORS by Permit2 (off unless the operator chooses it: `prefer: "PRIORS"` with `maxPriors`): a seller's 402 may offer
+// PRIORS beside USDG (x402 `exact` with `assetTransferMethod` "permit2", at the seller's own amount). The payer takes that
+// offer only when its operator chose PRIORS, the amount is within maxPriors, and the wallet's allowance to Permit2 and its
+// PRIORS cover it; otherwise it pays USDG exactly as before and says why (`preferSkipped`). A PRIORS payment is a
+// Permit2 witness transfer signed for the canonical x402ExactPermit2Proxy, paid to the payTo the witness names
+// (createPriorsClient), with no loan, savings top-up or Autopay reserve (those are USDG's). The one-time approval of
+// PRIORS to Permit2 is the operator's own step, with its own prompt (approvePermit2, permit2ApprovalPrompt).
 import { ethers } from "ethers";
 import { x402Client, x402HTTPClient, decodePaymentResponseHeader } from "@x402/fetch";
 import { wrapFetchWithPayment } from "@x402/fetch";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
-import { robinhood, ROBINHOOD_NETWORKS, DEFAULT_MAX_PRICE, MAX_VALIDITY_SECONDS, TRANSFER_WITH_AUTHORIZATION_TYPES, toAtomicUsdg, formatUsdg } from "./robinhood.mjs";
+import { robinhood, ROBINHOOD_NETWORKS, DEFAULT_MAX_PRICE, MAX_VALIDITY_SECONDS, TRANSFER_WITH_AUTHORIZATION_TYPES, toAtomicUsdg, formatUsdg, toAtomicPriors, formatPriors } from "./robinhood.mjs";
 import { PayError, borrowGap, settleLoans, poolContract, ERC20_ABI } from "./credit.mjs";
 import { DEFAULT_PAY_NETWORKS, ROBINHOOD_USDG, networkOf, payNetworks } from "./networks.mjs";
 import { gatewayConfig, findGatewayService, checkGatewayQuote, gatewayRun } from "./gateway.mjs";
@@ -345,6 +353,88 @@ export function pickV2Requirement(accepts, asset = robinhood.usdg, { networks = 
     if (r) return r;
   }
   return null;
+}
+
+/**
+ * First v2 `exact` requirement for PRIORS this payer can sign: on Robinhood Chain, PRIORS by full address (`priors`), by
+ * `permit2` (PRIORS has no EIP-3009), an amount of whole atomic units above 0, a 0x payTo, and no `paymentFlow` x402 core
+ * does not sign. Taken only when the operator chose PRIORS (createPayer `prefer`).
+ */
+export function pickPriorsRequirement(accepts, priors = robinhood.priors) {
+  return (Array.isArray(accepts) ? accepts : []).find((x) => x && x.scheme === "exact" && x.network === robinhood.network && sameAddr(x.asset, priors)
+    && /^\d+$/.test(String(x.amount)) && BigInt(x.amount) > 0n && isPayTo(x.payTo)
+    && x.extra && typeof x.extra === "object" && x.extra.assetTransferMethod === "permit2"
+    && (x.extra.paymentFlow == null || CORE_PAYMENT_FLOWS.has(x.extra.paymentFlow))) || null;
+}
+
+/**
+ * `ExactEvmScheme` (client) for PRIORS on eip155:4663 by Permit2 alone: the payer's Permit2 witness transfer for the
+ * canonical x402ExactPermit2Proxy, to the requirement's payTo, its deadline capped at `maxValiditySeconds` (at most
+ * 600 s) whatever the 402's window. No extension is signed (PRIORS has no EIP-2612, and the approval to Permit2 is the
+ * operator's own: approvePermit2). Anything else is refused.
+ */
+export class PriorsPermit2Scheme {
+  /** @param {any} signer @param {{ maxValiditySeconds?: number, priors?: string }} [o] */
+  constructor(signer, { maxValiditySeconds = MAX_VALIDITY_SECONDS, priors = robinhood.priors } = {}) {
+    this.scheme = "exact";
+    this.inner = new ExactEvmScheme(signer && typeof signer.getAddress === "function" ? toX402Signer(signer) : signer);
+    this.maxValiditySeconds = maxValiditySeconds;
+    this.priors = priors;
+  }
+  async createPaymentPayload(x402Version, requirements) {
+    if (requirements?.network !== robinhood.network || !sameAddr(requirements?.asset, this.priors) || requirements?.extra?.assetTransferMethod !== "permit2") {
+      throw new PayError("UNSUPPORTED_TRANSFER_METHOD", "only PRIORS on Robinhood Chain by Permit2 is signed by this scheme");
+    }
+    return this.inner.createPaymentPayload(x402Version, { ...requirements, maxTimeoutSeconds: validityWindow(requirements.maxTimeoutSeconds, this.maxValiditySeconds) });
+  }
+}
+
+/**
+ * An `x402Client` that pays PRIORS on eip155:4663 by Permit2 only (PriorsPermit2Scheme), at most `maxPriors` a payment
+ * (atomic PRIORS, or "25 PRIORS"; required, above 0). It reads nothing: the allowance to Permit2 and the balance are the
+ * caller's to check (createPayer does).
+ * @param {{ signer: any, maxPriors: bigint|number|string, maxValiditySeconds?: number, priors?: string, x402Signer?: any }} o
+ */
+export function createPriorsClient({ signer, maxPriors, maxValiditySeconds = MAX_VALIDITY_SECONDS, priors = robinhood.priors, x402Signer } = {}) {
+  let cap;
+  try { cap = toAtomicPriors(maxPriors ?? 0n, "maxPriors"); } catch (e) { throw new PayError("BAD_PREFER", `createPriorsClient: ${e.message}`); }
+  if (cap <= 0n) throw new PayError("BAD_PREFER", "createPriorsClient: maxPriors, the most PRIORS one payment may take, must be above 0");
+  const client = new x402Client();
+  client.register(robinhood.network, new PriorsPermit2Scheme(x402Signer || signer, { maxValiditySeconds, priors }));
+  return client.setSpendControls({ allowedAssets: [{ network: robinhood.network, asset: priors, maxAmountPerPayment: cap.toString() }] });
+}
+
+const PRIORS_READS = ["function balanceOf(address) view returns (uint256)", "function allowance(address owner, address spender) view returns (uint256)"];
+const APPROVE_IFACE = new ethers.Interface(["function approve(address spender, uint256 amount) returns (bool)"]);
+
+/**
+ * What the operator is shown before the one approval of PRIORS to Permit2 (approvePermit2): what it lets Permit2 do,
+ * what it costs, and that each payment is still signed one by one. Plain words; no figure but the amount.
+ * @param {bigint|number|string} amount atomic PRIORS, or "25 PRIORS"
+ */
+export function permit2ApprovalPrompt(amount) {
+  const a = toAtomicPriors(amount, "amount");
+  return `Approve Permit2 to move up to ${formatPriors(a)} PRIORS from this wallet. This is one transaction, paid in ETH gas, made once. After it, each payment in PRIORS is a signature of its own, for one seller and one amount, and Permit2 moves nothing that was not signed. Another approval lowers it, or sets it to 0.`;
+}
+
+/**
+ * The one-time approval of PRIORS to the canonical Permit2 that paying in PRIORS needs (x402's Permit2 path, Phase 1),
+ * sent from `signer` at its own gas, only after `confirm(permit2ApprovalPrompt(amount))` answers true: the operator's
+ * explicit yes. Refused, nothing sent: no `confirm` (BAD_CONFIRM), any answer but true (NOT_CONFIRMED), an amount of 0
+ * (BAD_AMOUNT). Returns { txHash, amount } once the transaction succeeded.
+ * @param {{ signer: any, amount: bigint|number|string, confirm: (prompt: string) => boolean|Promise<boolean>, priors?: string }} o
+ */
+export async function approvePermit2({ signer, amount, confirm, priors = robinhood.priors } = {}) {
+  if (!signer || typeof signer.sendTransaction !== "function") throw new PayError("NO_SIGNER", "approvePermit2: `signer` must be an ethers v6 Signer connected to a Robinhood Chain provider; nothing was sent");
+  let a;
+  try { a = toAtomicPriors(amount, "amount"); } catch (e) { throw new PayError("BAD_AMOUNT", `approvePermit2: ${e.message}; nothing was sent`); }
+  if (a <= 0n) throw new PayError("BAD_AMOUNT", "approvePermit2: the amount must be above 0 (an approval of 0 takes the allowance back: send that one yourself); nothing was sent");
+  if (typeof confirm !== "function") throw new PayError("BAD_CONFIRM", "approvePermit2: pass `confirm(prompt)`, which shows the prompt to the wallet's operator and answers true only on their yes; nothing was sent");
+  if ((await confirm(permit2ApprovalPrompt(a))) !== true) throw new PayError("NOT_CONFIRMED", "approvePermit2: the approval to Permit2 was not confirmed; nothing was sent");
+  const tx = await signer.sendTransaction({ to: ethers.getAddress(priors), data: APPROVE_IFACE.encodeFunctionData("approve", [robinhood.permit2, a]) });
+  const rc = await tx.wait();
+  if (!rc || Number(rc.status) !== 1) throw new PayError("APPROVE_FAILED", `approvePermit2: the approval transaction ${tx.hash} did not succeed`, { txHash: tx.hash });
+  return { txHash: tx.hash, amount: a };
 }
 
 /** First v1 `exact` USDG requirement on Robinhood Chain (sdk/float.mjs `pickRequirement`). */
@@ -675,6 +765,15 @@ export function createPayer(opts = {}) {
   }
   const maxPrice = toAtomicUsdg(opts.maxPrice ?? DEFAULT_MAX_PRICE, "maxPrice");
   const maxBorrow = toAtomicUsdg(opts.maxBorrow ?? 0n, "maxBorrow");
+  // The currency the operator chose: USDG (the default, as before) or PRIORS (a seller's PRIORS offer by Permit2, at most
+  // maxPriors a payment, when the allowance to Permit2 and the wallet's PRIORS cover it; USDG otherwise).
+  const prefer = opts.prefer ?? "USDG";
+  if (prefer !== "USDG" && prefer !== "PRIORS") throw new PayError("BAD_PREFER", 'createPayer: `prefer` is "USDG" (the default) or "PRIORS"');
+  let maxPriors = 0n;
+  if (prefer === "PRIORS") {
+    try { maxPriors = toAtomicPriors(opts.maxPriors ?? 0n, "maxPriors"); } catch (e) { throw new PayError("BAD_PREFER", `createPayer: ${e.message}`); }
+    if (maxPriors <= 0n) throw new PayError("BAD_PREFER", 'createPayer: prefer "PRIORS" needs maxPriors, the most PRIORS one payment may take (e.g. "25 PRIORS")');
+  }
   // The Vantis gateway route: null (off) unless the caller names one.
   const gateway = gatewayConfig(opts.gateway);
   const http = new x402HTTPClient(new x402Client());
@@ -765,6 +864,23 @@ export function createPayer(opts = {}) {
     const req = version === 2 ? pickV2Requirement(paymentRequired.accepts, usdgAddr, { networks: callNetworks }) : version === 1 && callNetworks.includes(robinhood.network) ? pickV1Requirement(paymentRequired.accepts, usdgAddr) : null;
     // Never quote the merchant's value: callers show this message to a model, outside any data fence.
     if (version !== 1 && version !== 2) throw new PayError("BAD_402", `pay: unsupported x402Version (${Number.isSafeInteger(version) ? version : `a ${typeof version}`})`);
+    // PRIORS, when the operator chose it: the seller's PRIORS offer by Permit2, within maxPriors, the allowance to Permit2
+    // and the wallet's PRIORS covering it (read before anything is signed). Otherwise USDG, as without `prefer`, and why.
+    let preferSkipped;
+    if (prefer === "PRIORS" && version === 2 && !route && callNetworks.includes(robinhood.network)) {
+      const pr = pickPriorsRequirement(paymentRequired.accepts);
+      if (!pr) preferSkipped = "NO_PRIORS_OFFER";
+      else if (BigInt(pr.amount) > maxPriors) preferSkipped = "PRIORS_ABOVE_MAX";
+      else {
+        if (!signer.provider) throw new PayError("NO_PROVIDER", "pay: the signer must be connected to a Robinhood Chain provider (to read its PRIORS and its allowance to Permit2)");
+        const who = await signer.getAddress();
+        const t = new ethers.Contract(robinhood.priors, PRIORS_READS, signer.provider);
+        const [allowance, held] = await Promise.all([t.allowance(who, robinhood.permit2), t.balanceOf(who)]);
+        if (allowance < BigInt(pr.amount)) preferSkipped = "PERMIT2_ALLOWANCE";
+        else if (held < BigInt(pr.amount)) preferSkipped = "PRIORS_BALANCE";
+        else return payInPriors({ base, key, pr, paymentRequired, me: who, stopIfAborted });
+      }
+    }
     if (!req) {
       // USDG on Robinhood Chain all the same, asked for by Permit2: said so, not as another asset (no merchant text quoted)
       const permit2 = Array.isArray(paymentRequired?.accepts) && paymentRequired.accepts.some((a) => a && typeof a === "object" && a.scheme === "exact"
@@ -894,9 +1010,51 @@ export function createPayer(opts = {}) {
       const settlement = r.response.ok ? settlementOf(r.response) : undefined;
       // `signed` is always returned once a payment is out: until validBefore the merchant can still cash it, so a
       // caller that retries must resend these headers, never sign a new payment for the same purchase.
-      return { ...r, paid: r.response.ok ? price : 0n, borrowed: loan.borrowed, loanId: loan.loanId, dueAt: loan.dueAt, requirement: req, x402Version: version, network: n.network, asset: token, signed: { paymentHeaders, validBefore }, ...(settlement ? { settlement } : {}), ...(savings ? { savings } : {}) };
+      return { ...r, paid: r.response.ok ? price : 0n, borrowed: loan.borrowed, loanId: loan.loanId, dueAt: loan.dueAt, requirement: req, x402Version: version, network: n.network, asset: token, signed: { paymentHeaders, validBefore }, ...(settlement ? { settlement } : {}), ...(savings ? { savings } : {}), ...(preferSkipped ? { preferSkipped } : {}) };
     } catch (e) {
       if (e && typeof e === "object") Object.assign(e, { borrowed: loan.borrowed, loanId: loan.loanId, dueAt: loan.dueAt, ...(savings ? { savings } : {}), ...(paymentHeaders ? { signed: { paymentHeaders, validBefore }, requirement: req, network: n.network, asset: token } : {}) });
+      throw e;
+    }
+  }
+
+  /**
+   * Pay `pr`, a seller's PRIORS offer by Permit2, once its checks in payOne passed: the caller's beforePay, then exactly
+   * one signature (createPriorsClient), recorded (onSigned) before it leaves, resent unchanged while the merchant answers
+   * pending, as a USDG payment is. No loan, savings top-up or reserve: those are USDG's.
+   */
+  async function payInPriors({ base, key, pr, paymentRequired, me, stopIfAborted }) {
+    const price = BigInt(pr.amount), token = ethers.getAddress(robinhood.priors), network = robinhood.network;
+    if (beforePay) {
+      stopIfAborted();
+      const signals = [base.signal, signal].filter(Boolean);
+      try {
+        await beforePay(Object.freeze({ requirement: deepFreeze(structuredClone(pr)), extensions: deepFreeze(structuredClone(paymentRequired?.extensions ?? null)), x402Version: 2, resource: base.url, price, payTo: pr.payTo, network, asset: token, payer: me, signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0] }));
+      } catch (e) {
+        if (e instanceof PayError) throw e;
+        throw new PayError("BEFORE_PAY_REFUSED", `pay: beforePay refused the payment; nothing was read, borrowed or signed${e?.message ? ` (${String(e.message).slice(0, 200)})` : ""}`, { cause: e });
+      }
+    }
+    let paymentHeaders, validBefore;
+    try {
+      stopIfAborted();
+      const client = createPriorsClient({ signer, maxPriors, maxValiditySeconds, x402Signer: toX402Signer(signer, me) });
+      const payload = await client.createPaymentPayload({ ...paymentRequired, accepts: [pr] });
+      paymentHeaders = http.encodePaymentSignatureHeader(payload);
+      validBefore = Number(payload?.payload?.permit2Authorization?.deadline);
+      unsettled.set(key, { paymentHeaders, validBefore, price, requirement: pr, x402Version: 2, network, asset: token });
+      if (typeof onSigned === "function") {
+        try { await onSigned({ purchase: key, paymentHeaders, validBefore, price, requirement: pr, x402Version: 2, network, asset: token, borrowed: 0n, loanId: null }); } catch (err) {
+          unsettled.delete(key);
+          paymentHeaders = undefined;
+          throw new PayError("NOT_RECORDED", `the payment was signed but could not be recorded (${err?.message || err}), so it was not sent`, { cause: err });
+        }
+      }
+      const r = await resend(base, paymentHeaders, resendOpts);
+      if (r.response.ok) unsettled.delete(key);
+      const settlement = r.response.ok ? settlementOf(r.response) : undefined;
+      return { ...r, paid: r.response.ok ? price : 0n, borrowed: 0n, loanId: null, dueAt: null, requirement: pr, x402Version: 2, network, asset: token, signed: { paymentHeaders, validBefore }, ...(settlement ? { settlement } : {}) };
+    } catch (e) {
+      if (e && typeof e === "object") Object.assign(e, { borrowed: 0n, loanId: null, dueAt: null, ...(paymentHeaders ? { signed: { paymentHeaders, validBefore }, requirement: pr, network, asset: token } : {}) });
       throw e;
     }
   }
