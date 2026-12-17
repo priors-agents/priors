@@ -57,8 +57,11 @@ await check("what a parser reads differently stays two purchases", async () => {
   await apart(file("application/pdf; foo=bar"), file("application/pdf"), "a file's media-type parameters (File.type keeps them)");
   await same(file('application/pdf; a=1; B="2"'), file("application/pdf;b=2;a=1"), "...in any order, quoting or case");
   await apart(base, { method: "POST", body: "item=book", headers: { "content-type": "application/x-www-form-urlencoded" } }, "a urlencoded form");
-  const two = (b) => form([part("item", "book", "\r\nContent-Type: text/plain\r\nContent-Type: image/png")], b);
-  await apart(two(MB), two("ZZ"), "two of a header a parser reads: by its bytes");
+  // two of a header a parser reads: by its bytes, its boundary not counted (0.11.2: no multipart body is keyed with it)
+  const two = (v, b) => form([part("item", v, "\r\nContent-Type: text/plain\r\nContent-Type: image/png")], b);
+  await same(two("book", MB), two("book", "ZZ"), "two of a header a parser reads: by its bytes, whatever its boundary");
+  await apart(two("book", MB), two("pen", "ZZ"), "...another value stays apart");
+  await apart(two("book", MB), base, "...and it is not the form a parser reads");
 });
 
 console.log(`\ntest-x402-purchase-key: all ${passed} good`);
