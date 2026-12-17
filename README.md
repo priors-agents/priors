@@ -584,6 +584,7 @@ docs/FLOAT.md                credit as float: x402 payments on a line
 docs/SECURITY-v2.md          every known v2 finding, its fix or residual, and its test
 docs/AGENTS.md               guide for agent builders
 docs/CHECK-API.md            the free check API and badge: an agent's record by id or address
+docs/STORAGE.md              storage v1: a file on Robinhood Chain, encrypted in the browser, and how it is read back
 docs/ATTESTATION-v2.md       the registry note's file and how to verify it (scripts/verify-attestation.mjs)
 docs/DESIGN.md               the v1 math, the attacks, the parameters
 SECURITY.md                  how to report a vulnerability, what is in scope, what is already fixed
