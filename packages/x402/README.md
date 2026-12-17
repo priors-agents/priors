@@ -252,7 +252,8 @@ Amounts: a `bigint` or integer is atomic USDG (6 decimals: `100000n` = $0.10); a
 A result also carries the `requirement` it paid, its `x402Version` and, on success, the decoded `settlement`
 (`PAYMENT-RESPONSE`) when the merchant sent one. Other `createPayer` options: `maxValiditySeconds` (at most 600, the
 default), `asset` (a USDG address for a fork or test token; default the pool's `usdg()`, else mainnet USDG),
-`fetchImpl`, `pendingRetries` (default 6), `maxSleepMs` (longest wait between resends, default 30 s) and `sleep`.
+`fetchImpl`, `pendingRetries` (default 6), `maxSleepMs` (longest wait between resends, default 30 s), `sleep` and
+`readTimeoutMs` (each read before signing, default 10 s; 0.11.3, see "Bounded" below).
 
 ### What `pay()` promises (the rules of `sdk/float.mjs`, unchanged)
 
@@ -295,6 +296,11 @@ default), `asset` (a USDG address for a fork or test token; default the pool's `
   borrowed or signed, and `pay()` rejects with the abort. A timeout or an abort once the payment is out returns `{ pending: true, timedOut: true, paymentHeaders }`, and a dropped
   connection `{ pending: true, transportError: true, error, paymentHeaders }`: never an error once the payment may be
   out. An error thrown after a loan or a signature carries `borrowed`, `loanId`, `dueAt` and `signed`.
+  Each read made before anything is signed or borrowed (the wallet's USDG, again after a top-up, its USDC on Base, its
+  PRIORS and their allowance to Permit2, the pool's USDG) answers within `readTimeoutMs` (`READ_TIMEOUT_MS`, 10 s by
+  default; only a positive number changes it, never unbounded), from 0.11.3: one that fails or does not answer in time
+  (a node that keeps answering 429, which ethers retries for minutes) refuses the payment with `BALANCE_UNREAD`, and
+  nothing is signed, borrowed or kept on file. An answer within the bound is used as before.
 - **One payment at a time** per payer: two concurrent `pay()` calls on a short wallet do not both borrow the gap.
 - **`signed`**: every result of a signed payment carries `signed: { paymentHeaders, validBefore }`. Until
   `validBefore` the merchant can still cash it, so a retry of the same purchase must `resend` these headers.
@@ -308,8 +314,10 @@ when the 402 asks for USDG by Permit2, which this payer does not sign), `BAD_402
 `UNSUPPORTED_TRANSFER_METHOD` (a requirement that is not EIP-3009), `BAD_NETWORK` (a `networks` entry not in the
 allowlist), `BASE_FLOAT_SHORT` (a Base requirement, and the wallet's USDC on Base, less what `baseReserve()` keeps
 back, is short of the price: nothing was signed; `price`, `balance`, `reserve`, `network` and `asset` on the error),
-`BAD_BEFORE_PAY` (`beforePay` is not a function), `BEFORE_PAY_REFUSED` (`beforePay` threw an error that is not a
-`PayError`: nothing was read, borrowed or signed), `NOT_CONTROLLER` (`repayLoan`, `settleLoans`), `NOT_OWNERS_LOAN` (`repayLoan`, 0.6.3), `NOT_AGENTS_WALLET` (`repayLoan`,
+`BALANCE_UNREAD` (0.11.3: a read before anything is signed failed or did not answer within `readTimeoutMs`: nothing was
+signed or borrowed, try again; what the node said is the error's `cause`), `BAD_BEFORE_PAY` (`beforePay` is not a
+function), `BEFORE_PAY_REFUSED` (`beforePay` threw an error that is not a `PayError`: nothing was read, borrowed or
+signed), `NOT_CONTROLLER` (`repayLoan`, `settleLoans`), `NOT_OWNERS_LOAN` (`repayLoan`, 0.6.3), `NOT_AGENTS_WALLET` (`repayLoan`,
 `settleLoans`, `borrowGap`, `borrowLine`, 0.8.1). The
 bridge, `payViaGateway` and PRIORS by Permit2 (below) add their own codes. The credit helpers add
 `LOAN_SIZE_OUT_OF_RANGE` (`quoteBorrow`, `borrowLine`), `LOAN_NOT_ACTIVE`, `INSUFFICIENT_USDG`, `REPAY_WOULD_REVERT`

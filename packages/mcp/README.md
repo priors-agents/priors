@@ -325,6 +325,7 @@ its `sdk/store.mjs`, byte for byte, the same code Go mode's Storage tab runs):
 |---|---|
 | `store_file(base64 \| path, name?, encrypt?)` | encrypts the file to this wallet's key (AES-256-GCM; its name, size and sha256 sealed in the manifest; `encrypt: false` writes it in clear, only with `PRIORS_STORE_CLEAR=on`), reads a `path` only inside `PRIORS_STORE_DIR`, sends it in chunks of up to 94,000 bytes to a codeless address, one transaction each, then the manifest, and returns `{ manifest: { tx, block, index }, sha256, bytes, gas }`. Files up to 10 MB, as much as one call can write at the pace below |
 | `read_file(tx \| block + index)` | reads the manifest and each chunk by its block and index (every full node keeps those; a node's hash index does not keep them forever), checks each chunk's hash, sender, recipient and length and the whole file's sha256, decrypts it with this wallet's key, and returns it as base64 with its name. Read-only |
+| `list_files(max?)` | from 0.24.0: lists the files this wallet stored, newest first, from the pointer in its own agent identity (below): each file's manifest place, the bytes stored and their chunks, its block's time, and its name and size when they are in clear or encrypted to this wallet's key. Only manifests this wallet sent are listed; where the walk ends (the oldest file, `max`, or a manifest another address sent), it says why. Read-only |
 
 The wallet pays the gas in ETH: about 41,000 gas per KB at the calldata floor (EIP-7623, on for Robinhood Chain). No
 gate and no daily cap apply, but the writes are paced at most 10% of the chain's speed limit (700,000 gas a second), so
@@ -342,10 +343,53 @@ it in clear when asked):
 | `PRIORS_STORE_DIR` | none: no path is read | the only directory `store_file` reads a `path` in (absolute, or starting with `~/`; a relative `path` is read from it). Its real path counts: a link or `..` that leads out of it is refused, and so is any hidden file or directory under it (a name starting with `.`: `.env`, `.ssh`, `.git`). Unset, a `path` is refused and `base64` still works. Name a directory that holds only what the agent may store |
 | `PRIORS_STORE_CLEAR` | `off` | `on`: `encrypt: false` writes in clear, readable by anyone for good; off, it is refused before anything is read |
 | `PRIORS_MAX_STORE_GAS_TOTAL` | `30000000` | the most gas `store_file` spends while the server runs (about 730 KB stored), each file's floor gas held to it before anything is sent; `0` stores nothing |
+| `PRIORS_STORE_POINTER` | `off` | from 0.24.0, `on`: `store_file` keeps each file's place in this wallet's own agent identity, so `list_files` finds it again (below) |
 
 Whatever the settings, a file holding this wallet's key (its hex with or without `0x`, in any case, or its raw bytes) is
 never written by `store_file` nor returned by `read_file`. A value of these settings the server cannot read stops the
 start.
+
+### Finding the files again: the pointer in the agent's own identity (off by default, from 0.24.0)
+
+With `PRIORS_STORE_POINTER=on` (read only with `PRIORS_STORE=on`), `store_file` keeps the newest file's place in this
+wallet's own ERC-8004 identity, the way Go mode's Storage tab does: the new manifest names the file before it (its
+`prev`, read from the identity's pointer), and once the manifest is mined, one more transaction from this wallet,
+`setMetadata(agent, "priors-store", the manifest's place)`, at most 128 bytes, its gas held inside
+`PRIORS_MAX_STORE_GAS_TOTAL` before the first chunk goes. The identity is `PRIORS_AGENT_ID` when this wallet owns it,
+else the lowest agent id it owns (minted to it since Priors' v2 deploy and held since, the search `borrow` makes; set
+`PRIORS_AGENT_ID` to skip it). `list_files` then finds every file again from this wallet's key alone, after a restart
+or on another machine. A wallet that owns no identity keeps no pointer, and `store_file`'s answer says so. The pointer
+is public: it says this identity keeps files, whose sizes and times are public already. Unset, `store_file` sends and
+reads exactly what it did in 0.23.2.
+
+## A post-quantum key for this wallet (off by default, from 0.24.0)
+
+With `PRIORS_PQ=on` (local, opt-in), one call binds this wallet's address to a new post-quantum key on Robinhood Chain,
+under ERC-8373 ("Post-Quantum Anchored Key-Binding", Draft), the way Priors bound its own signing keys:
+
+| Tool | What it does |
+|---|---|
+| `pq_bind()` | makes an SLH-DSA-SHA2-128s key (FIPS 205, by `@noble/post-quantum` 0.7.1), writes its secret to a file of mode 600 under `PRIORS_PQ_DIR` before anything is sent, signs the binding statement's content-address with it (ERC-8373's proof of possession, kept in a public record beside the key), and anchors the statement on PqBindingAnchor (`0x02Ed6acadB906D45b163Ffdcac2439EE20428b65`) from this wallet: one transaction, about 34,000 gas paid in ETH. It answers "Your wallet is bound to a post-quantum key since (the anchor's block time). It protects nothing until a migration uses it." Once bound, a call reads the binding from the chain and sends nothing |
+
+The binding is a dated, public record a future migration can use: it protects nothing until one does. This wallet's
+ECDSA key still moves everything it holds, and nothing on chain checks the post-quantum key's signature today. The key
+file is yours to keep: copy it offline, because without it the binding can be neither rotated nor revoked. Its secret
+is never returned, logged, put in an answer or sent; the files are `<address>.slh-dsa-sha2-128s.pem` (PKCS#8, as OpenSSL
+reads it) and `<address>.pq-binding.json` (the statement, its content-address, the proof of possession and the anchor,
+all public). A key file left by an anchor that did not land is anchored on the next call, never replaced. On
+priors.trade, the page of an agent whose owner is this wallet then shows "binding anchored" after its owner.
+
+Not for Go mode: a Go mode account is a smart account, with no key of the kind a statement names, and ERC-8373 asks
+that the anchor be sent from the address it binds. Linux and macOS only: on Windows a file's mode is not enforced, so
+`pq_bind` refuses there. Without the switch nothing changes: no tool, no sentence in the instructions, and
+`@noble/post-quantum` is never loaded (it is loaded inside `pq_bind`, on its first call).
+
+| variable | default | |
+|---|---|---|
+| `PRIORS_PQ_DIR` | none: `pq_bind` refuses | the directory the key file and its record are written in (absolute, or starting with `~/`; made with mode 700 when missing). Name one only your user can read, outside any synced or shared folder |
+| `PRIORS_MAX_PQ_GAS_TOTAL` | `100000` | the most gas `pq_bind` spends while the server runs (an anchor holds about 37,400 before it is sent; a failed one stays counted); `0` sends nothing |
+
+Both are read only with `PRIORS_PQ=on`; a value the server cannot read stops the start.
 
 ## Trading agents (off by default)
 
@@ -650,7 +694,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_KEY_FILE` | none | (0.8.0) the path of a file holding the agent wallet's private key, readable by your user only (`chmod 600`; on Windows an access list for you alone); a file others can read is refused and not read. Absolute, or starting with `~/`. Not together with `PRIORS_KEY` |
 | `PRIORS_KEY` | none | the agent wallet's private key; without it (or `PRIORS_KEY_FILE`) only the read-only tools work |
 | `PRIORS_AGENT_ID` | looked up from the identity registry | the Priors agent id the wallet acts for (the lookup finds only identities minted to the wallet since the v2 deploy that never left it, never one transferred to it, nor (0.8.1) one that left and came back; set it for an older, a bought or a returned one, or when the wallet holds several; (0.8.0) required with a daily limit) |
-| `PRIORS_RPC` | `https://rpc.mainnet.chain.robinhood.com` | JSON-RPC endpoint (a private URL is redacted from every answer); (0.12.0) a signed transaction is sent to it once: never again after an HTTP 429, which then counts as a lost answer (reads are retried) |
+| `PRIORS_RPC` | `https://rpc.mainnet.chain.robinhood.com,https://robinhood-rpc.publicnode.com` (0.24.0; before, the first alone: it still takes every transaction) | JSON-RPC endpoint, or (0.24.0) a comma-separated list of them, each http(s) (an entry that is not stops the start); a private URL is redacted from every answer, each URL of a list too; (0.12.0) a signed transaction is sent once: never again after an HTTP 429, which then counts as a lost answer (reads are retried). With a list (0.24.0), a read the first URL answers with HTTP 429, a 5xx, no answer within 5 s or a network error goes to the next, and reads stay off that URL for a minute; every transaction goes to the first URL alone, sent once and never to another, and its receipt, its lookup by hash, the wallet's nonce, the chain's height and its logs are read from that URL alone (a node behind it could show a transaction that landed as missing). One URL works exactly as before |
 | `PRIORS_FACILITATOR` | `https://facilitator.priors.trade` | where `find_services` lists merchants |
 | `PRIORS_MAX_PRICE_USD` | `1.00` | ceiling on what `pay_url` (and `pay_gateway`) may be told to pay per call |
 | `PRIORS_MAX_BORROW_USD` | `25` | ceiling on `borrow`, on `pay_url`'s (and `pay_gateway`'s) `max_borrow_usd`, and on one `line_key_spend` payment |
@@ -719,7 +763,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.23.2"],
+      "args": ["-y", "@priors/mcp@0.24.0"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -741,7 +785,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.23.2"],
+      "args": ["-y", "@priors/mcp@0.24.0"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -754,7 +798,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.23.2' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.24.0' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -862,7 +906,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.23.2"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.24.0"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -874,7 +918,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.23.2"]
+    args: ["-y", "@priors/mcp@0.24.0"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -901,7 +945,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.23.2 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.24.0 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

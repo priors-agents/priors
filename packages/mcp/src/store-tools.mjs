@@ -12,6 +12,15 @@
 //   - encrypt:false writes only with PRIORS_STORE_CLEAR=on: what is written in clear is readable by anyone, for good;
 //   - PRIORS_MAX_STORE_GAS_TOTAL bounds the gas store_file spends while the server runs (P-2's rule), each file's floor
 //     gas held to it before anything is sent.
+// [ei] 0.24.0 (growth loop batch 32's EI): an agent finds its own files again from its key alone.
+//   - list_files (with PRIORS_STORE on, read-only) reads the pointer in this wallet's own ERC-8004 identity (metadata
+//     "priors-store", docs/STORAGE.md "The pointer", the format Go mode's Storage tab writes): PRIORS_AGENT_ID when this
+//     wallet owns it, else the lowest agent id it owns; it walks each manifest's prev with ./store.mjs's walkFiles, only
+//     manifests this wallet sent, and says where and why the walk ends;
+//   - PRIORS_STORE_POINTER=on (opt-in): store_file sets the new manifest's prev from that pointer and, once the manifest
+//     is mined, sends one setMetadata(agent, "priors-store", its place) on the wallet's own agent, its gas held inside
+//     PRIORS_MAX_STORE_GAS_TOTAL before the first chunk goes. A wallet that owns no identity sends none and is told.
+//     Unset, store_file sends and reads exactly what 0.23.2's does (scripts/test-mcp-store-pointer.mjs).
 import { readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
@@ -27,6 +36,7 @@ export const DEFAULT_STORE_GAS_TOTAL = 30_000_000;
  *   PRIORS_STORE_DIR             the only directory store_file reads a path in (absolute, or ~/); unset: no path is read
  *   PRIORS_STORE_CLEAR           on: encrypt:false writes in clear; off (default): it is refused
  *   PRIORS_MAX_STORE_GAS_TOTAL   the most gas store_file spends while the server runs (default 30,000,000; 0: none)
+ *   PRIORS_STORE_POINTER         on: store_file saves each manifest's place in this wallet's own agent identity [ei]
  * `keys`: the wallet's key (and PRIORS_KEY when set beside it), whose bytes are never written nor returned.
  */
 export function storeSettingsOf(env, { looksLikeKey = () => false, keys = [] } = {}) {
@@ -44,7 +54,12 @@ export function storeSettingsOf(env, { looksLikeKey = () => false, keys = [] } =
   shaped("PRIORS_MAX_STORE_GAS_TOTAL");
   const gasRaw = raw("PRIORS_MAX_STORE_GAS_TOTAL");
   if (gasRaw && !(/^\d{1,15}$/.test(gasRaw))) throw new Error("PRIORS_MAX_STORE_GAS_TOTAL must be a whole number of gas, like 30000000 (0: store_file stores nothing)");
-  return { dir, clear: /^(on|true|1|yes)$/.test(clearRaw), gasTotal: gasRaw ? Number(gasRaw) : DEFAULT_STORE_GAS_TOTAL, holdsKey: keyFinder(keys) };
+  // [ei]
+  shaped("PRIORS_STORE_POINTER");
+  const pointerRaw = raw("PRIORS_STORE_POINTER").toLowerCase();
+  if (pointerRaw && !/^(on|true|1|yes|off|false|0|no|none)$/.test(pointerRaw)) throw new Error("PRIORS_STORE_POINTER must be on or off");
+  // [/ei]
+  return { dir, clear: /^(on|true|1|yes)$/.test(clearRaw), gasTotal: gasRaw ? Number(gasRaw) : DEFAULT_STORE_GAS_TOTAL, holdsKey: keyFinder(keys), pointer: /^(on|true|1|yes)$/.test(pointerRaw) };
 }
 
 /** Whether bytes hold one of `keys`: its hex with or without 0x, in any case, its digits split by up to 3 spaces, quotes,
@@ -72,6 +87,27 @@ const MB = (n) => `${(n / (1024 * 1024)).toLocaleString("en-US", { maximumFracti
 
 export const STORE_WORDS = " store_file writes a file to Robinhood Chain as transaction data from this wallet (one transaction per chunk of up to 94,000 bytes, then its manifest; the gas paid in ETH, paced at most 10% of the chain's speed limit), encrypted to this wallet's key (in clear only when the operator set PRIORS_STORE_CLEAR=on; a path only inside PRIORS_STORE_DIR), and returns its manifest's place (tx, block, index); read_file reads a file back from chain data alone and decrypts it with this wallet's key. Public on chain: the encrypted size, the times and this wallet as the sender. What is written stays in the chain's history: never store personal data, even encrypted. Tell the user what will be stored and its gas first.";
 
+// [ei]
+/** The instructions' sentence for list_files (with PRIORS_STORE on), and for the pointer (PRIORS_STORE_POINTER on). */
+export const LIST_WORDS = " list_files lists the files this wallet stored, newest first, from the pointer in its own agent identity (ERC-8004 metadata \"priors-store\", which Go mode's Storage tab and store_file with PRIORS_STORE_POINTER=on leave there), reading only manifests this wallet sent, each file's name shown where it is encrypted to this wallet's key; read_file then reads one.";
+export const POINTER_WORDS = " With PRIORS_STORE_POINTER=on, once a file's manifest is mined store_file sends one more transaction from this wallet, setMetadata on its own agent identity, which keeps the manifest's place there (public, at most 128 bytes), so list_files finds every file again from this wallet's key alone, on any machine; a wallet that owns no identity keeps no pointer, and the answer says so.";
+/** store_file's description gains this sentence with PRIORS_STORE_POINTER on. */
+export const POINTER_SENTENCE = "With PRIORS_STORE_POINTER=on, once the manifest is mined, one more transaction from this wallet keeps its place in this wallet's own agent identity (setMetadata, key \"priors-store\": PRIORS_AGENT_ID when this wallet owns it, else the lowest agent id it owns), so list_files finds the file again from this wallet's key; a wallet that owns no identity keeps none.";
+/** The gas held for the pointer's setMetadata against PRIORS_MAX_STORE_GAS_TOTAL before the first chunk goes; what the
+ *  chain charges replaces it. On a fork of 4663 an identity's first pointer took 102,790 gas and a later one 48,813
+ *  (scripts/test-store-fork.mjs holds each below this). */
+export const POINTER_GAS = 150_000;
+const REGISTRY_ABI = [
+  "function ownerOf(uint256 tokenId) view returns (address)",
+  "function balanceOf(address owner) view returns (uint256)",
+  "function getMetadata(uint256 agentId, string metadataKey) view returns (bytes)",
+  "function setMetadata(uint256 agentId, string metadataKey, bytes metadataValue)",
+];
+const UNREAD = "this wallet's agent identity and its pointer could not be read from the identity registry just now";
+const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+const isoOf = (s) => new Date(Number(s) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+// [/ei]
+
 /** The floor gas of writing `n` bytes: its chunks and a manifest, a little over. */
 function floorGas(n, encrypt) {
   const stored = n + (encrypt ? 16 : 0), chunks = Math.ceil(stored / S.AGENT_CHUNK_BYTES);
@@ -80,8 +116,11 @@ function floorGas(n, encrypt) {
 /** The paced time of writing `n` bytes (ms): its floor gas at the pace. */
 const pacedMs = (n, encrypt) => (floorGas(n, encrypt) / S.PACE_GAS_PER_S) * 1000;
 
-export function registerStoreTools({ tool, serial, needWallet, provider, ToolError, key, callBudgetMs, sleep, settings = storeSettingsOf({}, { keys: [key] }) }) {
-  const { dir, clear, gasTotal, holdsKey } = settings;
+/** `registry`: the ERC-8004 identity registry's address; `agentsOf(address)`: the agent ids minted to an address since
+ *  Priors' v2 deploy and held since (server.mjs's registry search, the one resolveAgent makes); `agentIdEnv`:
+ *  PRIORS_AGENT_ID as set. [ei] */
+export function registerStoreTools({ tool, serial, needWallet, provider, ToolError, key, callBudgetMs, sleep, settings = storeSettingsOf({}, { keys: [key] }), registry, agentsOf, agentIdEnv }) {
+  const { dir, clear, gasTotal, holdsKey, pointer } = settings;
   let gasSpent = 0; // what store_file spent (or may have spent) while the server runs, against gasTotal
   /** The bytes of `p` when it is a regular file inside PRIORS_STORE_DIR, by its real path, with no hidden part under it. */
   async function readInside(p) {
@@ -109,9 +148,97 @@ export function registerStoreTools({ tool, serial, needWallet, provider, ToolErr
     throw new ToolError(`no receipt for ${hash} after 2 minutes: it may still land. Do not store the file again; read_file it by that hash later.`);
   }
 
+  // [ei] ---- this wallet's own identity and its pointer ----
+  const reg = new ethers.Contract(registry, REGISTRY_ABI, provider);
+  const REG = reg.interface;
+  let agentFound = null; // the identity the registry search found, kept while this wallet still owns it
+  /** This wallet's own identity for its files' pointer: PRIORS_AGENT_ID when this wallet owns it, else the lowest agent
+   *  id it owns. { id: bigint | null, note: "" or a sentence on PRIORS_AGENT_ID not used, why: when none }. A read that
+   *  fails throws: the caller sends or lists nothing. A reverted ownerOf (no such identity) reads as not this wallet's. */
+  async function ownAgent(me) {
+    const owns = async (id) => { try { return same(await reg.ownerOf(id), me); } catch (e) { if (e && e.code === "CALL_EXCEPTION") return false; throw e; } };
+    const set = String(agentIdEnv ?? "").trim();
+    let note = "";
+    if (set) {
+      const ok = /^\d{1,30}$/.test(set);
+      if (ok && (await owns(BigInt(set)))) return { id: BigInt(set), note };
+      note = ok ? `PRIORS_AGENT_ID (#${set}) is not this wallet's, so it was not used.` : "PRIORS_AGENT_ID is not a decimal agent id, so it was not used.";
+    }
+    if (agentFound !== null) { if (await owns(agentFound)) return { id: agentFound, note }; agentFound = null; }
+    const held = BigInt(await reg.balanceOf(me));
+    if (held === 0n) return { id: null, note, why: "this wallet owns no agent identity (ERC-8004) on Robinhood Chain" };
+    const mine = typeof agentsOf === "function" ? await agentsOf(me) : [];
+    if (!mine.length) return { id: null, note, why: `none of the ${held} agent identit${held === 1n ? "y" : "ies"} this wallet owns was minted to it and held since Priors' v2 deploy (set PRIORS_AGENT_ID to the one that keeps its files)` };
+    agentFound = mine.map((x) => BigInt(x)).reduce((a, b) => (b < a ? b : a));
+    return { id: agentFound, note };
+  }
+  /** The identity (ownAgent) and its "priors-store" value as stored ("0x": none), or `fail`'s ToolError when either
+   *  cannot be read. */
+  async function identityPointer(me, fail) {
+    try {
+      const who = await ownAgent(me);
+      return { ...who, raw: who.id === null ? "0x" : await reg.getMetadata(who.id, S.META_KEY) };
+    } catch (_) { throw new ToolError(fail); }
+  }
+  /** Before anything is sent: the identity, and its pointer as the new manifest's prev (Go mode's format, 45 or 77 bytes). */
+  async function pointerPlan(me) {
+    const who = await identityPointer(me, `${UNREAD}, and without them the new file would hide the ones before it. Nothing was sent: try again in a minute.`);
+    if (who.id === null) return who;
+    const prev = S.decodePointer(who.raw);
+    return { ...who, prev, unread: !prev && who.raw !== "0x" };
+  }
+  /** After the manifest is mined: one setMetadata(agent, "priors-store", its place) from this wallet, its gas limit inside
+   *  what PRIORS_MAX_STORE_GAS_TOTAL leaves with the hold given back. { saved, agent, tx?, gas?, why? }. */
+  async function savePointer(plan, at, w, from) {
+    if (plan.id === null) return { saved: false, agent: null, why: plan.why };
+    const agent = Number(plan.id);
+    const data = REG.encodeFunctionData("setMetadata", [plan.id, S.META_KEY, S.encodePointer(at)]);
+    let limit = 0n, sending = false, hash = null;
+    try {
+      const est = BigInt(await rpc("eth_estimateGas", [{ from, to: registry, data }]));
+      limit = est + est / 5n;
+      if (gasSpent - POINTER_GAS + Number(limit) > gasTotal) { gasSpent -= POINTER_GAS; return { saved: false, agent, why: `its transaction's gas limit (${Number(limit).toLocaleString("en-US")}) would pass PRIORS_MAX_STORE_GAS_TOTAL` }; }
+      const price = BigInt(await rpc("eth_gasPrice", []));
+      sending = true;
+      const tx = await w.sendTransaction({ to: registry, data, value: 0n, type: 2, gasLimit: limit, maxFeePerGas: price * 2n, maxPriorityFeePerGas: 0n });
+      hash = tx.hash;
+      gasSpent += Number(limit) - POINTER_GAS; // sent: its limit held until the chain says what it charged
+      const r = await receiptOf(hash);
+      gasSpent += Number(BigInt(r.gasUsed)) - Number(limit);
+      if (BigInt(r.status) !== 1n) return { saved: false, agent, tx: hash, why: `its setMetadata, tx ${hash}, failed on chain` };
+      return { saved: true, agent, tx: hash, gas: Number(BigInt(r.gasUsed)) };
+    } catch (_) {
+      if (!sending) gasSpent -= POINTER_GAS; // nothing went: the hold given back (one that may have gone stays counted)
+      return { saved: false, agent, ...(hash ? { tx: hash } : {}), why: hash ? `its setMetadata, tx ${hash}, was sent and not confirmed in time; it may still land` : sending ? "its setMetadata may or may not have been sent: the node did not answer" : "its setMetadata could not be sent just now" };
+    }
+  }
+  const pointerText = (p, plan) => {
+    const note = plan.note ? ` ${plan.note}` : "";
+    if (p.saved) return ` Its place is kept in agent #${p.agent}'s identity (metadata "priors-store", tx ${p.tx}, ${p.gas.toLocaleString("en-US")} gas), so list_files finds it from this wallet's key alone, on any machine.${plan.note ? `${note} Agent #${p.agent} is the lowest agent id this wallet owns.` : ""}${plan.unread ? " The identity's earlier pointer was not one this reader can read, so the files before it are not linked from this one." : ""}`;
+    if (p.agent === null) return `${note} No pointer was kept: ${p.why}, so list_files won't find this file: keep its manifest's place.`;
+    return ` Its place was not kept in agent #${p.agent}'s identity (${p.why}), so list_files won't find it: keep its manifest's place.${note}`;
+  };
+  async function blockTime(block) {
+    try { const b = await rpc("eth_getBlockByNumber", ["0x" + Number(block).toString(16), false]); return b && b.timestamp ? isoOf(BigInt(b.timestamp)) : null; } catch (_) { return null; }
+  }
+  /** Where a walk of `max` from `start` that gave `walked` ends: "first" (the oldest names no earlier file), "more" (at
+   *  max), or "stopped" at `next` and why (another sender's manifest, no manifest, a node that did not answer). */
+  async function walkEnd(start, walked, max, me) {
+    const last = walked.at(-1), p = last ? last.manifest.prev : null;
+    const next = !last ? start : p ? { tx: p[0], block: p[1], index: p[2], ...(p[3] ? { nonce: p[3] } : {}) } : null;
+    if (!next) return { at: "first" };
+    if (walked.length >= max) return { at: "more", next };
+    if (walked.some((w) => w.at.block === next.block && w.at.index === next.index)) return { at: "stopped", next, why: "it names a manifest already listed" };
+    try {
+      const m = await S.readManifestAt(rpc, next);
+      return { at: "stopped", next, why: same(m.sender, me) ? "it could not be read just now; try again in a minute" : `it was sent by ${m.sender}, not by this wallet, so it is not this wallet's file` };
+    } catch (e) { return { at: "stopped", next, why: e instanceof S.StoreError ? e.message : "it could not be read just now; try again in a minute" }; }
+  }
+  // [/ei]
+
   tool("store_file", {
     title: "Store a file on Robinhood Chain",
-    description: "Write a file to Robinhood Chain as transaction data from this wallet: one transaction per chunk of up to 94,000 bytes to a codeless address, then a manifest transaction naming each chunk's place; the gas is paid in ETH by this wallet, paced at most 10% of the chain's speed limit. Encrypted to this wallet's key by default (AES-256-GCM): the name, size and sha256 are sealed in the manifest too. Returns the manifest's place (tx, block, index), which read_file takes. Public on chain: the encrypted size, the times and this wallet as the sender. Never store personal data, even encrypted.",
+    description: `Write a file to Robinhood Chain as transaction data from this wallet: one transaction per chunk of up to 94,000 bytes to a codeless address, then a manifest transaction naming each chunk's place; the gas is paid in ETH by this wallet, paced at most 10% of the chain's speed limit. Encrypted to this wallet's key by default (AES-256-GCM): the name, size and sha256 are sealed in the manifest too. Returns the manifest's place (tx, block, index), which read_file takes. Public on chain: the encrypted size, the times and this wallet as the sender. Never store personal data, even encrypted.${pointer ? ` ${POINTER_SENTENCE}` : ""}`,
     inputSchema: {
       base64: z.string().optional().describe("The file's bytes, base64. Give this or path."),
       path: z.string().optional().describe("A file inside the directory the operator named in PRIORS_STORE_DIR (a path relative to it, or absolute), read by this server; no hidden file, nothing outside it. Give this or base64."),
@@ -138,10 +265,16 @@ export function registerStoreTools({ tool, serial, needWallet, provider, ToolErr
       for (let step = 1 << 22; step >= 1024; step >>= 1) if (pacedMs(fit + step, encrypt) <= callBudgetMs - 5_000) fit += step;
       throw new ToolError(`at the pace store_file keeps (at most 10% of Robinhood Chain's speed limit) this file takes longer than one call allows: store it in parts of at most about ${fit.toLocaleString("en-US")} bytes. Nothing was sent.`);
     }
+    // [ei] PRIORS_STORE_POINTER on: this wallet's own identity and its pointer (the new manifest's prev), read before
+    // anything is sent; unset, nothing of it is read
+    const plan = pointer ? await pointerPlan(await wallet.getAddress()) : null;
+    const hold = plan && plan.id !== null ? POINTER_GAS : 0;
+    // [/ei]
     // the gas this server's writes may spend while it runs: the file's floor gas held to it, counted before the first
     // chunk goes (a write that fails part way stays counted: its chunks may have mined), then what the chain charged
-    const need = floorGas(bytes.length, encrypt);
-    if (gasSpent + need > gasTotal) throw new ToolError(`this file needs about ${need.toLocaleString("en-US")} gas, which would bring what store_file spent while this server runs to ${(gasSpent + need).toLocaleString("en-US")} gas, above PRIORS_MAX_STORE_GAS_TOTAL (${gasTotal.toLocaleString("en-US")} gas; ${gasSpent.toLocaleString("en-US")} spent). The operator can raise it and restart the server. Nothing was sent.`);
+    // ([ei] and the pointer's hold with it)
+    const fileNeed = floorGas(bytes.length, encrypt), need = fileNeed + hold;
+    if (gasSpent + need > gasTotal) throw new ToolError(`${hold ? "this file and its pointer need" : "this file needs"} about ${need.toLocaleString("en-US")} gas, which would bring what store_file spent while this server runs to ${(gasSpent + need).toLocaleString("en-US")} gas, above PRIORS_MAX_STORE_GAS_TOTAL (${gasTotal.toLocaleString("en-US")} gas; ${gasSpent.toLocaleString("en-US")} spent). The operator can raise it and restart the server. Nothing was sent.`);
     gasSpent += need;
     const from = await wallet.getAddress();
     const send = async (data) => {
@@ -153,12 +286,17 @@ export function registerStoreTools({ tool, serial, needWallet, provider, ToolErr
       return { hash: tx.hash, blockNumber: Number(BigInt(r.blockNumber)), index: Number(BigInt(r.transactionIndex)), gasUsed: Number(BigInt(r.gasUsed)) };
     };
     const fileName = name ?? (path !== undefined ? basename(path) : "file");
-    const res = await S.storeFile({ send, bytes, name: fileName, encrypt, wrap: encrypt ? S.eciesWrapper(new ethers.SigningKey(key).publicKey, secp) : undefined, ...(sleep ? { sleep } : {}) });
-    gasSpent += res.gas - need; // what the chain charged, in place of the floor held for it
+    let res;
+    try {
+      res = await S.storeFile({ send, bytes, name: fileName, encrypt, wrap: encrypt ? S.eciesWrapper(new ethers.SigningKey(key).publicKey, secp) : undefined, ...(sleep ? { sleep } : {}), ...(plan && plan.prev ? { prev: plan.prev } : {}) });
+    } catch (e) { gasSpent -= hold; throw e; } // [ei] no manifest mined, so no pointer goes: its hold given back
+    gasSpent += res.gas - fileNeed; // what the chain charged, in place of the floor held for it
+    // [ei] the manifest is mined (send read its receipt, status 1): now, and only now, its place in the identity
+    const kept = plan ? await savePointer(plan, res.at, wallet, from) : null;
     const chunks = res.manifest.chunks.length;
     return {
-      text: `Stored ${fileName} on Robinhood Chain: ${res.bytes.toLocaleString("en-US")} bytes${encrypt ? ", encrypted to this wallet's key (its name, size and sha256 sealed)" : " in clear, readable by anyone"}, in ${chunks} transaction${chunks === 1 ? "" : "s"} and its manifest, ${res.gas.toLocaleString("en-US")} gas paid by this wallet. The manifest: tx ${res.at.tx}, block ${res.at.block}, index ${res.at.index} (read_file takes the tx, or the block and index, which every full node keeps). sha256 ${res.sha256}. Public on chain: the ${encrypt ? "encrypted " : ""}size, the times and this wallet as the sender.`,
-      structured: { manifest: { tx: res.at.tx, block: res.at.block, index: res.at.index }, sha256: res.sha256, bytes: res.bytes, gas: res.gas },
+      text: `Stored ${fileName} on Robinhood Chain: ${res.bytes.toLocaleString("en-US")} bytes${encrypt ? ", encrypted to this wallet's key (its name, size and sha256 sealed)" : " in clear, readable by anyone"}, in ${chunks} transaction${chunks === 1 ? "" : "s"} and its manifest, ${res.gas.toLocaleString("en-US")} gas paid by this wallet. The manifest: tx ${res.at.tx}, block ${res.at.block}, index ${res.at.index} (read_file takes the tx, or the block and index, which every full node keeps). sha256 ${res.sha256}. Public on chain: the ${encrypt ? "encrypted " : ""}size, the times and this wallet as the sender.${kept ? pointerText(kept, plan) : ""}`,
+      structured: { manifest: { tx: res.at.tx, block: res.at.block, index: res.at.index }, sha256: res.sha256, bytes: res.bytes, gas: res.gas, ...(kept ? { pointer: kept } : {}) },
     };
   }));
 
@@ -189,4 +327,41 @@ export function registerStoreTools({ tool, serial, needWallet, provider, ToolErr
       structured: { name: r.meta.name, bytes: r.meta.size, sha256: r.meta.sha256, base64: b64, manifest: r.at, sender: r.sender },
     };
   });
+
+  // [ei] list_files: this wallet's own files, newest first, from its identity's pointer
+  tool("list_files", {
+    title: "List the files this wallet stored on Robinhood Chain",
+    description: "List the files this wallet stored on Robinhood Chain, newest first, from the pointer in its own agent identity (ERC-8004 metadata \"priors-store\": PRIORS_AGENT_ID when this wallet owns it, else the lowest agent id it owns), as store_file with PRIORS_STORE_POINTER=on and Go mode's Storage tab keep it. It walks each manifest's prev and reads only manifests this wallet sent; where the walk ends, it says why. Each file: its manifest's place (tx, block, index), the bytes stored and their chunks, its block's time, and its name and size when they are in clear or encrypted to this wallet's key (sealed otherwise). read_file then reads one. Read-only: it sends nothing.",
+    inputSchema: {
+      max: z.number().int().min(1).max(200).optional().describe("The most files to list, newest first (default 50, at most 200)."),
+    },
+    annotations: READ_ONLY,
+  }, async ({ max = 50 }) => {
+    if (!key) throw new ToolError("list_files lists the files this wallet stored, so it needs this wallet: set PRIORS_KEY_FILE (the path of a file holding the key, readable by your user only) or PRIORS_KEY in the MCP server's environment (never pass a key as a tool argument).");
+    const me = ethers.computeAddress(key);
+    const who = await identityPointer(me, `${UNREAD}: nothing could be listed. Try again in a minute.`), raw = who.raw;
+    const note = who.note ? `${who.note} ` : "";
+    const later = "A file stored without a pointer is read by its manifest's place (read_file).";
+    if (who.id === null) return { text: `${note}No files to list: ${who.why}, so no pointer to its files is kept anywhere. ${later}`, structured: { agent: null, pointer: null, files: [] } };
+    const agent = Number(who.id);
+    const start = S.decodePointer(raw);
+    if (!start) return { text: `${note}Agent #${agent}${who.note ? ", the lowest agent id this wallet owns," : ""} keeps no "priors-store" pointer ${raw === "0x" ? "yet" : "this reader can read"}: no file stored with PRIORS_STORE_POINTER=on or from Go mode's Storage tab is listed from it. ${later}`, structured: { agent, pointer: null, files: [] } };
+    const walked = await S.walkFiles(rpc, start, { owner: me, keyring: S.eciesKeyring(key, secp), max });
+    const end = await walkEnd(start, walked, max, me);
+    const times = new Map(), files = [];
+    for (const w of walked) {
+      if (!times.has(w.at.block)) times.set(w.at.block, await blockTime(w.at.block));
+      files.push({ manifest: w.at, name: w.meta ? w.meta.name : null, size: w.meta ? w.meta.size : null, stored: w.manifest.stored.size, chunks: w.manifest.chunks.length, encrypted: !!w.manifest.enc, time: times.get(w.at.block) });
+    }
+    const n = (x) => x.toLocaleString("en-US");
+    const lines = files.map((f, i) => `${i + 1}. ${f.name === null ? "(its name is sealed: this wallet's key does not open it)" : f.name}: ${f.size === null ? "" : `${n(f.size)} bytes, `}${n(f.stored)} bytes stored in ${f.chunks} chunk${f.chunks === 1 ? "" : "s"}${!f.encrypted ? ", in clear" : f.name === null ? ", encrypted" : ", encrypted to this wallet's key"}${f.time ? `, at ${f.time}` : ""}. Manifest: tx ${f.manifest.tx}, block ${f.manifest.block}, index ${f.manifest.index}${f.manifest.nonce ? `, operation nonce ${f.manifest.nonce}` : ""}.`);
+    const ends = end.at === "first" ? "That is every file the pointer leads to: the oldest names no earlier one."
+      : end.at === "more" ? `The list stops at max (${max}); older files follow: list_files with a larger max (at most 200) lists more.`
+        : `The walk stops at the manifest at block ${end.next.block}, index ${end.next.index} (tx ${end.next.tx}): ${end.why}. Nothing older is listed from it.`;
+    return {
+      text: `${note}Agent #${agent}'s files on Robinhood Chain${who.note ? " (the lowest agent id this wallet owns)" : ""}, from its "priors-store" pointer, newest first: ${files.length ? `${files.length}, each sent by this wallet (${me}).` : "none this wallet sent."}${lines.length ? "\n" + lines.join("\n") : ""}\n${ends} read_file takes a manifest's tx, or its block and index.`,
+      structured: { agent, pointer: start, files, end },
+    };
+  });
+  // [/ei]
 }

@@ -19,6 +19,8 @@
 import { ethers } from "ethers";
 import { readFileSync } from "node:fs";
 import { keyFromEnv } from "./key-file.mjs";
+// [rpc-list] PRIORS_RPC as a comma list (0.24.0): this command only reads, through the list
+import { rpcList, FallbackRpcProvider } from "./rpc-list.mjs";
 
 export const REGISTRY_EIP712 = Object.freeze({ name: "ERC8004IdentityRegistry", version: "1" });
 export const AGENT_WALLET_TYPES = Object.freeze({ AgentWalletSet: [
@@ -105,7 +107,11 @@ export async function runLinkWallet(argv, { env = process.env, out = (s) => proc
   if (!keyed.key) return fail("no key: set PRIORS_KEY_FILE to a file holding the agent's key (only you may read it), or PRIORS_KEY. Never pass a key on the command line.");
   if (!/^(0x)?[0-9a-fA-F]{64}$/.test(keyed.key)) return fail("PRIORS_KEY is not a 32-byte hex private key. Nothing was signed.");
   const dep = deps.deployments ?? JSON.parse(readFileSync(new URL("../deployments/4663.v2.json", import.meta.url), "utf8"));
-  const provider = deps.provider ?? new ethers.JsonRpcProvider(env.PRIORS_RPC || "https://rpc.mainnet.chain.robinhood.com", ethers.Network.from(4663), { staticNetwork: true, cacheTimeout: -1, batchMaxCount: 1 });
+  let rpcs;
+  try { rpcs = rpcList(env.PRIORS_RPC); } catch (e) { return fail(`${e.message}. Nothing was signed.`); }
+  const provider = deps.provider ?? (rpcs.length > 1
+    ? new FallbackRpcProvider(rpcs, ethers.Network.from(4663), { staticNetwork: true, cacheTimeout: -1, batchMaxCount: 1 })
+    : new ethers.JsonRpcProvider(rpcs[0], ethers.Network.from(4663), { staticNetwork: true, cacheTimeout: -1, batchMaxCount: 1 }));
   const signer = new ethers.Wallet(keyed.key);
   const secret = keyed.key.replace(/^0x/i, "").toLowerCase();
   const clean = (s) => String(s).split(secret).join("<redacted>").split(secret.toUpperCase()).join("<redacted>");
@@ -116,7 +122,8 @@ export async function runLinkWallet(argv, { env = process.env, out = (s) => proc
     const m = e instanceof LinkError ? e.message : `could not reach the chain (${e?.shortMessage || e?.message || e}); nothing was signed`;
     // a private RPC URL (it can carry a token) is cut whole and by its host, as the server cuts it from answers
     let t = clean(m);
-    if (env.PRIORS_RPC) { const parts = [env.PRIORS_RPC]; try { const u = new URL(env.PRIORS_RPC); parts.push(u.href, u.host, u.hostname); } catch (_) { /* the literal */ } for (const p of parts.filter((x) => x && x.length >= 6).sort((a, b) => b.length - a.length)) t = t.split(p).join("<rpc>"); }
+    // [rpc-list] a comma list: the whole value, then each of its URLs the same way (0.24.0)
+    if (env.PRIORS_RPC) { const parts = []; for (const r of rpcs.length > 1 ? [env.PRIORS_RPC, ...rpcs] : [env.PRIORS_RPC]) { parts.push(r); try { const u = new URL(r); parts.push(u.href, u.host, u.hostname); } catch (_) { /* the literal */ } } for (const p of parts.filter((x) => x && x.length >= 6).sort((a, b) => b.length - a.length)) t = t.split(p).join("<rpc>"); }
     return fail(t);
   } finally { if (!deps.provider) provider.destroy?.(); }
   if (o.json) { out(`${JSON.stringify(r)}\n`); return 0; }

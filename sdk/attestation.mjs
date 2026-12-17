@@ -111,6 +111,11 @@ function txIndex(events) {
  * block (lens creditReport `capacity` and `available`, as the site and the API show them), its loans' outcomes, the
  * latest on-time repayments with their transactions, and the backing behind it now. `tx` is txIndex(snap.events).
  */
+/** An agent's loans that prove it (repaid on time, late as the score counts it: sdk/score-v2.mjs repaidLate), latest
+ *  first: the order the evidence cites them in. */
+const isProof = (l, lateAfter) => l.status === "repaid" && !(int(l.closedAt) > int(l.dueAt) + lateAfter);
+const byProof = (x, y) => int(y.closedAt) - int(x.closedAt) || (x.era === y.era ? 0 : x.era === "v1" ? 1 : -1) || int(y.id) - int(x.id);
+
 export function evidenceOf(snap, a, loansOf, tx, { proofLoans = PROOF_LOANS, lateAfter = 0 } = {}) {
   const loans = loansOf.get(Number(a.id)) || [];
   let onTime = 0, onTimeBase = 0n, late = 0, defaults = 0;
@@ -118,12 +123,12 @@ export function evidenceOf(snap, a, loansOf, tx, { proofLoans = PROOF_LOANS, lat
   for (const l of loans) {
     if (l.status === "defaulted") { defaults++; continue; }
     if (l.status !== "repaid") continue;
-    if (int(l.closedAt) > int(l.dueAt) + lateAfter) { late++; continue; } // late as the score counts it (sdk/score-v2.mjs repaidLate)
+    if (!isProof(l, lateAfter)) { late++; continue; }
     onTime++;
     onTimeBase += BigInt(int(l.principal));
     proofs.push(l);
   }
-  proofs.sort((x, y) => int(y.closedAt) - int(x.closedAt) || (x.era === y.era ? 0 : x.era === "v1" ? 1 : -1) || int(y.id) - int(x.id));
+  proofs.sort(byProof);
   const last = [];
   for (const l of proofs) {
     if (last.length >= proofLoans) break;
@@ -139,7 +144,7 @@ export function evidenceOf(snap, a, loansOf, tx, { proofLoans = PROOF_LOANS, lat
   const c = a.collateral;
   if (c && !c.error && c.token) backing.collateral = { token: c.token, symbol: c.symbol ?? null, amount: units(c.amount, c.decimals), value: c.value == null ? null : usdg(c.value) };
   // the agent's owner at the snapshot's block (the registry's ownerOf, as the snapshot reads it): the attester posts a
-  // new note when it changes (docs/ATTESTATION-v2.md, "Owner")
+  // new note when it changes (transfer plan phase 0, sim-worker/attest-core.mjs)
   const owner = ethers.isAddress(String(a.owner || "")) ? lc(a.owner) : null;
   return {
     line: { limit: usdg(int(a.capacity)), available: usdg(availableOf(a)), drawn: usdg(int(a.principalOut)) },
@@ -151,8 +156,8 @@ export function evidenceOf(snap, a, loansOf, tx, { proofLoans = PROOF_LOANS, lat
   };
 }
 
-/** Evidence for every agent of the snapshot (or only `ids`): { v, block, blockTime, chainId, pool, agents: { [id]: … } }. */
-export function evidenceIndex(snap, { ids = null, proofLoans = PROOF_LOANS, lateAfter = 0 } = {}) {
+/** Each agent's loans, by agent id (only `ids`' when given). */
+function loansByAgent(snap, ids) {
   const want = ids ? new Set([...ids].map(Number)) : null;
   const loansOf = new Map();
   for (const l of snap.loans || []) {
@@ -161,7 +166,53 @@ export function evidenceIndex(snap, { ids = null, proofLoans = PROOF_LOANS, late
     if (!loansOf.has(id)) loansOf.set(id, []);
     loansOf.get(id).push(l);
   }
-  const tx = txIndex(snap.events);
+  return { want, loansOf };
+}
+
+/**
+ * The transactions evidenceIndex cites (its `tx`), asked of `lookup` rather than read from snap.events: lookup({ repaid,
+ * borrowed }), each a list of `${era}:${loanId}` keys, answers { repaid, borrowed }: Maps of the keys it found, each the
+ * last transaction of its kind in the events' order, as txIndex keeps it. For the data Worker's loans view, which holds
+ * no events (data-worker/history.mjs): one pass over its event parts a call. The keys are worked out from the loans, an
+ * agent's latest proofs and its latest v2 one's borrow, and widened (another call) for an agent whose cited loan has no
+ * recorded transaction, until every key evidenceOf reads has been asked: the evidence is the same either way.
+ */
+export async function evidenceTx(snap, { ids = null, proofLoans = PROOF_LOANS, lateAfter = 0 } = {}, lookup) {
+  const { loansOf } = loansByAgent(snap, ids);
+  const proofs = [...loansOf.values()].map((loans) => loans.filter((l) => isProof(l, lateAfter)).sort(byProof));
+  const tx = { repaid: new Map(), borrowed: new Map() }, asked = { repaid: new Set(), borrowed: new Set() };
+  for (;;) {
+    const ask = { repaid: [], borrowed: [] };
+    for (const list of proofs) {
+      // as evidenceOf walks them: the repayments until proofLoans are cited (a key not asked yet counted as one), and the
+      // borrow of the first v2 proof that has one
+      let cited = 0;
+      for (const l of list) {
+        if (cited >= proofLoans) break;
+        const k = `${l.era || "v2"}:${int(l.id)}`;
+        if (!asked.repaid.has(k)) { ask.repaid.push(k); cited++; } else if (tx.repaid.has(k)) cited++;
+      }
+      for (const l of list) {
+        if ((l.era || "v2") !== "v2") continue;
+        const k = `v2:${int(l.id)}`;
+        if (!asked.borrowed.has(k)) { ask.borrowed.push(k); break; }
+        if (tx.borrowed.has(k)) break;
+      }
+    }
+    if (!ask.repaid.length && !ask.borrowed.length) return tx;
+    for (const k of ask.repaid) asked.repaid.add(k);
+    for (const k of ask.borrowed) asked.borrowed.add(k);
+    const got = await lookup(ask);
+    for (const [k, v] of got.repaid) tx.repaid.set(k, v);
+    for (const [k, v] of got.borrowed) tx.borrowed.set(k, v);
+  }
+}
+
+/** Evidence for every agent of the snapshot (or only `ids`): { v, block, blockTime, chainId, pool, agents: { [id]: … } }.
+ *  `tx`: the transactions it cites, when the snapshot holds no events (evidenceTx); absent, txIndex(snap.events). */
+export function evidenceIndex(snap, { ids = null, proofLoans = PROOF_LOANS, lateAfter = 0, tx: given = null } = {}) {
+  const { want, loansOf } = loansByAgent(snap, ids);
+  const tx = given || txIndex(snap.events);
   const agents = {};
   for (const a of snap.agents || []) {
     if (want && !want.has(Number(a.id))) continue;

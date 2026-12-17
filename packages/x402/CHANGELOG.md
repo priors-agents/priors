@@ -1,9 +1,27 @@
 # @priors/x402 changelog
 
+## 0.11.3 (2026-12-17)
+
+No security fix.
+
+- **Every read before a payment is signed answers within a bound.** `createPayer`'s reads before anything is signed or
+  borrowed (the wallet's USDG, and again after a top-up; its USDC on Base; its PRIORS and their allowance to Permit2,
+  read together; the pool's USDG address) each answer within `readTimeoutMs` (new, `READ_TIMEOUT_MS`: 10 s, a quarter
+  of @priors/mcp's 45 s call budget at most; only a positive number changes it). A read that fails, or a node that does
+  not answer in time (one that keeps answering HTTP 429, which ethers retries for up to 5 minutes), refuses the payment
+  with the new `PayError` code `BALANCE_UNREAD`: nothing is signed, borrowed or kept on file, and the message is the
+  payer's own (what the node said is the error's `cause`). Until now such a read could hold the payment, and with it the
+  wallet's payment queue, until the node answered; @priors/mcp's call budget then ran out first and held every later
+  money call ("a transaction it sent may still land") although nothing was sent. A failed read threw the node's own
+  error. An answer within the bound is used as before. Cases in `scripts/test-x402-read-bound.mjs`.
+- npm audit reports GHSA-37g9-w4hg-h9qr (`ws`, high) through `ethers`, which pins `ws` 8.21.0: this package opens no
+  WebSocket (it reads through the signer its caller gives, or JSON-RPC over HTTP(S)), and no `ethers` release takes a
+  fixed `ws` yet.
+
 ## 0.11.2 (2026-12-17)
 
-A security fix; the advisory id is added here when the advisory is published. 0.2.4 to 0.11.1 should be upgraded. The
-0.11.1 entry below names its published advisories and reporters.
+A security fix (GHSA-8x7p-6x8m-5j8w). 0.2.4 to 0.11.1 should be upgraded. The 0.11.1 entry below names its published
+advisories and reporters.
 
 - **A FormData the multipart key cannot read is resent, never signed again** (a security fix; P-24's root cause in
   docs/SECURITY-v2.md; 0.2.7 to 0.11.1 are affected, and 0.2.4 to 0.11.1 for a caller-set Content-Type with no

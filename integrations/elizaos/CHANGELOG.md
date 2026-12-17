@@ -2,12 +2,12 @@
 
 ## 0.4.8 (2026-12-17)
 
-A security fix; the advisory id and its reporter are added here when the advisory is published. Every earlier version is
-affected and should be upgraded. It runs `@priors/mcp` 0.23.2 (it ran 0.22.4), on `@priors/x402` 0.11.2. Of that
-package's changes since, two reach this plugin: with `PRIORS_PAY_PRIORS_MAX` set in the process env, `pay_url` pays a
-seller's PRIORS offer by Permit2, within `PRIORS_PAY_PRIORS_TOTAL` while the server runs (unset, it never pays PRIORS);
-and the 24-hour Autopay reserve reads the plans again after a repayment (`PRIORS_REPAY`). The others do not: the plugin
-offers no `store_file`, `autopay_on` or token router tool, and its payments send no multipart form.
+A security fix (GHSA-jrg3-jc9x-7p4g). Every earlier version is affected and should be upgraded. It runs `@priors/mcp`
+0.23.2 (it ran 0.22.4), on `@priors/x402` 0.11.2. Of that package's changes since, two reach this plugin: with
+`PRIORS_PAY_PRIORS_MAX` set in the process env, `pay_url` pays a seller's PRIORS offer by Permit2, within
+`PRIORS_PAY_PRIORS_TOTAL` while the server runs (unset, it never pays PRIORS); and the 24-hour Autopay reserve reads the
+plans again after a repayment (`PRIORS_REPAY`). The others do not: the plugin offers no `store_file`, `autopay_on` or
+token router tool, and its payments send no multipart form.
 
 - **A question, or someone else's words passed on, was read as the operator's instruction** (a security fix; every
   version is affected; RT-14's root cause in docs/SECURITY-v2.md): 0.4.6 refused a seller's instruction between

@@ -1,11 +1,57 @@
 # @priors/mcp changelog
 
+## 0.24.0 (2026-12-17)
+
+No security fix. Two new tools, each behind a switch and off by default, and new settings: with `PRIORS_STORE` off and
+`PRIORS_PQ` unset, `tools/list` and the instructions are unchanged, and `pq_bind`'s new dependency is never loaded.
+`PRIORS_RPC` also takes a list (below); one URL works exactly as before. It pins `@priors/x402` 0.11.3 (it pinned
+0.11.2): a read before a payment that fails or does not answer within 10 s now refuses `pay_url`'s payment with nothing
+signed, where it could use up this server's 45 s call budget and hold every later money call.
+
+- **An agent finds its own files again from its key alone** (growth loop batch 32's EI). With `PRIORS_STORE=on`,
+  `list_files` lists the files this wallet stored, newest first, from the `priors-store` pointer in its own ERC-8004
+  identity (`PRIORS_AGENT_ID` when the wallet owns it, else the lowest agent id it owns): each file's manifest place,
+  the bytes stored and their chunks, its block's time, and its name where it is encrypted to the wallet's key. It
+  reads only manifests the wallet sent and says where and why the walk ends. It reads the pointers Go mode's Storage
+  tab writes, in the same format. With `PRIORS_STORE_POINTER=on` (read only with `PRIORS_STORE=on`), `store_file`
+  links each new manifest to the one before it and, once the manifest is mined, keeps its place in that identity
+  with one more transaction (`setMetadata`, at most 128 bytes, its gas held inside `PRIORS_MAX_STORE_GAS_TOTAL`); a
+  wallet that owns no identity keeps no pointer, and the answer says so. Unset, `store_file` sends and reads what
+  0.23.2's does. Cases in `scripts/test-mcp-store-pointer.mjs` and on an anvil fork in `scripts/test-store-fork.mjs`.
+- **An agent binds its wallet to a post-quantum key in one call** (growth loop batch 32's EJ). With `PRIORS_PQ=on`,
+  `pq_bind` makes an SLH-DSA-SHA2-128s key (FIPS 205), writes its secret to a file of mode 600 under `PRIORS_PQ_DIR`
+  (required) before anything is sent, signs the statement's content-address with it (ERC-8373's proof of possession,
+  in a public record beside the key), and anchors an ERC-8373 binding of this wallet's address on PqBindingAnchor from
+  the wallet itself: one transaction, about 34,000 gas paid in ETH, within the new `PRIORS_MAX_PQ_GAS_TOTAL` (100,000
+  gas by default; `0` sends nothing). It answers "Your wallet is bound to a post-quantum key since (the anchor's block
+  time). It protects nothing until a migration uses it."; once bound, a call reads the binding from the chain and sends
+  nothing. The secret is never returned, logged or sent. Not for Go mode's smart accounts; refused on Windows (no file
+  mode there). A new dependency, `@noble/post-quantum` 0.7.1, pinned exactly (MIT; its own tree is noble's
+  `@noble/hashes`, `@noble/curves` and `@noble/ciphers` 2.4.0, no install script), loaded only inside `pq_bind`.
+  `src/pq-binding.mjs` and `src/attestation.mjs` are the repository's `sdk/` files byte for byte. Cases in
+  `scripts/test-mcp-pq-bind.mjs` and on an anvil fork in `scripts/test-pq-bind-fork.mjs`.
+- **`PRIORS_RPC` takes a comma-separated list, and a read moves to the next URL when one fails.** A read (a balance, an
+  allowance, a contract's state, gas and fee reads) that the URL in use answers with HTTP 429, a 5xx, no answer within
+  5 s or a network error goes to the next URL, and reads stay off the one that failed for a minute; a JSON-RPC answer,
+  an error included, is the answer. Every transaction goes to the first URL alone, sent once (never again after a 429,
+  as since 0.12.0) and never to another URL, and its receipt, its lookup by hash, the wallet's nonce, the chain's height
+  and its logs are read from that URL alone: a node that has not seen a transaction answers "none" (no receipt, no log,
+  an older height), which would read as never sent or dropped. Unset, the list is Robinhood Chain's public RPC and then
+  publicnode's endpoint (`https://rpc.mainnet.chain.robinhood.com,https://robinhood-rpc.publicnode.com`): every
+  transaction and its lookups go to Robinhood Chain's public RPC, as before, and publicnode answers the reads that move.
+  One URL works exactly as before. An entry that is not an http(s) URL stops the start, without echoing the value; each
+  URL of a list is redacted from answers. `priors-mcp link-wallet` reads through the same list. Cases in
+  `scripts/test-mcp-rpc-fallback.mjs`.
+- npm audit reports GHSA-37g9-w4hg-h9qr (`ws`, high) through `ethers`, which pins `ws` 8.21.0: this package opens no
+  WebSocket (every node it reads or sends to is JSON-RPC over HTTP(S), and `PRIORS_RPC` takes only http(s) URLs), and
+  no `ethers` release takes a fixed `ws` yet.
+
 ## 0.23.2 (2026-12-17)
 
-No change of its own. It pins `@priors/x402` 0.11.2 (it pinned 0.11.1): a security fix in that package's multipart
-purchase key; this package's `pay_url` and `pay_gateway` send JSON or text and were not reached (a `pay_url` text body
-written like a multipart form is now keyed without its boundary, the one difference). 0.23.1 need not be upgraded for
-it.
+No change of its own. It pins `@priors/x402` 0.11.2 (it pinned 0.11.1): the fix for GHSA-8x7p-6x8m-5j8w in that
+package's multipart purchase key; this package's `pay_url` and `pay_gateway` send JSON or text and were not reached (a
+`pay_url` text body written like a multipart form is now keyed without its boundary, the one difference). 0.23.1 need
+not be upgraded for it.
 
 - The 0.23.1 entry below names its published advisories and reporters.
 

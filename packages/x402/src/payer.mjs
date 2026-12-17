@@ -56,6 +56,29 @@ const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const DEFAULT_TIMEOUT_MS = 60_000;
 /** Merchant bodies are read at most this far: a merchant that streams gigabytes cannot exhaust the payer's memory. */
 export const MAX_BODY_BYTES = 256 * 1024;
+/** How long a payer waits for each read it makes before anything is signed or borrowed (the wallet's USDG, its float on
+ *  Base, its PRIORS and their allowance to Permit2, the pool's USDG) unless `readTimeoutMs` says otherwise: a quarter of
+ *  @priors/mcp's 45 s call budget at most, so a node that never answers (or throttles every retry) ends the payment
+ *  with nothing signed (BALANCE_UNREAD) before a caller's own deadline runs out on it. */
+export const READ_TIMEOUT_MS = 10_000;
+
+const NO_ANSWER = Symbol("no answer");
+/**
+ * `read()`, a read the payer makes before anything is signed or borrowed, answered within `ms`, its answer returned as it
+ * came. One that fails or does not answer in time refuses the payment: PayError BALANCE_UNREAD, in the payer's own words
+ * (what the node said is the error's `cause`, never its message: callers show the message to a model).
+ */
+async function readBefore(what, read, ms) {
+  let timer;
+  try {
+    return await Promise.race([read(), new Promise((_, no) => { timer = setTimeout(() => no(NO_ANSWER), ms); timer.unref?.(); })]);
+  } catch (e) {
+    const why = e === NO_ANSWER ? `no answer within ${Math.round(ms / 100) / 10} s` : "the read failed";
+    throw new PayError("BALANCE_UNREAD", `pay: ${what} could not be read (${why}); nothing was signed or borrowed. Try again in a moment.`, e === NO_ANSWER ? {} : { cause: e });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * A response body as text, at most `max` bytes (UTF-8); the rest is cancelled, not read. `cut` says it was.
@@ -810,7 +833,7 @@ function deepFreeze(o) {
  * @returns {import("../index.d.ts").Payer}
  */
 export function createPayer(opts = {}) {
-  const { signer, agentId, pool, termSeconds, fitTerm, beforeBorrow, beforePay, maxFee, asset, fetchImpl = globalThis.fetch, pendingRetries = 6, sleep = defaultSleep, maxSleepMs = 30_000, timeoutMs = DEFAULT_TIMEOUT_MS, signal, maxValiditySeconds = MAX_VALIDITY_SECONDS, topUp, onSigned, reserve, v5, v5Root, baseProvider, baseReserve } = opts;
+  const { signer, agentId, pool, termSeconds, fitTerm, beforeBorrow, beforePay, maxFee, asset, fetchImpl = globalThis.fetch, pendingRetries = 6, sleep = defaultSleep, maxSleepMs = 30_000, timeoutMs = DEFAULT_TIMEOUT_MS, signal, maxValiditySeconds = MAX_VALIDITY_SECONDS, topUp, onSigned, reserve, v5, v5Root, baseProvider, baseReserve, readTimeoutMs } = opts;
   if (!signer || typeof signer.getAddress !== "function" || typeof signer.signTypedData !== "function") {
     throw new PayError("NO_SIGNER", "createPayer: `signer` must be an ethers v6 Signer (a Wallet connected to a Robinhood Chain provider)");
   }
@@ -839,6 +862,9 @@ export function createPayer(opts = {}) {
   const http = new x402HTTPClient(new x402Client());
 
   const fx = timedFetch(fetchImpl, { timeoutMs, signal });
+  // Each read before anything is signed or borrowed answers within this, or the payment is refused (BALANCE_UNREAD). Only
+  // a positive number of milliseconds changes it (at most setTimeout's own limit): never unbounded.
+  const readMs = Number(readTimeoutMs) > 0 ? Math.min(Number(readTimeoutMs), 2_147_483_647) : READ_TIMEOUT_MS;
   const resendOpts = { fetchImpl, retries: pendingRetries, sleep, maxSleepMs, timeoutMs, signal };
   // Signed authorizations not known to be settled, per purchase: until validBefore (plus clock skew) the merchant can
   // still cash one, so a later pay() for the same purchase resends it instead of signing a second.
@@ -912,7 +938,7 @@ export function createPayer(opts = {}) {
     stopIfAborted();
 
     const poolC = pool ? poolContract(pool, signer) : null;
-    const usdgAddr = asset || (poolC ? await poolC.usdg() : robinhood.usdg);
+    const usdgAddr = asset || (poolC ? await readBefore("the pool's USDG address", () => poolC.usdg(), readMs) : robinhood.usdg);
     let body;
     try { const t = (await readCapped(first)).text; body = t ? JSON.parse(t) : undefined; } catch (_) { body = undefined; }
     let paymentRequired;
@@ -935,7 +961,7 @@ export function createPayer(opts = {}) {
         if (!signer.provider) throw new PayError("NO_PROVIDER", "pay: the signer must be connected to a Robinhood Chain provider (to read its PRIORS and its allowance to Permit2)");
         const who = await signer.getAddress();
         const t = new ethers.Contract(robinhood.priors, PRIORS_READS, signer.provider);
-        const [allowance, held] = await Promise.all([t.allowance(who, robinhood.permit2), t.balanceOf(who)]);
+        const [allowance, held] = await readBefore("the wallet's PRIORS and their allowance to Permit2", () => Promise.all([t.allowance(who, robinhood.permit2), t.balanceOf(who)]), readMs);
         if (allowance < BigInt(pr.amount)) preferSkipped = "PERMIT2_ALLOWANCE";
         else if (held < BigInt(pr.amount)) preferSkipped = "PRIORS_BALANCE";
         else return payInPriors({ base, key, pr, paymentRequired, me: who, stopIfAborted });
@@ -1006,7 +1032,7 @@ export function createPayer(opts = {}) {
       // that lands in between shows in the balance (and the payment is refused), never in neither (it would be signed
       // against USDC already gone). A reserve that cannot be read throws here: nothing is signed.
       const held = typeof baseReserve === "function" ? BigInt((await baseReserve()) || 0n) : 0n;
-      const float = await new ethers.Contract(n.asset, ERC20_ABI, baseProvider).balanceOf(me);
+      const float = await readBefore(`the wallet's ${n.symbol} on ${n.name}`, () => new ethers.Contract(n.asset, ERC20_ABI, baseProvider).balanceOf(me), readMs);
       if (float < price + held) {
         const free = float > held ? float - held : 0n;
         throw new PayError("BASE_FLOAT_SHORT", `pay: the wallet holds ${formatUsdg(float)} ${n.symbol} on ${n.name}${held > 0n ? `, ${formatUsdg(held)} of it kept back (${formatUsdg(free)} free)` : ""}, less than the price ${formatUsdg(price)} ${n.symbol}; nothing was signed`, { price, balance: float, reserve: held, network: n.network, asset: n.asset });
@@ -1014,7 +1040,7 @@ export function createPayer(opts = {}) {
     } else {
       if (!signer.provider) throw new PayError("NO_PROVIDER", "pay: the signer must be connected to a Robinhood Chain provider (to read its USDG balance)");
       const usdgC = new ethers.Contract(usdgAddr, ERC20_ABI, signer);
-      let balance = await usdgC.balanceOf(me);
+      let balance = await readBefore("the wallet's USDG", () => usdgC.balanceOf(me), readMs);
       // What the wallet keeps back (`reserve()`: e.g. what Autopay loans will pull in the next 24 h): a payment that would
       // cut into it is refused before anything is signed or borrowed, after the caller's own top-up had its chance.
       let kept = 0n;
@@ -1028,7 +1054,7 @@ export function createPayer(opts = {}) {
         try { savings = await topUp(price + kept); } catch (e) { savings = { withdrawn: 0n, error: e }; }
         // A withdrawal that was sent and may still land: never borrow for money that is on its way.
         if (savings?.error?.pending || savings?.error?.code === "UNCONFIRMED") throw Object.assign(new PayError("SAVINGS_PENDING", "pay: a savings withdrawal was sent and has not confirmed yet; nothing was borrowed or signed. Try again once it has landed."), { savings });
-        try { balance = await usdgC.balanceOf(me); } catch (e) { if (e && typeof e === "object") e.savings = savings; throw e; }
+        try { balance = await readBefore("the wallet's USDG", () => usdgC.balanceOf(me), readMs); } catch (e) { if (e && typeof e === "object") e.savings = savings; throw e; }
       }
 
       if (keptShort() || (kept > 0n && balance < price)) throw Object.assign(new PayError("RESERVE", `pay: this payment would cut into the ${formatUsdg(kept)} USDG kept for Autopay loans due in the next 24 h; nothing was signed or borrowed`, { price, reserve: kept }), savings ? { savings } : {});

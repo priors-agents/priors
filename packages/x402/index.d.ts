@@ -158,6 +158,11 @@ export interface CreatePayerOptions {
   fetchImpl?: typeof fetch;
   /** Per-request timeout in ms (default 60 000; 0 = none). A payer's payments run one at a time. */
   timeoutMs?: number;
+  /** How long each read before anything is signed or borrowed may take, in ms (default READ_TIMEOUT_MS, 10 000; only a
+   *  positive number changes it, never unbounded): the wallet's USDG (again after a top-up), its USDC on Base, its PRIORS
+   *  and their allowance to Permit2, the pool's USDG. A read that fails or does not answer in time refuses the payment
+   *  with PayError BALANCE_UNREAD: nothing is signed, borrowed or kept on file (0.11.3). */
+  readTimeoutMs?: number;
   /** Aborts the whole call; once the payment is out an abort is reported as pending, never thrown. */
   signal?: AbortSignal;
   /** Resends of the SAME payment while the merchant answers pending (default 6). */
@@ -360,6 +365,9 @@ export declare function resend(input: RequestInfo | URL, paymentHeaders: Record<
 export declare const DEFAULT_TIMEOUT_MS: number;
 /** Merchant bodies are read at most this far: 256 KB. */
 export declare const MAX_BODY_BYTES: number;
+/** How long a payer waits for each read before anything is signed or borrowed unless `readTimeoutMs` says otherwise:
+ *  10 000 ms (0.11.3). */
+export declare const READ_TIMEOUT_MS: number;
 /** Seconds an unsettled payment is kept past its validBefore, for a chain clock behind the payer's: 60. */
 export declare const SKEW_SECONDS: number;
 /** A purchase's identity: "METHOD url" (the URL as the merchant reads it: no fragment, query fields in name order, one
@@ -403,7 +411,7 @@ export declare function approvePermit2(opts: { signer: any; amount: PriorsAmount
 export declare function signPaymentV1(signer: any, req: Record<string, any>, opts?: { now?: number; chainId?: number; maxValiditySeconds?: number }): Promise<string>;
 
 export declare class PayError extends Error {
-  /** PRICE_ABOVE_MAX_PRICE, PRICE_ABOVE_MAX_BORROW, MIN_LOAN_ABOVE_MAX_BORROW, ABOVE_MAX_LOAN, TERM_OUT_OF_RANGE, FEE_TOO_HIGH, NO_POOL, NO_SIGNER, NO_PROVIDER, BAD_402, NO_USDG_REQUIREMENT, BORROW_WOULD_REVERT, BORROW_UNCONFIRMED, BAD_NETWORK, BASE_FLOAT_SHORT, ...; "@priors/x402/bridge" adds its own (bridge.d.ts BridgeErrorCode). */
+  /** PRICE_ABOVE_MAX_PRICE, PRICE_ABOVE_MAX_BORROW, MIN_LOAN_ABOVE_MAX_BORROW, ABOVE_MAX_LOAN, TERM_OUT_OF_RANGE, FEE_TOO_HIGH, NO_POOL, NO_SIGNER, NO_PROVIDER, BAD_402, NO_USDG_REQUIREMENT, BORROW_WOULD_REVERT, BORROW_UNCONFIRMED, BAD_NETWORK, BASE_FLOAT_SHORT, BALANCE_UNREAD (a read before anything is signed failed or did not answer within `readTimeoutMs`: nothing was signed or borrowed; what the node said is `cause`), ...; "@priors/x402/bridge" adds its own (bridge.d.ts BridgeErrorCode). */
   code: string;
   /** Set on BORROW_UNCONFIRMED (the amount sent to borrow: it may have opened a loan), and on any error thrown after a loan. */
   borrowed?: bigint;
