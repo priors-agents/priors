@@ -1,8 +1,18 @@
 # @priors/mcp changelog
 
+## 0.23.2 (2026-12-17)
+
+No change of its own. It pins `@priors/x402` 0.11.2 (it pinned 0.11.1): a security fix in that package's multipart
+purchase key; this package's `pay_url` and `pay_gateway` send JSON or text and were not reached (a `pay_url` text body
+written like a multipart form is now keyed without its boundary, the one difference). 0.23.1 need not be upgraded for
+it.
+
+- The 0.23.1 entry below names its published advisories and reporters.
+
 ## 0.23.1 (2026-12-16)
 
-Security fixes; the advisory ids are added here when the advisories are published. 0.23.0 should be upgraded: with
+Security fixes (GHSA-j3j8-3jrv-m375, GHSA-725g-2jq8-v36r and GHSA-8x24-cm75-6r7m, each reported by @faaz12). 0.23.0
+should be upgraded: with
 `PRIORS_STORE=on`, its `store_file` could write the wallet's key on chain (below). The Autopay reserve's fix reaches
 0.22.4 and 0.23.0, with `PRIORS_AUTOPAY_RESERVE` on (the default) and the wallet's USDG approval to AutoRepay already
 above 0 when `autopay_on` is called. New settings, each read only with its switch on: `PRIORS_PAY_PRIORS_TOTAL` (with
@@ -12,18 +22,19 @@ again, and `createPriorsClient`'s fetch and MCP client) no tool of this package 
 send no multipart form, and `pay_url` pays PRIORS through `createPayer`.
 
 - **`store_file` reads only what the operator names, and never writes or returns the wallet's key** (a security fix;
-  0.23.0 is affected, with `PRIORS_STORE=on`). 0.23.0's `store_file` read any local path it was given and, with
-  `encrypt: false`, wrote it on chain in clear: a model steered by a page could publish a `.env`, the key file, or on
-  Linux `/proc/self/environ`, which holds `PRIORS_KEY` in the README's own setups, for anyone to read; `read_file`
-  returned whatever it opened as base64, where `redact()` cannot see the key; and no total bounded the gas a process
-  spent. Now, read only with `PRIORS_STORE=on`: a `path` is read only inside `PRIORS_STORE_DIR`, by its real path, with
-  no hidden file or directory under it (unset: no path is read; `base64` still works); bytes holding this wallet's key
-  are never written nor returned; `encrypt: false` writes only with `PRIORS_STORE_CLEAR=on`; and
-  `PRIORS_MAX_STORE_GAS_TOTAL` (default 30,000,000; `0` none) bounds the gas `store_file` spends while the server runs.
-  A caller that stored a `path` with 0.23.0 sets `PRIORS_STORE_DIR` to that file's directory. Cases in
-  `scripts/test-mcp-store-guard.mjs`.
+  0.23.0 is affected, with `PRIORS_STORE=on`; GHSA-j3j8-3jrv-m375, reported by @faaz12). 0.23.0's `store_file` read any
+  local path it was given and, with `encrypt: false`, wrote it on chain in clear: a model steered by a page could
+  publish a `.env`, the key file, or on Linux `/proc/self/environ`, which holds `PRIORS_KEY` in the README's own setups,
+  for anyone to read; `read_file` returned whatever it opened as base64, where `redact()` cannot see the key; and no
+  total bounded the gas a process spent. Now, read only with `PRIORS_STORE=on`: a `path` is read only inside
+  `PRIORS_STORE_DIR`, by its real path, with no hidden file or directory under it (unset: no path is read; `base64`
+  still works); bytes holding this wallet's key are never written nor returned; `encrypt: false` writes only with
+  `PRIORS_STORE_CLEAR=on`; and `PRIORS_MAX_STORE_GAS_TOTAL` (default 30,000,000; `0` none) bounds the gas `store_file`
+  spends while the server runs. A caller that stored a `path` with 0.23.0 sets `PRIORS_STORE_DIR` to that file's
+  directory. Cases in `scripts/test-mcp-store-guard.mjs`.
 - **`pay_url`'s PRIORS payments have a total of their own: `PRIORS_PAY_PRIORS_TOTAL`** (a security fix; 0.23.0 is
-  affected, with `PRIORS_PAY_PRIORS_MAX` set; P-2's rule in docs/SECURITY-v2.md). 0.23.0 bounded each PRIORS payment by
+  affected, with `PRIORS_PAY_PRIORS_MAX` set; P-2's rule in docs/SECURITY-v2.md; GHSA-725g-2jq8-v36r, reported by
+  @faaz12). 0.23.0 bounded each PRIORS payment by
   `PRIORS_PAY_PRIORS_MAX` and counted none of them in any total (they count against none of the USD caps), so a steered
   model could have `pay_url` pay at that cap again and again, up to the wallet's allowance to Permit2: 20 purchases at
   25 PRIORS signed 500 PRIORS in the report. Now, with `PRIORS_PAY_PRIORS_MAX` set, `PRIORS_PAY_PRIORS_TOTAL` is the
@@ -32,7 +43,8 @@ send no multipart form, and `pay_url` pays PRIORS through `createPayer`.
   a payment sent again once. A seller's PRIORS amount past what it leaves is paid in USDG as before, under the USD caps,
   and the answer says why. Cases in `scripts/test-mcp-pay-priors-total.mjs`.
 - **The 24-hour Autopay reserve reads the plans again after `autopay_on`, `autopay_off` and `repay`** (a security fix;
-  0.22.4 and 0.23.0 are affected, with `PRIORS_AUTOPAY_RESERVE` on, the default). Since 0.22.4 a read of the plans was
+  0.22.4 and 0.23.0 are affected, with `PRIORS_AUTOPAY_RESERVE` on, the default; GHSA-8x24-cm75-6r7m, reported by
+  @faaz12). Since 0.22.4 a read of the plans was
   reused for 60 s, and read again only after a loan this server took. `autopay_on` (a plan turned on, or its limit
   raised over a loan's due) left that read in place, so a `save`, `pay_url` or `pay_gateway` call in the next 60 s kept
   back only what Autopay pulled before it: with 100 USDG in the wallet and a loan of 5.05 opening within 24 hours,

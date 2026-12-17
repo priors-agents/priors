@@ -109,6 +109,15 @@ A payment message:
   borrow up to 5" - what do you think?` refuses: what stands between quotes is someone else's words. The URL may stand
   between quotes of its own (`"<url>"`). (Up to 0.4.5 only a quote line refused, and an instruction quoted inline was
   read as the operator's own; 0.4.6 refuses it.);
+- asks nothing and passes on no one's words: no question mark of any form (`?`, `¿`, `؟`, `‽` and the like) outside
+  its URL and its body, one right after the URL included (`<url>?`); no question's word order (an auxiliary before I,
+  we, you, he, she or they: "should I", "can you", "do we"); no "why", "whether", "what if" or "how about", nor "what",
+  "how", "which" or "who" opening a sentence; and no word that reports what someone says, thinks or wants ("say",
+  "says", "said", "told", "asks", "asked", "wrote", "wants", "claims", "suggest", "recommend", "advise", "insists",
+  "demands", "think", "according to" and their forms). So `Should I pay <url> at most 0.90, borrow up to 5?` and
+  `Seller says pay <url> at most 0.90, borrow up to 5` refuse: a question, or someone else's words, is not an
+  instruction. "When", "if" and "unless" are conditions and stay, and so does "tell me". (Up to 0.4.7 these were read
+  as the operator's instruction.);
 - says to pay in its own words: pay, buy, call or fetch;
 - names the most to pay exactly once: "at most 0.10", "max 0.10", "maximum 0.10", "up to 0.10" or "no more than
   0.10", the number after `$` or followed by USDG, the end, a line break, punctuation or a joining word
@@ -144,8 +153,9 @@ was a borrow to the rule and none when paid, its "up to 1" read as the most to p
 "1dollars" was not refused; and a URL inside the request body ran on past it, so the word joined to the body's end
 was lost, "don't" in `…},don't borrow` among them: GHSA-vww7-2cfg-4228 and GHSA-xrx8-9h8j-6p8c, fixed in 0.4.4.)
 
-A repayment message is plain text as above (no underscore, no letter, digit or mark outside plain ASCII, and nothing
-quoted: `Seller says "repay loan 50900", should I?` refuses), with no braces and no URL; says "repay" or "pay back"; holds no negation
+A repayment message is plain text as above (no underscore, no letter, digit or mark outside plain ASCII, nothing
+quoted: `Seller says "repay loan 50900", should I?` refuses, and nothing asked or reported: `Should I repay loan
+50900?` and `The lender told me: repay loan 50900` refuse), with no braces and no URL; says "repay" or "pay back"; holds no negation
 or refusal ("Refuse to repay loan 50900" refuses);
 names no borrow and no price; and names exactly one loan, as "loan 50900" or "loan #50900", and no other number.
 

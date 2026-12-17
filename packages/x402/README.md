@@ -279,7 +279,8 @@ default), `asset` (a USDG address for a fork or test token; default the pool's `
   not call `pay()` again for the same purchase. A payer also remembers its unsettled payments: a later `pay()` for the
   same purchase (the method; the URL as the merchant reads it: without its fragment, query fields in name order, `+`
   and `%20` alike, escapes in one case; and the body: a JSON body by its value, so key order, whitespace and how a
-  number is written do not count, and a urlencoded or multipart form by its fields; `purchaseKey(request)` gives it)
+  number is written do not count, a urlencoded or multipart form by its fields, and a multipart body that does not read
+  as one by its bytes without its boundary; `purchaseKey(request)` gives it)
   resends that one (`resent: true`) until it expires, plus `SKEW_SECONDS` (60 s, exported) for a chain clock behind
   this machine's. That memory is per payer and per process: pass `onSigned(s)` to `createPayer` to record each payment
   before it leaves (`s.paymentHeaders`, `s.validBefore`, `s.price`, `s.purchase`), so a new process can resend it
@@ -662,8 +663,8 @@ Which route to use when, and Dexter as a merchant's facilitator: `docs/X402-ROUT
 ## PRIORS by Permit2 (`priorsOffer`, `prefer: "PRIORS"`)
 
 Since 0.11.0, and off unless you ask for it. **It needs the facilitator's `PRIORS_PERMIT2`
-switch, which is not on in production yet:** until then the Priors facilitator refuses a PRIORS payment
-(`invalid_exact_evm_asset_mismatch`), so a merchant on it should not add the PRIORS offer yet.
+switch:** on for the Priors facilitator since 2026-12-16 (before, it refused a PRIORS payment with
+`invalid_exact_evm_asset_mismatch`).
 
 PRIORS (`robinhood.priors`, 18 decimals) has neither EIP-3009 nor EIP-2612, so x402 `exact` pays it by Permit2
 (`assetTransferMethod: "permit2"`). The wallet approves the canonical Permit2 (`robinhood.permit2`) once, then signs a
@@ -717,7 +718,7 @@ const { response, paid, asset, preferSkipped } = await payer.pay("https://api.ex
   is sent without `confirm` (`BAD_CONFIRM`), on any other answer (`NOT_CONFIRMED`), or for an amount of 0
   (`BAD_AMOUNT`); a transaction that fails is `APPROVE_FAILED`. The allowance bounds every PRIORS payment together, and
   Permit2 moves nothing that was not signed. Priors' gas gate sponsors a Go mode account's one approval where its own
-  `PRIORS_PERMIT2` switch is on (not in production yet).
+  `PRIORS_PERMIT2` switch is on (in production since 2026-12-16).
 - **Also exported**: `createPriorsClient({ signer, maxPriors })` (an `x402Client` that pays PRIORS by Permit2 alone),
   `PriorsPermit2Scheme`, `pickPriorsRequirement`, `toAtomicPriors` (`"25 PRIORS"` or atomic units) and `formatPriors`.
   Like `createUsdgClient`'s, the client has `wrapFetch(fetch)` and `wrapMCPClient(mcpClient, options)` (0.11.1), which

@@ -258,6 +258,36 @@ function quotedOf(t, urls = []) {
   }
   return null;
 }
+// A question is not an instruction, and neither is what someone else says or wants: the operator who asks the agent
+// whether to pay, or passes on a seller's pitch, has not told it to pay (RT-14, as a quote is). 0.4.6 refused the
+// seller's words between quotation marks, but up to 0.4.7 the same words asked or reported without them were read as
+// the instruction: "Should I pay <url> at most 0.90, borrow up to 5?" paid and borrowed 5, "Seller says pay <url> ...
+// What do you think?" too, and "Should I repay loan 50900?" repaid it. A money message is refused when the operator's
+// words hold a question mark of any form (one the prose puts at the URL's end included), a question's word order (an
+// auxiliary before I, we, you, he, she or they: "should I", "can you"), a question word ("why", "whether", "what if",
+// "how about", or "what", "how", "which" or "who" opening a sentence), or a verb that reports someone's words or wishes
+// ("says", "said", "told", "asks", "wants", "suggested", "according to" and the like). "When", "if" and "unless" are
+// conditions and stay; so does an imperative "tell me".
+const QUESTION_MARK = /[?\u00BF\u037E\u055E\u061F\u1367\u1945\u203D\u2047-\u2049\u2753\u2754\u2E2E\uA60F\uFE16\uFE56\uFF1F\u{1F679}-\u{1F67B}]/u;
+const QUESTION_AT_URL_END = new RegExp(`${QUESTION_MARK.source}[.,;:!"'\\u2019\\u201D)\\]]*$`, "u");
+const QUESTION_ORDER = /\b(?:should|shall|would|could|can|will|may|might|must|do|does|did|am|is|are|was|were|have|has|had)\s+(?:i|we|you|he|she|they)\b/i;
+const QUESTION_WORD = /\b(?:why|whether|what\s+if|what\s+about|how\s+about)\b|(?:^|[.!;:\r\n])\s*(?:what|how|which|who|whom|whose)\b/i;
+const REPORTED = new RegExp("\\b(?:" + [
+  "say", "says", "said", "saying", "tells", "told", "asks", "asked", "writes", "wrote", "wants", "wanted", "claims", "claimed",
+  "suggest", "suggests", "suggested", "recommend", "recommends", "recommended", "advise", "advises", "advised",
+  "insists", "insisted", "demands", "demanded", "think", "thinks", "thought", "according\\s+to",
+].join("|") + ")\\b", "i");
+function askedOf(words, urlSpan = "") {
+  const mark = QUESTION_MARK.exec(words) || QUESTION_AT_URL_END.exec(urlSpan);
+  const ask = mark || QUESTION_ORDER.exec(words) || QUESTION_WORD.exec(words);
+  if (ask) {
+    const said = mark ? mark[0].match(QUESTION_MARK)[0] : ask[0].replace(/^[\s.!;:]+/, "");
+    return `it asks a question ("${said}"): a question is not an instruction, even with the instruction's words in it`;
+  }
+  const r = REPORTED.exec(words);
+  return r ? `it reports someone else's words ("${r[0]}"): what someone else says or wants is not an instruction` : null;
+}
+
 // The URL the rule counts is the one it pays (GHSA-rx3r-692q-572q). The rule counts a URL up to the next space and reads
 // the words without it; 0.4.0 to 0.4.2 paid urlOf's URL instead, the first "https://" in the text cut at a quote, ")"
 // or "]", so words joined to a URL with no space were neither read nor paid ("<url>,never borrow 5" borrowed 5). A URL
@@ -326,7 +356,8 @@ const firstWords = (t, at) => t.slice(at).match(CLAUSE)[0].match(/^\S+(?:[ \t]+\
  * What PRIORS_PAY_X402 pays, if the message is one plain instruction: { url, maxPrice, borrow (null when none is
  * named), body (null when none) }; otherwise { unclear: what was not clear, url? }. The message, its one JSON request
  * body taken out (bodyOf), holds no markup (MARKUP), no underscore and no letter, digit or mark outside ASCII outside
- * its URL (NOT_PLAIN), no quotation mark but an apostrophe and a URL's own quotes (quotedOf), no braces outside its URL, exactly one URL (https, and the one paid,
+ * its URL (NOT_PLAIN), no quotation mark but an apostrophe and a URL's own quotes (quotedOf), no question and no one
+ * else's words reported (askedOf), no braces outside its URL, exactly one URL (https, and the one paid,
  * with no words joined to it: paidUrlOf), a pay verb, no
  * loan or repayment, no "USD" or "dollars", no negation but "don't borrow" (and its plain spellings) or "no more than",
  * at most one mention of borrowing (an amount in USDG, or "don't borrow"), and the most to pay exactly once.
@@ -350,6 +381,8 @@ export function payInstructionOf(text) {
   if (urlOf(t) !== url) return { unclear: "where its URL ends is not clear: put a space after the URL" };
   const quoted = quotedOf(outside, urls);
   if (quoted) return { unclear: quoted, url };
+  const asked = askedOf(words, outside.slice(urls[0][0], urls[0][1]));
+  if (asked) return { unclear: asked, url };
   if (!PAY_VERB.test(words)) return { unclear: "it does not say to pay (pay, buy, call or fetch)", url };
   if (/\b(?:repay\w*|loans?|lend\w*)\b|\bpay\s+(?:it\s+)?back\b/i.test(words)) return { unclear: "it names a loan or a repayment too: one instruction per message", url };
   // USD and dollars are not plain USDG: an instruction naming them is refused, never read as USDG ("$" and a bare
@@ -392,8 +425,9 @@ export function payInstructionOf(text) {
 /**
  * What PRIORS_REPAY repays, if the message is one plain instruction: { loanId }, otherwise { unclear }. The message
  * holds no markup (MARKUP), no underscore and no letter, digit or mark outside ASCII (NOT_PLAIN), no quotation mark but
- * an apostrophe (quotedOf), no braces and no URL, says to repay ("repay", "pay back"), holds no negation, names no borrow
- * or price, and names exactly one loan ("loan 50900", "loan #50900") and no other number.
+ * an apostrophe (quotedOf), no question and no one else's words reported (askedOf), no braces and no URL, says to
+ * repay ("repay", "pay back"), holds no negation, names no borrow or price, and names exactly one loan ("loan 50900",
+ * "loan #50900") and no other number.
  */
 export function repayInstructionOf(text) {
   const t = String(text || "");
@@ -403,6 +437,8 @@ export function repayInstructionOf(text) {
   if (plain) return { unclear: plain };
   const quoted = quotedOf(t);
   if (quoted) return { unclear: quoted };
+  const asked = askedOf(t);
+  if (asked) return { unclear: asked };
   if (/[{}]/.test(t)) return { unclear: "it holds braces" };
   if (urlSpans(t).length) return { unclear: "it names a URL: a repayment names only its loan" };
   if (!/\brepay\b|\bpay\s+(?:it\s+)?back\b/i.test(t)) return { unclear: "it does not say to repay" };

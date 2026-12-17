@@ -364,7 +364,8 @@ export declare const MAX_BODY_BYTES: number;
 export declare const SKEW_SECONDS: number;
 /** A purchase's identity: "METHOD url" (the URL as the merchant reads it: no fragment, query fields in name order, one
  *  spelling of each escape), plus " body:<sha256>" when there is a body (a JSON body by its value, a urlencoded or
- *  multipart form by its fields, any other body by its bytes). The key `onSigned` receives as `purchase`. */
+ *  multipart form by its fields, any other body by its bytes, a multipart body's without its boundary). The key
+ *  `onSigned` receives as `purchase`. */
 export declare function purchaseKey(req: Request): Promise<string>;
 /** A response body as text, at most `max` bytes (default MAX_BODY_BYTES); the rest is cancelled, not read. `cut` says it was. */
 export declare function readCapped(response: Response | null | undefined, max?: number): Promise<{ text: string; cut: boolean }>;

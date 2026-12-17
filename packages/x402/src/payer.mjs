@@ -611,7 +611,8 @@ function purchaseUrl(url) {
 /**
  * A purchase's identity: the method, the URL as the merchant reads it (purchaseUrl: a fragment never reaches it), and
  * the body (GHSA-xqp9), as a SHA-256: a JSON body by its value (key order and whitespace do not make a second purchase),
- * a urlencoded or multipart form by its fields, any other body by its bytes. No body: method and URL only.
+ * a urlencoded or multipart form by its fields, any other body by its bytes, a multipart body's without its boundary
+ * (multipartBoundaries). No body: method and URL only.
  * @param {Request} req
  * @returns {Promise<string>}
  */
@@ -621,13 +622,17 @@ export async function purchaseKey(req) {
   if (bytes.length === 0) return head;
   const type = req.headers.get("content-type") || "";
   const essence = type.split(";")[0].trim().toLowerCase();
-  let canon = null;
+  let canon = null, boundaries = [], latin1;
+  const asLatin1 = () => (latin1 ??= Buffer.from(bytes).toString("latin1"));
   // A form is told by its media type, before the JSON arm: a boundary or a parameter that holds "json" does not make a
   // form JSON (GHSA-79g3: such a form failed JSON.parse and was keyed by its bytes, boundary included).
   if (essence === "multipart/form-data") {
     const boundary = mediaTypeParams(type)?.get("boundary");
     const fields = boundary ? multipartFields(bytes, boundary) : null;
     if (fields !== null) canon = "form:" + fields;
+    else boundaries = multipartBoundaries(asLatin1(), boundary);
+  } else if (bytes[0] === 0x2d && bytes[1] === 0x2d && (boundaries = multipartBoundaries(asLatin1())).length > 0) {
+    // FormData's shape under a Content-Type the caller set (urlencoded, JSON, text...): by its bytes, not as that type
   } else if (essence === "application/x-www-form-urlencoded") {
     try { const p = new URLSearchParams(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); p.sort(); canon = "urlencoded:" + p.toString(); } catch (_) { /* not UTF-8: by its bytes */ }
   } else if (/json/i.test(type)) {
@@ -636,15 +641,53 @@ export async function purchaseKey(req) {
     // valid JSON is keyed by its value, never by its bytes: should that ever throw, nothing is signed
     if (text !== null) canon = "json:" + canonicalJson(text);
   }
-  const digest = ethers.sha256(canon !== null ? ethers.toUtf8Bytes(canon) : ethers.concat([ethers.toUtf8Bytes("raw:"), bytes]));
-  return `${head} body:${digest.slice(2)}`;
+  const keyed = canon !== null ? ethers.toUtf8Bytes(canon)
+    : boundaries.length > 0 ? ethers.concat([ethers.toUtf8Bytes("multipart:"), Buffer.from(boundaries.reduce((s, b) => s.split("--" + b).join(BOUNDARY_TOKEN), asLatin1()), "latin1")])
+    : ethers.concat([ethers.toUtf8Bytes("raw:"), bytes]);
+  return `${head} body:${ethers.sha256(keyed).slice(2)}`;
+}
+
+/** What every delimiter of a multipart body's boundary becomes in its key: no boundary has "<" or ">" (RFC 2046). */
+const BOUNDARY_TOKEN = "--<boundary>";
+/**
+ * The boundaries a multipart body is written with, none of which may count in its key (0.11.2): undici and Bun write
+ * a new random one every time a request is built, so a body keyed with it is a new purchase on every call, the same
+ * FormData sent again included. They are the boundary its Content-Type names, where the body holds it, and the body's
+ * own, read from its first line when the body has FormData's shape (formDataBoundary), whatever the Content-Type
+ * names: undici and Bun keep a Content-Type the caller set over a FormData (`multipart/form-data` with no boundary,
+ * another boundary, or another type) and write their own boundary in the body. Longest first, so that a boundary that
+ * starts with another is replaced whole. Only the key changes: what is not read as fields is still keyed by its bytes.
+ */
+function multipartBoundaries(s, named) {
+  const found = new Set();
+  if (named && s.includes("--" + named)) found.add(named);
+  const own = formDataBoundary(s);
+  if (own !== null) found.add(own);
+  return [...found].sort((a, b) => b.length - a.length);
+}
+/**
+ * The boundary a body is written with when it has FormData's shape, as undici and Bun write every FormData: it opens
+ * with a delimiter line (`--`, the boundary in RFC 2046's characters, at most 70, then only spaces or tabs up to a CRLF)
+ * and ends with that boundary's close delimiter (`--`, the boundary, `--`, then only spaces or tabs and at most one
+ * CRLF), or it is that close delimiter alone (an empty FormData). null otherwise: a body that only starts with "--" (a
+ * text body, a hand-built body cut short) is keyed by its bytes as written.
+ */
+function formDataBoundary(s) {
+  const m = /^--([0-9A-Za-z'()+_,\-./:=? ]{0,69}[0-9A-Za-z'()+_,\-./:=?])[ \t]*(?:\r\n|$)/.exec(s);
+  if (!m) return null;
+  if (m[0].length === s.length) return m[1].length > 2 && m[1].endsWith("--") ? m[1].slice(0, -2) : null; // the close delimiter alone
+  const b = m[1];
+  return s.slice(-(b.length + 80)).replace(/[ \t]*(?:\r\n)?$/, "").endsWith(`\r\n--${b}--`) ? b : null;
 }
 
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 /** The parameters after a header's first value (`; a=b; c="d"`), as form parsers read them: a Map by lower-case name,
  *  a quoted value unquoted, whitespace around ";" and "=" ignored (Go's and Python's parsers accept it; busboy and
  *  undici refuse such a request, so merging it costs nothing). null if a parameter does not parse, or a name repeats
- *  with another value (which one a parser takes is the parser's). */
+ *  with another value (which one a parser takes is the parser's). A backslash in a quoted value escapes the next
+ *  character, as RFC 9110 and Fetch's media-type parser read it; in a part's Content-Disposition form parsers disagree
+ *  (undici's reads no escape, busboy's only \" and \\), so a name that does not close this way (FormData writes
+ *  `doc\` as `name="doc\"`) is no form, keyed by its bytes without its boundary (from 0.11.2). */
 function headerParams(s) {
   const params = new Map();
   const re = /[ \t]*;[ \t]*(?:([^\s=;"]+)[ \t]*=[ \t]*("(?:[^"\\]|\\[\s\S])*"|[^";]*?))?[ \t]*(?=;|$)/y;
@@ -707,7 +750,7 @@ function extValue(v) {
  * first delimiter closes it (`--`, then only spaces or tabs up to a CRLF or the end, as RFC 2046 writes a close
  * delimiter), which is what undici writes for an empty FormData, with a new random boundary every time a request is
  * built (before 0.11.1: keyed by its bytes, the same call sent again signed again). Anything else that is not a
- * well-formed form returns null, and the body is then keyed by its bytes.
+ * well-formed form returns null, and the body is then keyed by its bytes, without its boundary (multipartBoundaries).
  */
 function multipartFields(bytes, boundary) {
   const s = Buffer.from(bytes).toString("latin1");
