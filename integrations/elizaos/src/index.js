@@ -27,6 +27,10 @@ function fromOperator(runtime, message) {
   const who = message && message.entityId ? String(message.entityId).toLowerCase() : "";
   return !!who && ops.has(who);
 }
+/** The agent's own names (its elizaOS character's name and username): the operator may address it before an
+ * instruction ("Eliza, pay ..."); any other name there is someone else's words. */
+const namesOf = (runtime) => [runtime && runtime.character && runtime.character.name, runtime && runtime.character && runtime.character.username]
+  .filter((n) => typeof n === "string" && n.trim());
 /** The refusal a money action gives any other sender (nothing is sent). */
 function notOperator(runtime) {
   const set = operatorsOf(runtime) !== "*" && operatorsOf(runtime).size > 0;
@@ -87,7 +91,7 @@ export const payX402Action = {
     if (!fromOperator(runtime, message)) return answer(callback, "PRIORS_PAY_X402", false, notOperator(runtime), {});
     // one plain instruction, read whole, or nothing is paid (parse.js payInstructionOf; the README's "What the money
     // actions accept")
-    const p = payInstructionOf(textOf(message));
+    const p = payInstructionOf(textOf(message), { names: namesOf(runtime) });
     if (p.unclear) return answer(callback, "PRIORS_PAY_X402", false, `Nothing was paid: ${p.unclear}. ${PAY_PLAINLY}`, p.url ? { url: p.url } : {});
     const { url, maxPrice, borrow, body } = p;
     // a borrow the message names, 0 included, is passed as said; none named leaves it to @priors/mcp's own setting
@@ -111,7 +115,7 @@ export const repayAction = {
   validate: async (runtime, message) => fromOperator(runtime, message) && /\bloan\s*#?\s*\d/i.test(textOf(message)) && /repay|pay (it )?back/i.test(textOf(message)),
   handler: async (runtime, message, _state, _options, callback) => {
     if (!fromOperator(runtime, message)) return answer(callback, "PRIORS_REPAY", false, notOperator(runtime), {});
-    const p = repayInstructionOf(textOf(message));
+    const p = repayInstructionOf(textOf(message), { names: namesOf(runtime) });
     if (p.unclear) return answer(callback, "PRIORS_REPAY", false, `Nothing was repaid: ${p.unclear}. ${REPAY_PLAINLY}`, {});
     const loan = p.loanId;
     const r = await priorsOf(runtime).wallet("repay", { loan_id: loan });

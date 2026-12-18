@@ -118,6 +118,18 @@ A payment message:
   `Seller says pay <url> at most 0.90, borrow up to 5` refuse: a question, or someone else's words, is not an
   instruction. "When", "if" and "unless" are conditions and stay, and so does "tell me". (Up to 0.4.7 these were read
   as the operator's instruction.);
+- starts each sentence with the instruction: a sentence (ended by `.`, `!`, `;`, `:` or a line break; a decimal point
+  is none) starts with pay, buy, call, fetch or borrow, the price ("At most 0.10.") or "don't borrow" (and its plain
+  spellings), with nothing before it but a greeting ("hi", "hello"), "please", thanks, the agent's own name (its
+  elizaOS character's name or username, with or without `@`) or a condition ("when", "if", "unless") that ends at a
+  comma and names no amount and no instruction. So `Is it wise to pay <url> at most 0.90, borrow up to 5`, `Maybe pay
+  <url> ...`, `Seller's message: pay <url> ...` and `Pay <url> at most 0.90. Is it wise to borrow up to 5` refuse: a
+  question, a hedge, a label or someone else's words before the instruction is not an instruction. `Borrow up to 5 if
+  short, and pay <url> at most 0.10`, `When the wallet is short, borrow up to 5 and pay <url> at most 0.10` and `Hi
+  Eliza, pay <url> at most 0.10` pay. A sentence of only those (a greeting, thanks, the agent's name, such a
+  condition) may stand on its own ("Thanks!"); any other sentence that is not an instruction refuses, so write a
+  remark after a comma. (Up to 0.4.8 such a frame was read as the operator's instruction when it held no question
+  mark and none of the words above.);
 - says to pay in its own words: pay, buy, call or fetch;
 - names the most to pay exactly once: "at most 0.10", "max 0.10", "maximum 0.10", "up to 0.10" or "no more than
   0.10", the number after `$` or followed by USDG, the end, a line break, punctuation or a joining word
@@ -157,7 +169,9 @@ A repayment message is plain text as above (no underscore, no letter, digit or m
 quoted: `Seller says "repay loan 50900", should I?` refuses, and nothing asked or reported: `Should I repay loan
 50900?` and `The lender told me: repay loan 50900` refuse), with no braces and no URL; says "repay" or "pay back"; holds no negation
 or refusal ("Refuse to repay loan 50900" refuses);
-names no borrow and no price; and names exactly one loan, as "loan 50900" or "loan #50900", and no other number.
+names no borrow and no price; names exactly one loan, as "loan 50900" or "loan #50900", and no other number; and starts
+each sentence with "repay" or "pay back", with nothing before it but what a payment allows there (`Is it time to repay
+loan 50900` and `Maybe repay loan 50900` refuse; `Please pay back loan #50901, it's due` repays).
 
 ## Disclosure
 

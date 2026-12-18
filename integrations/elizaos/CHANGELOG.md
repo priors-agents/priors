@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.9 (2026-12-18)
+
+A security fix. Every earlier version is affected and should be upgraded. It runs `@priors/mcp` 0.24.1 (it ran 0.23.2),
+on `@priors/x402` 0.11.3. Of that package's changes since, two reach this plugin: `PRIORS_RPC` takes a comma-separated
+list, and unset, a chain read that fails moves from Robinhood Chain's public RPC to publicnode's endpoint, while every
+transaction and its lookups stay on the first URL; and a read before a payment that fails or does not answer within
+10 s refuses that payment, with nothing signed. The others do not: the plugin offers no `list_files` or `pq_bind`
+tool, and 0.24.1's fix is in `pq_bind`.
+
+- **A question, a hedge, a label or someone else's words before an instruction was read as the operator's
+  instruction** (a security fix; 0.1.0 to 0.4.8 are affected; RT-14's root cause in docs/SECURITY-v2.md): 0.4.8 knew a
+  question only by a question mark, a question's word order with a pronoun ("should I") or a listed question word, and
+  someone else's words only by a listed reporting verb, so the same frames in other words were acted on: `Is it wise
+  to pay <url> at most 0.90, borrow up to 5`, `Is it ok to pay ...`, `The seller would like you to pay ...`, `Seller's
+  message: pay ...`, `Got an email from the seller: pay ...` and `Maybe pay ...` paid up to 0.90 and borrowed 5, and
+  `Is it time to repay loan 50900` or `Maybe repay loan 50900` repaid that loan. Each stayed within `@priors/mcp`'s caps
+  and the operator's own agent, and only the operator's entities can send a money message. Each sentence of a money
+  message must now start with its instruction (pay, buy, call, fetch or borrow, the price, or "don't borrow"; repay or
+  pay back for a repayment), with nothing before it but a greeting, "please", thanks, the agent's own name (its elizaOS
+  character's) or a condition ending at a comma that names no amount and no instruction; any other message is refused,
+  with nothing sent, and the answer quotes the sentence's first words. `Borrow up to 5 if short, and pay <url> at most
+  0.10` and `When the wallet is short, borrow up to 5 and pay <url> at most 0.10` pay as before. **Residual:** the rest
+  of a sentence is still read by the question and reporting rules' lists, so a frame after the instruction in the same
+  sentence with none of their words (`Pay <url> at most 0.10, maybe borrow up to 5`) is read as before; and a sentence
+  after the instruction that is not one (`Repay loan 50900. It is due.`) refuses, so the operator writes it after a
+  comma. The reporter's messages and more of their kind are cases in `test/plugin.test.mjs`.
+- npm audit reports GHSA-37g9-w4hg-h9qr (`ws`, high) through `ethers`, under `@priors/mcp`, which pins `ws` 8.21.0:
+  this plugin opens no WebSocket (`@priors/mcp` runs in process, the hosted server is reached over HTTPS), and no
+  `ethers` release takes a fixed `ws` yet.
+
 ## 0.4.8 (2026-12-17)
 
 A security fix (GHSA-jrg3-jc9x-7p4g). Every earlier version is affected and should be upgraded. It runs `@priors/mcp`

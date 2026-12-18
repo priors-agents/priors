@@ -1,5 +1,28 @@
 # @priors/mcp changelog
 
+## 0.24.1 (2026-12-18)
+
+A security fix. 0.24.0 is affected, only with `PRIORS_PQ=on`, and should be upgraded. It pins `@priors/x402` 0.11.3, as
+0.24.0 did.
+
+- **A binding record in `PRIORS_PQ_DIR` was taken for this wallet's binding without checking whose it was** (a
+  security fix; 0.24.0 is affected, the only version with `pq_bind`, and only with `PRIORS_PQ=on`). `pq_bind` read
+  `<wallet>.pq-binding.json` before it checked the directory, and answered "bound" for the anchor the record named
+  whenever that anchor was sent by the address its statement names, without checking that the address was this
+  wallet's. Anyone who could write to `PRIORS_PQ_DIR` could leave a record naming another account's own ERC-8373
+  anchor: `pq_bind` then answered `bound: true` with that account's post-quantum key and sent nothing, so the wallet
+  never anchored its own binding, in a directory it refuses when no record is there. No funds moved, and a binding
+  protects nothing until a migration uses it. `PRIORS_PQ_DIR` is now checked before any record or key in it is read
+  (one another user can write to is refused, as it already was before anything was written), and a record answers
+  bound only for an anchor this wallet sent (the Anchored log's account) of a statement naming this wallet; any other
+  record is not this wallet's binding, and `pq_bind` anchors its own. A wallet already bound on chain whose
+  `PRIORS_PQ_DIR` other users can write to is refused too, where it was answered bound: `chmod 700` the directory.
+  **Residual:** a record another user left in the directory while it was open is still read once it is closed; one
+  naming an anchor that was never mined, with a nonce ahead of this wallet's, holds `pq_bind` ("not mined yet") until
+  the operator removes it. Cases in `scripts/test-mcp-pq-bind.mjs` and `scripts/test-pq-bind-fork.mjs`.
+- npm audit still reports GHSA-37g9-w4hg-h9qr (`ws`, high) through `ethers`, which pins `ws` 8.21.0: this package opens
+  no WebSocket, as in 0.24.0, and no `ethers` release takes a fixed `ws` yet.
+
 ## 0.24.0 (2026-12-17)
 
 No security fix. Two new tools, each behind a switch and off by default, and new settings: with `PRIORS_STORE` off and

@@ -19,6 +19,8 @@
 //     be sent from the classical address it binds, and is that address's proof of possession): one transaction of about
 //     34,000 gas paid in ETH, held to PRIORS_MAX_PQ_GAS_TOTAL (P-2's rule: each tool that spends the wallet's money has a
 //     total of its own);
+//   - PRIORS_PQ_DIR: a directory only this user can write to, checked before any record or key in it is read; a record
+//     there is this wallet's binding only for an anchor this wallet sent of a statement naming this wallet;
 //   - once bound, a call reads the binding from the chain (anchorsOf over this wallet's Anchored logs) and sends nothing;
 //     a read that fails refuses, never "not bound". A key file left by an anchor that did not land is anchored on the
 //     next call: never a second key.
@@ -167,6 +169,18 @@ export function registerPqTools({ tool, serial, needWallet, provider, ToolError,
     await syncDir();
   }
   const readRecord = async (p) => { try { return JSON.parse(await readFile(p, "utf8")); } catch (_) { return null; } };
+  /** PRIORS_PQ_DIR must be a directory of this user's that only this user can write to: one another user can write to
+   *  lets that user remove or replace the key's file, or leave a record or a key there for pq_bind to read. Checked
+   *  before any record or key in it is read (up to 0.24.0 the record was read first, and a record planted there was
+   *  answered as this wallet's binding) and again once it is made; `absentOk` before it exists (nothing to read yet). */
+  async function checkDir(kept, { absentOk = false } = {}) {
+    let ds;
+    try { ds = await stat(dir); } catch (e) {
+      if (absentOk && e?.code === "ENOENT") return;
+      throw new ToolError(`PRIORS_PQ_DIR (${dir}) cannot be read (${e?.code || "error"}). ${kept}`);
+    }
+    if (!ds.isDirectory() || (ds.mode & 0o022) !== 0 || (typeof process.getuid === "function" && ds.uid !== process.getuid())) throw new ToolError(`PRIORS_PQ_DIR (${dir}) is not a directory of this user's that only this user can write to (mode ${(ds.mode & 0o777).toString(8)}): another user could remove or replace the key's file, or leave a record there for pq_bind to read. chmod 700 it, or name another. ${kept}`);
+  }
   async function receiptOf(hash, deadline) {
     while (Date.now() < deadline - 2_000) {
       const r = await rpc("eth_getTransactionReceipt", [hash]);
@@ -209,6 +223,8 @@ export function registerPqTools({ tool, serial, needWallet, provider, ToolError,
     // file and hold its ACL to key-file.mjs aclVerdict's rule before anything is sent.
     if (platform === "win32") throw new ToolError(`pq_bind writes the post-quantum key's secret to a file of mode 600, which Windows does not enforce: run the server on Linux or macOS for it. ${NOTHING}`);
     if (dir === null) throw new ToolError(`pq_bind writes the post-quantum key's secret to a file under the directory PRIORS_PQ_DIR names, and the operator has set none: ask the operator to set PRIORS_PQ_DIR (an absolute path, or one starting with ~/, that only this user can read and that no folder sync uploads). ${NOTHING}`);
+    // 0. the directory, before any record or key in it is read
+    await checkDir(NOTHING, { absentOk: true });
     const wallet = needWallet("pq_bind");
     const me = ethers.getAddress(await wallet.getAddress());
     const f = filesOf(me);
@@ -216,15 +232,21 @@ export function registerPqTools({ tool, serial, needWallet, provider, ToolError,
     const held = await boundOf(me);
     if (held) return boundAnswer(held, f);
     // 2. an anchor this directory recorded (its hash and nonce are written before it is broadcast), which the chain's logs
-    //    do not show: mined since, still waiting, or never to land
+    //    do not show: mined since, still waiting, or never to land. It is this wallet's binding only when this wallet sent
+    //    it (the Anchored log's account, the anchor's msg.sender) and its statement names this wallet: up to 0.24.0 any
+    //    anchor of the record's statement by the address it names was, so a record naming another account's own anchor
+    //    was answered as this wallet's binding, and the wallet never anchored its own
     const rec = await readRecord(f.record);
     if (rec && rec.anchor && HASH.test(String(rec.anchor.tx)) && rec.anchor.block == null) {
       const r = await rpc("eth_getTransactionReceipt", [rec.anchor.tx]);
       let landed = null;
-      try { landed = r && BigInt(r.status) === 1n ? PQ.firstAnchor(r.logs, String(rec.statementJcs)) : null; } catch (_) { landed = null; }
+      try {
+        const text = String(rec.statementJcs), ca = PQ.contentAddress(text);
+        landed = r && BigInt(r.status) === 1n ? PQ.anchorsOf(r.logs).find((a) => a.account.toLowerCase() === me.toLowerCase() && a.text === text && a.contentAddress === ca) || null : null;
+      } catch (_) { landed = null; }
       if (landed) {
         const chk = PQ.checkStatement(landed.text);
-        if (chk.ok && chk.kind === "binding") return boundAnswer({ ...landed, statement: chk.statement }, f);
+        if (chk.ok && chk.kind === "binding" && PQ.addressOf(chk.statement) === me.toLowerCase()) return boundAnswer({ ...landed, statement: chk.statement }, f);
       }
       if (!r) {
         const waiting = `the anchor pq_bind sent earlier (tx ${rec.anchor.tx}) is not mined yet: it may still land. Call pq_bind again in a minute; it reads the binding once it is mined. Nothing was sent.`;
@@ -268,9 +290,7 @@ export function registerPqTools({ tool, serial, needWallet, provider, ToolError,
       // 5. written before anything is sent: the secret (a new key), then the public record
       const madeDir = await mkdir(dir, { recursive: true, mode: 0o700 });
       if (madeDir !== undefined) await chmod(dir, 0o700);
-      // a directory another user can write to lets that user remove or replace the key's file
-      const ds = await stat(dir);
-      if (!ds.isDirectory() || (ds.mode & 0o022) !== 0 || (typeof process.getuid === "function" && ds.uid !== process.getuid())) throw new ToolError(`PRIORS_PQ_DIR (${dir}) is not a directory of this user's that only this user can write to (mode ${(ds.mode & 0o777).toString(8)}): another user could remove or replace the key's file. chmod 700 it, or name another. ${kept}`);
+      await checkDir(kept);
       if (made) await writeKey(f.key, pemOf(sk));
       const record = {
         v: 1, kind: "erc8373.binding-record", role: "agent-wallet", what: "an agent's wallet, bound by @priors/mcp pq_bind", chainId: 4663, address: me, algorithm: ALGORITHM,

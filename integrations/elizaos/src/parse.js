@@ -287,6 +287,44 @@ function askedOf(words, urlSpan = "") {
   const r = REPORTED.exec(words);
   return r ? `it reports someone else's words ("${r[0]}"): what someone else says or wants is not an instruction` : null;
 }
+// Each sentence of a money message starts with its instruction (RT-14, as a question or a quote is): what the operator
+// writes before an instruction frames it, as a question, a hedge, a label or someone else's words, and the frame is
+// not the operator's instruction. Up to 0.4.8 the rule knew a frame only by a question mark, a question's word order
+// with a pronoun, a listed question word or a listed reporting verb, so the same frames in other words were read as the
+// instruction: "Is it wise to pay <url> at most 0.90, borrow up to 5", "The seller would like you to pay ...",
+// "Seller's message: pay ...", "Got an email from the seller: pay ..." and "Maybe pay ..." paid and borrowed 5, and "Is
+// it time to repay loan 50900" repaid it. A sentence (ended by ".", "!", ";", ":" or a line break; a decimal point is
+// none) starts with what to do: for a payment pay, buy, call, fetch or borrow, its price (a cap phrase and its amount:
+// "At most 0.10.") or "don't borrow" and its plain spellings; for a repayment repay or pay back. Before it may stand
+// only a greeting, "please", thanks, the agent's own name (its elizaOS character's) or a condition ("when", "if",
+// "unless") that ends at a comma and names no amount and no instruction ("When the wallet is short, borrow up to 5 and
+// pay <url> at most 0.10"); a sentence of only those stands on its own ("Thanks!"). The
+// question and reporting rules above still read the rest of each sentence.
+const COURTESY = /^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening|day)|please|thanks|thank\s+you|ok|okay)\b[\s,!]*/i;
+const CONDITION = /^(?:when|if|unless)\b[^,]*,\s*/i;
+const INSTRUCTION_IN = /\b(?:pay|buy|call|fetch|borrow|repay)\w*|\d/i;
+const PAY_OPENS = /^(?:(?:pay|buy|call|fetch|borrow)\b|(?:at most|max(?:imum)?|up to|no more than)\s*\$?\s*\d|(?:(?:do\s+not|don['’]t|dont|never)\s+borrow|no\s+borrowing|without\s+borrowing)\b)/i;
+const REPAY_OPENS = /^(?:repay|pay\s+(?:it\s+)?back)\b/i;
+const SENTENCE_END = /[.!;:]+(?!\d)|[\r\n]+/;
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function openingOf(words, opens, verbs, names = []) {
+  const own = names.filter((n) => typeof n === "string" && n.trim()).map((n) => escapeRe(n.trim()));
+  const NAME = own.length ? new RegExp(`^@?(?:${own.join("|")})(?![\\w'\\u2019-])[\\s,!]*`, "i") : null;
+  for (const sentence of words.split(SENTENCE_END)) {
+    let s = sentence.trim();
+    for (let was = null; was !== s;) {
+      was = s;
+      s = s.replace(COURTESY, "");
+      if (NAME) s = s.replace(NAME, "");
+      const c = CONDITION.exec(s);
+      if (c && !INSTRUCTION_IN.test(c[0])) s = s.slice(c[0].length);
+    }
+    if (s && !opens.test(s)) {
+      return `a sentence does not start with the instruction ("${firstWords(sentence.trim().replace(/\s+/g, " "), 0)}"): start each sentence with what to do (${verbs}), with nothing before it but a greeting, "please", the agent's name or a condition ending at a comma; a question, a hedge, a label or someone else's words before it is not an instruction`;
+    }
+  }
+  return null;
+}
 
 // The URL the rule counts is the one it pays (GHSA-rx3r-692q-572q). The rule counts a URL up to the next space and reads
 // the words without it; 0.4.0 to 0.4.2 paid urlOf's URL instead, the first "https://" in the text cut at a quote, ")"
@@ -300,14 +338,19 @@ const CLOSES = /[.,;:!?"'\u2019\u201D]$/;
 const JOINED = /[^\x21-\x7e]|["<>\\^|]|[,;!*()[\]'](?=\p{L})/u;
 const ENDS = /['()\]]/;
 const markAt = (u, i) => u.slice(i, i + 12);
-function paidUrlOf(span) {
-  if (!/^https:\/\//i.test(span)) return { unclear: "the URL to pay must be https" };
+/** The URL a span holds: the span less the prose's own marks at its end (CLOSES, and a ")" or "]" it does not open). */
+function urlInSpan(span) {
   let u = span;
   for (let was = null; was !== u;) {
     was = u;
     while (CLOSES.test(u)) u = u.slice(0, -1);
     for (const [o, c] of [["(", ")"], ["[", "]"]]) if (u.endsWith(c) && u.split(c).length > u.split(o).length) u = u.slice(0, -1);
   }
+  return u;
+}
+function paidUrlOf(span) {
+  if (!/^https:\/\//i.test(span)) return { unclear: "the URL to pay must be https" };
+  const u = urlInSpan(span);
   const j = JOINED.exec(u.slice(8));
   if (j) return { unclear: `it holds "${markAt(u, j.index + 8)}" joined to its URL with no space: put a space after the URL, and write a quote, comma, semicolon, parenthesis or bracket inside a URL percent-encoded` };
   const e = ENDS.exec(u.slice(8));
@@ -360,9 +403,11 @@ const firstWords = (t, at) => t.slice(at).match(CLAUSE)[0].match(/^\S+(?:[ \t]+\
  * else's words reported (askedOf), no braces outside its URL, exactly one URL (https, and the one paid,
  * with no words joined to it: paidUrlOf), a pay verb, no
  * loan or repayment, no "USD" or "dollars", no negation but "don't borrow" (and its plain spellings) or "no more than",
- * at most one mention of borrowing (an amount in USDG, or "don't borrow"), and the most to pay exactly once.
+ * at most one mention of borrowing (an amount in USDG, or "don't borrow"), and the most to pay exactly once; and each
+ * of its sentences starts with the instruction, after nothing but a greeting, "please", one of `names` (the agent's
+ * own) or a condition (openingOf).
  */
-export function payInstructionOf(text) {
+export function payInstructionOf(text, { names = [] } = {}) {
   const t = String(text || "");
   const b = bodyOf(t);
   if (b && b.error) return { unclear: b.error };
@@ -419,6 +464,10 @@ export function payInstructionOf(text) {
   if (maxPriceOf(t) !== maxPrice || (mentions.length ? borrowOf(t) : null) !== borrow) {
     return { unclear: "the most to pay or the borrow does not read the same way twice: put a space between each amount and the words around it, and after the request body", url };
   }
+  // the URL taken out but the prose's own marks at its end kept, so "<url>. Maybe borrow up to 5" is two sentences
+  const [s, e] = urls[0], span = outside.slice(s, e);
+  const opening = openingOf(outside.slice(0, s) + " " + span.slice(urlInSpan(span).length) + outside.slice(e), PAY_OPENS, "pay, buy, call, fetch or borrow, or the price", names);
+  if (opening) return { unclear: opening, url };
   return { url, maxPrice, borrow, body: b ? b.body : null };
 }
 
@@ -427,9 +476,10 @@ export function payInstructionOf(text) {
  * holds no markup (MARKUP), no underscore and no letter, digit or mark outside ASCII (NOT_PLAIN), no quotation mark but
  * an apostrophe (quotedOf), no question and no one else's words reported (askedOf), no braces and no URL, says to
  * repay ("repay", "pay back"), holds no negation, names no borrow or price, and names exactly one loan ("loan 50900",
- * "loan #50900") and no other number.
+ * "loan #50900") and no other number; and each of its sentences starts with "repay" or "pay back", after nothing but a
+ * greeting, "please", one of `names` (the agent's own) or a condition (openingOf).
  */
-export function repayInstructionOf(text) {
+export function repayInstructionOf(text, { names = [] } = {}) {
   const t = String(text || "");
   const markup = markupOf(t);
   if (markup) return { unclear: `it holds ${markup}` };
@@ -448,5 +498,7 @@ export function repayInstructionOf(text) {
   const loans = [...t.matchAll(/\bloan\s*#?\s*\d{1,12}\b/gi)];
   if (loans.length !== 1) return { unclear: loans.length ? `it names ${loans.length} loans: name only the one to repay` : "it names no loan, as \"loan 50900\"" };
   if (/\d/.test(without(t, [[loans[0].index, loans[0].index + loans[0][0].length]]))) return { unclear: "it holds a number other than the loan's" };
+  const opening = openingOf(t, REPAY_OPENS, "repay, or pay back", names);
+  if (opening) return { unclear: opening };
   return { loanId: loanIdOf(t) };
 }
