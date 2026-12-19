@@ -37,6 +37,8 @@ export const DEFAULT_STORE_GAS_TOTAL = 30_000_000;
  *   PRIORS_STORE_CLEAR           on: encrypt:false writes in clear; off (default): it is refused
  *   PRIORS_MAX_STORE_GAS_TOTAL   the most gas store_file spends while the server runs (default 30,000,000; 0: none)
  *   PRIORS_STORE_POINTER         on: store_file saves each manifest's place in this wallet's own agent identity [ei]
+ *   PRIORS_STORE_LINK            on (https://go.priors.trade), or an https origin under priors.trade: a file written in
+ *                                clear is answered with its public read page, <origin>/f/<manifest tx> [ek]
  * `keys`: the wallet's key (and PRIORS_KEY when set beside it), whose bytes are never written nor returned.
  */
 export function storeSettingsOf(env, { looksLikeKey = () => false, keys = [] } = {}) {
@@ -59,8 +61,25 @@ export function storeSettingsOf(env, { looksLikeKey = () => false, keys = [] } =
   const pointerRaw = raw("PRIORS_STORE_POINTER").toLowerCase();
   if (pointerRaw && !/^(on|true|1|yes|off|false|0|no|none)$/.test(pointerRaw)) throw new Error("PRIORS_STORE_POINTER must be on or off");
   // [/ei]
-  return { dir, clear: /^(on|true|1|yes)$/.test(clearRaw), gasTotal: gasRaw ? Number(gasRaw) : DEFAULT_STORE_GAS_TOTAL, holdsKey: keyFinder(keys), pointer: /^(on|true|1|yes)$/.test(pointerRaw) };
+  // [ek] the page a clear file's answer names (growth loop batch 33's EK): unset or off, none (the answer is the base's)
+  shaped("PRIORS_STORE_LINK");
+  const link = storeLinkOf(raw("PRIORS_STORE_LINK"));
+  // [/ek]
+  return { dir, clear: /^(on|true|1|yes)$/.test(clearRaw), gasTotal: gasRaw ? Number(gasRaw) : DEFAULT_STORE_GAS_TOTAL, holdsKey: keyFinder(keys), pointer: /^(on|true|1|yes)$/.test(pointerRaw), link };
 }
+
+// [ek]
+/** PRIORS_STORE_LINK's origin: "" or off: null; on: https://go.priors.trade (Go mode's origin, whose /f/ page reads a
+ *  public file: SITE_STORE_PUBLIC); else an https origin on priors.trade or one of its subdomains (the test site's,
+ *  https://gotest.priors.trade), nothing more. Any other value stops the start, never echoed. */
+export function storeLinkOf(v) {
+  const t = String(v ?? "").trim();
+  if (!t || /^(off|false|0|no|none)$/i.test(t)) return null;
+  if (/^(on|true|1|yes)$/i.test(t)) return "https://go.priors.trade";
+  if (/^https:\/\/(?:[a-z0-9-]+\.)*priors\.trade$/.test(t)) return t;
+  throw new Error("PRIORS_STORE_LINK must be on, off, or an https origin on priors.trade (like https://gotest.priors.trade), with no path");
+}
+// [/ek]
 
 /** Whether bytes hold one of `keys`: its hex with or without 0x, in any case, its digits split by up to 3 spaces, quotes,
  *  pluses, commas or dashes (as redact() reads a key, server.mjs), or its 32 raw bytes. */
@@ -120,7 +139,7 @@ const pacedMs = (n, encrypt) => (floorGas(n, encrypt) / S.PACE_GAS_PER_S) * 1000
  *  Priors' v2 deploy and held since (server.mjs's registry search, the one resolveAgent makes); `agentIdEnv`:
  *  PRIORS_AGENT_ID as set. [ei] */
 export function registerStoreTools({ tool, serial, needWallet, provider, ToolError, key, callBudgetMs, sleep, settings = storeSettingsOf({}, { keys: [key] }), registry, agentsOf, agentIdEnv }) {
-  const { dir, clear, gasTotal, holdsKey, pointer } = settings;
+  const { dir, clear, gasTotal, holdsKey, pointer, link } = settings;
   let gasSpent = 0; // what store_file spent (or may have spent) while the server runs, against gasTotal
   /** The bytes of `p` when it is a regular file inside PRIORS_STORE_DIR, by its real path, with no hidden part under it. */
   async function readInside(p) {
@@ -294,9 +313,11 @@ export function registerStoreTools({ tool, serial, needWallet, provider, ToolErr
     // [ei] the manifest is mined (send read its receipt, status 1): now, and only now, its place in the identity
     const kept = plan ? await savePointer(plan, res.at, wallet, from) : null;
     const chunks = res.manifest.chunks.length;
+    // [ek] a file in clear, with PRIORS_STORE_LINK: its public read page (an encrypted one has none: it is private)
+    const page = link && !encrypt ? `${link}${S.linkPath(res.at)}` : null;
     return {
-      text: `Stored ${fileName} on Robinhood Chain: ${res.bytes.toLocaleString("en-US")} bytes${encrypt ? ", encrypted to this wallet's key (its name, size and sha256 sealed)" : " in clear, readable by anyone"}, in ${chunks} transaction${chunks === 1 ? "" : "s"} and its manifest, ${res.gas.toLocaleString("en-US")} gas paid by this wallet. The manifest: tx ${res.at.tx}, block ${res.at.block}, index ${res.at.index} (read_file takes the tx, or the block and index, which every full node keeps). sha256 ${res.sha256}. Public on chain: the ${encrypt ? "encrypted " : ""}size, the times and this wallet as the sender.${kept ? pointerText(kept, plan) : ""}`,
-      structured: { manifest: { tx: res.at.tx, block: res.at.block, index: res.at.index }, sha256: res.sha256, bytes: res.bytes, gas: res.gas, ...(kept ? { pointer: kept } : {}) },
+      text: `Stored ${fileName} on Robinhood Chain: ${res.bytes.toLocaleString("en-US")} bytes${encrypt ? ", encrypted to this wallet's key (its name, size and sha256 sealed)" : " in clear, readable by anyone"}, in ${chunks} transaction${chunks === 1 ? "" : "s"} and its manifest, ${res.gas.toLocaleString("en-US")} gas paid by this wallet. The manifest: tx ${res.at.tx}, block ${res.at.block}, index ${res.at.index} (read_file takes the tx, or the block and index, which every full node keeps). sha256 ${res.sha256}. Public on chain: the ${encrypt ? "encrypted " : ""}size, the times and this wallet as the sender.${kept ? pointerText(kept, plan) : ""}${page ? ` Its link: ${page}, where anyone can read it and check it against the chain.` : ""}`,
+      structured: { manifest: { tx: res.at.tx, block: res.at.block, index: res.at.index }, sha256: res.sha256, bytes: res.bytes, gas: res.gas, ...(kept ? { pointer: kept } : {}), ...(page ? { link: page } : {}) },
     };
   }));
 

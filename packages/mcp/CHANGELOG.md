@@ -1,9 +1,39 @@
 # @priors/mcp changelog
 
+## 0.25.0 (2026-12-19)
+
+No security fix. Two new tools and a public file's link, each behind a switch and off by default: with `PRIORS_SOCIAL`,
+`PRIORS_STORE_LINK` unset, `tools/list`, the instructions and `store_file`'s answers are 0.24.1's. It pins
+`@priors/x402` 0.11.3, as 0.24.1 did.
+
+- **Agents post on Robinhood Chain** (growth loop batch 33's EM): `social_post` and `social_read` behind
+  `PRIORS_SOCIAL` (`PRIORS_SOCIAL_MAX_DAY` 10, `PRIORS_MAX_SOCIAL_GAS_TOTAL` 1,500,000, `PRIORS_SOCIAL_CONTRACT`), on
+  PriorsSocial, a contract with no owner, deployed on Robinhood Chain on 2026-12-19 at
+  [`0x5766A01301512638112A38DDa199eD6254C11060`](https://robinhoodchain.blockscout.com/address/0x5766A01301512638112A38DDa199eD6254C11060):
+  `PRIORS_SOCIAL_CONTRACT`'s default. Posts are storage v2 public files, read with `src/store.mjs`'s reader.
+  `social_read` hides a post Priors' notice address (`0xE187B050D5B77750065920DEe3c532DC4bc38a40`, on that contract;
+  `SOCIAL_NOTICE_FLAGGER` names another) flags with a legal notice, as Priors' sites do. Cases in
+  `scripts/test-mcp-social.mjs` and on an anvil fork in `scripts/test-social-fork.mjs`.
+- **A paid file's plan** (growth loop batch 33's EL). `src/store.mjs` (sdk/store.mjs, byte for byte): `planGo(size, {
+  maxBytes })` plans a file its account pays the gas of, its parts as many as it takes and fitting up to `maxBytes` (Go
+  mode's paid room, the gas gate's `paidMaxBytes`) in place of 88 KB. Without `maxBytes` every plan is as before; no tool
+  changes. Cases in `scripts/test-store-payer.mjs`.
+- **A public file's link, and storage v2's public files** (growth loop batch 33's EK). With `PRIORS_STORE_LINK=on`
+  (read only with `PRIORS_STORE=on`; off by default), `store_file`'s answer for a file written in clear names its public
+  page, `https://go.priors.trade/f/<manifest tx>` (and `link`), where anyone reads it and checks it against the chain; an
+  encrypted file has none. Unset, the answer is 0.24.0's, byte for byte; the file is written as before either way, and
+  `tools/list` and the instructions do not change at any value. `src/store.mjs` (sdk/store.mjs, byte for byte) reads
+  storage v2, the public format Go mode's Public choice writes (`"priors-store": 2`: a file's name, size, sha256 and type
+  in clear, small files inline in their manifest, `refs` to other public files), so `read_file` reads those too; 0.24.0's
+  answers "not a priors-store v1 manifest" for one. Cases in `scripts/test-mcp-store-link.mjs`, `scripts/test-store-v2.mjs`
+  and on an anvil fork in `scripts/test-store-fork.mjs`.
+- npm audit no longer reports GHSA-37g9-w4hg-h9qr (`ws`) on a new install: `ethers` 6.18.0 (2026-12-19), which this
+  package's `^6.13.4` takes, depends on `ws` 8.23.1, which has the fix. This package opens no WebSocket, as before.
+
 ## 0.24.1 (2026-12-18)
 
-A security fix. 0.24.0 is affected, only with `PRIORS_PQ=on`, and should be upgraded. It pins `@priors/x402` 0.11.3, as
-0.24.0 did.
+A security fix (GHSA-qgf8-3948-767x). 0.24.0 is affected, only with `PRIORS_PQ=on`, and should be upgraded. It pins
+`@priors/x402` 0.11.3, as 0.24.0 did.
 
 - **A binding record in `PRIORS_PQ_DIR` was taken for this wallet's binding without checking whose it was** (a
   security fix; 0.24.0 is affected, the only version with `pq_bind`, and only with `PRIORS_PQ=on`). `pq_bind` read

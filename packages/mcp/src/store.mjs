@@ -21,7 +21,24 @@
 //   - the pointer: the newest manifest's place in the owner's identity metadata, key "priors-store", at most 128 bytes.
 // What stays public: the ciphertext's size and sha256, the times, the sender, the number of chunks.
 
+// [store-public]
+// Storage v2 (growth loop batch 33's EK; docs/STORAGE.md "Public files") is the public format, and only that:
+// `"priors-store": 2`, the file's `name`, `size` and `sha256` in clear, an optional `type` (a media type as the sender
+// states it), and either `inline` (the bytes themselves, base64, at most 2,000 of them: a small file, or a post, is ONE
+// operation) or v1's `stored` and `chunks`; optional `refs` (1 to 4 places of other public files: a post's media) and
+// `prev`. An encrypted file stays v1. A v1 reader (@priors/mcp 0.24.0) refuses a v2 manifest as "not a priors-store v1
+// manifest"; this one reads both. The lines between the [store-public] markers are v2's: Go mode's copy of this file
+// (dist/store-core.mjs) carries them only with SITE_STORE_PUBLIC=on (scripts/build-site.mjs), and without it is v1's, byte
+// for byte; @priors/mcp's copy, the gas gate and every test run the whole file.
+// [/store-public]
 export const STORE_VERSION = 1;
+// [store-public]
+/** Storage v2: public files only (no `enc`), with `type`, `inline` and `refs`. */
+export const STORE_VERSION_PUBLIC = 2;
+/** The most bytes a v2 manifest carries inline (decoded), and the most places its `refs` name. */
+export const INLINE_MAX_BYTES = 2000;
+export const REFS_MAX = 4;
+// [/store-public]
 export const SINK_LABEL = "priors-store/v1 sink";
 /** getAddress("0x" + keccak256("priors-store/v1 sink").slice(-40)) (scripts/test-store-core.mjs derives it). */
 export const SINK = "0x1Ca6D50fc9835c8DdD53c99Fd336aab2AD5AA962";
@@ -71,6 +88,30 @@ const subtle = () => globalThis.crypto.subtle;
 export const randomBytes = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n));
 export async function sha256Hex(u8) { return toHex(new Uint8Array(await subtle().digest("SHA-256", u8))).slice(2); }
 export function chunk(u8, size) { const out = []; for (let off = 0; off < u8.length; off += size) out.push(u8.subarray(off, off + size)); return out; }
+// [store-public]
+// base64, RFC 4648 section 4 (the standard alphabet, padded), strict: only the canonical encoding of some bytes is read,
+// so a file has one inline form
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+export function toBase64(u8) {
+  let s = "";
+  for (let i = 0; i < u8.length; i += 3) {
+    const n = (u8[i] << 16) | ((u8[i + 1] ?? 0) << 8) | (u8[i + 2] ?? 0);
+    s += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + (i + 1 < u8.length ? B64[(n >> 6) & 63] : "=") + (i + 2 < u8.length ? B64[n & 63] : "=");
+  }
+  return s;
+}
+export function fromBase64(s) {
+  if (typeof s !== "string" || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(s)) fail("not base64");
+  const pad = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0, out = new Uint8Array((s.length / 4) * 3 - pad);
+  for (let i = 0, o = 0; i < s.length; i += 4) {
+    const v = (k) => (s[i + k] === "=" ? 0 : B64.indexOf(s[i + k]));
+    const n = (v(0) << 18) | (v(1) << 12) | (v(2) << 6) | v(3);
+    for (const b of [(n >> 16) & 255, (n >> 8) & 255, n & 255]) if (o < out.length) out[o++] = b;
+  }
+  if (toBase64(out) !== s) fail("not base64"); // bits left over in its last character: not the canonical encoding
+  return out;
+}
+// [/store-public]
 /** EIP-7623's floor, which 4663 charges calldata to a codeless address: 21,000 + 10 x (zero bytes + 4 x the others). */
 export function floorGas(u8) { let z = 0; for (const b of u8) if (b === 0) z++; return 21000 + 10 * (z + 4 * (u8.length - z)); }
 
@@ -158,7 +199,55 @@ export async function openFile(body, enc, keyring) { return gcm(await keyring.un
 // ---- the manifest ----
 const HASH = /^0x[0-9a-fA-F]{64}$/, SHA = /^[0-9a-f]{64}$/, HEXQ = /^0x[0-9a-f]+$/;
 const place = (p, len) => Array.isArray(p) && (p.length === len || p.length === len + 1) && HASH.test(p[0]) && Number.isSafeInteger(p[1]) && p[1] >= 0 && Number.isSafeInteger(p[2]) && p[2] >= 0 && (p.length === len || HEXQ.test(p[len]));
+// [store-public]
+// ---- storage v2: the public manifest ----
+/** A media type as RFC 6838 restricts its names: lowercase type/subtype, no parameters. */
+const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/;
+const typeOk = (t) => typeof t === "string" && MEDIA_TYPE.test(t);
+const refsOk = (r) => Array.isArray(r) && r.length >= 1 && r.length <= REFS_MAX && r.every((p) => place(p, 3));
+function checkPublic(m) {
+  if ("enc" in m) fail("a v2 manifest is public: an encrypted file stays a v1 manifest");
+  if (typeof m.name !== "string" || !Number.isSafeInteger(m.size) || m.size < 1 || !SHA.test(m.sha256)) fail("a public manifest names its file, size and sha256");
+  if (m.type !== undefined && !typeOk(m.type)) fail("the manifest's type is not a media type (lowercase type/subtype, no parameters)");
+  if (m.inline !== undefined) {
+    if ("stored" in m || "chunks" in m) fail("an inline file has no stored bytes and no chunks: its inline is the file");
+    let n;
+    try { n = fromBase64(m.inline).length; } catch (_) { fail("the manifest's inline is not base64 (RFC 4648, padded)"); }
+    if (n < 1 || n > INLINE_MAX_BYTES) fail(`the manifest's inline holds 1 to ${INLINE_MAX_BYTES.toLocaleString("en-US")} bytes (this one ${n.toLocaleString("en-US")})`);
+  } else {
+    const st = m.stored;
+    if (!st || st.size !== m.size || st.sha256 !== m.sha256 || st.encoding !== "calldata" || !same(st.to, SINK)) fail("the manifest's stored bytes are malformed, or not the file's own (a public file is stored as it is)");
+    if (!Array.isArray(m.chunks) || !m.chunks.length || !m.chunks.every((c) => place(c, 4) && Number.isSafeInteger(c[3]) && c[3] > 0)) fail("the manifest's chunks are malformed");
+    if (m.chunks.reduce((n, c) => n + c[3], 0) !== st.size) fail("the manifest's chunks do not add up to its stored size");
+  }
+  if (m.refs !== undefined && !refsOk(m.refs)) fail(`the manifest's refs are malformed: 1 to ${REFS_MAX} places [tx, block, index(, nonce)]`);
+  if (m.prev !== undefined && !place(m.prev, 3)) fail("the manifest's prev is malformed");
+  return m;
+}
+/** A v2 manifest from { name, size, sha256, type?, inline? (the bytes, or their base64) | stored? + chunks?, refs?, prev? },
+ *  checked as a reader checks it; its keys always in this order. */
+function makePublicManifest({ name, size, sha256, type, inline, stored, chunks, refs, prev, enc }) {
+  if (enc !== undefined) fail("a v2 manifest is public: an encrypted file stays a v1 manifest");
+  return checkManifest({ "priors-store": STORE_VERSION_PUBLIC, name, size, sha256, ...(type !== undefined ? { type } : {}),
+    ...(inline !== undefined ? { inline: typeof inline === "string" ? inline : toBase64(inline) } : {}),
+    ...(stored !== undefined ? { stored: { size: stored.size, sha256: stored.sha256, encoding: "calldata", to: SINK } } : {}),
+    ...(chunks !== undefined ? { chunks } : {}), ...(refs !== undefined ? { refs } : {}), ...(prev !== undefined ? { prev } : {}) });
+}
+/** The bytes a v2 manifest carries inline, checked against its size and sha256 (a manifest read from a transaction, or
+ *  from a log: EM's posts). */
+export async function inlineBytes(m) {
+  checkManifest(m);
+  if (m["priors-store"] !== STORE_VERSION_PUBLIC || typeof m.inline !== "string") fail("this manifest carries no inline bytes");
+  const b = fromBase64(m.inline);
+  if (b.length !== m.size || (await sha256Hex(b)) !== m.sha256) fail("the inline bytes do not match the manifest's size and sha256");
+  return b;
+}
+const publicMeta = (m) => ({ name: m.name, size: m.size, sha256: m.sha256, ...(m.type !== undefined ? { type: m.type } : {}) });
+// [/store-public]
 function checkManifest(m) {
+  // [store-public]
+  if (m && typeof m === "object" && m["priors-store"] === STORE_VERSION_PUBLIC) return checkPublic(m);
+  // [/store-public]
   if (!m || typeof m !== "object" || m["priors-store"] !== STORE_VERSION) fail("not a priors-store v1 manifest");
   const st = m.stored;
   if (!st || !Number.isSafeInteger(st.size) || st.size < 1 || !SHA.test(st.sha256) || st.encoding !== "calldata" || !same(st.to, SINK)) fail("the manifest's stored bytes are malformed");
@@ -173,6 +262,9 @@ function checkManifest(m) {
   return m;
 }
 export function makeManifest({ stored, chunks, enc, prev, name, size, sha256 }) {
+  // [store-public] { version: 2, … }: a public manifest
+  if (arguments[0] && arguments[0].version === STORE_VERSION_PUBLIC) return makePublicManifest(arguments[0]);
+  // [/store-public]
   const m = { "priors-store": STORE_VERSION, ...(enc ? {} : { name, size, sha256 }), stored: { size: stored.size, sha256: stored.sha256, encoding: "calldata", to: SINK }, chunks, ...(prev ? { prev } : {}), ...(enc ? { enc } : {}) };
   if (enc && (name !== undefined || size !== undefined || sha256 !== undefined)) fail("an encrypted manifest names nothing in clear: its name, size and sha256 are sealed");
   return checkManifest(m);
@@ -185,6 +277,24 @@ export function parseManifest(u8) {
 }
 const placeOf = (at) => [at.tx.toLowerCase(), at.block, at.index, ...(at.nonce ? [at.nonce] : [])];
 
+// [store-public]
+// ---- a public file's link: /f/<manifest tx>, and /f/<tx>/<operation nonce> for an account's operation in a bundle ----
+/** The path of a file's public read page (go.priors.trade/f/…: web/file.html). */
+export const linkPath = (at) => `/f/${String(at.tx).toLowerCase()}${at.nonce ? `/0x${BigInt(at.nonce).toString(16)}` : ""}`;
+const LINK = /^\/f\/(0x[0-9a-fA-F]{64})(?:\/(0x[0-9a-fA-F]{1,64}))?$/;
+/** { tx[, nonce] } from a read page's path, or null when it names no file. */
+export function parseLinkPath(path) {
+  const x = LINK.exec(String(path ?? ""));
+  return x ? { tx: x[1].toLowerCase(), ...(x[2] ? { nonce: `0x${BigInt(x[2]).toString(16)}` } : {}) } : null;
+}
+/** A manifest's place from its transaction's hash alone (and the operation's nonce, in a bundle): { tx, block, index[,
+ *  nonce] }, read with eth_getTransactionByHash (what the app's /rpc serves). */
+export async function placeOfTx(rpc, { tx, nonce }) {
+  const t = await rpc("eth_getTransactionByHash", [tx]);
+  if (!t || t.blockNumber == null) fail(`no transaction ${tx} was found mined on this chain`);
+  return { tx: String(t.hash).toLowerCase(), block: Number(BigInt(t.blockNumber)), index: Number(BigInt(t.transactionIndex)), ...(nonce ? { nonce: `0x${BigInt(nonce).toString(16)}` } : {}) };
+}
+// [/store-public]
 // ---- the pointer: 0x01 | block (8 bytes) | index (4) | tx hash (32) [| operation nonce (32)] ----
 const be = (n, w) => { const out = new Uint8Array(w); let v = BigInt(n); for (let i = w - 1; i >= 0; i--) { out[i] = Number(v & 0xffn); v >>= 8n; } return out; };
 const num = (u8) => u8.reduce((v, b) => (v << 8n) | BigInt(b), 0n);
@@ -203,14 +313,64 @@ export function decodePointer(hex) {
 }
 
 // ---- plans ----
+// [store-public]
+/** A public (v2) file's plan: at most INLINE_MAX_BYTES is one operation (its inline manifest), more is its chunks of the
+ *  bytes themselves (no tag) and the manifest; + 1 for the pointer. */
+function planPublic(size, { pointer = false } = {}) {
+  const chunks = size <= INLINE_MAX_BYTES ? 0 : Math.ceil(size / GO_CHUNK_BYTES);
+  return { chunks, ops: chunks + 1 + (pointer ? 1 : 0), fits: size >= 1 && size <= GO_MAX_FILE_BYTES && chunks <= GO_MAX_CHUNKS, cipherBytes: size };
+}
+// [/store-public]
 /** Go mode's plan for a file of `size` bytes: its chunks, its store operations (+1 manifest, +1 pointer for an account
  *  that owns an agent), whether it fits a v1 file (1 byte to 88 KB). */
 export function planGo(size, { pointer = false } = {}) {
+  // [store-payer] { maxBytes }: a file its account pays for (growth loop batch 33's EL, docs/STORAGE.md "Who pays"): the
+  // same parts, as many as it takes, and it fits up to maxBytes (the gas gate's paidMaxBytes) in place of 88 KB
+  if (arguments[1] && arguments[1].maxBytes !== undefined) {
+    const { maxBytes, ...rest } = arguments[1];
+    return { ...planGo(size, rest), fits: Number.isSafeInteger(maxBytes) && size >= 1 && size <= maxBytes };
+  }
+  // [/store-payer]
+  // [store-public] { version: 2 }: a public file's plan
+  if (arguments[1] && arguments[1].version === STORE_VERSION_PUBLIC) return planPublic(size, arguments[1]);
+  // [/store-public]
   const cipherBytes = size + 16, chunks = Math.ceil(cipherBytes / GO_CHUNK_BYTES);
   return { chunks, ops: chunks + 1 + (pointer ? 1 : 0), fits: size >= 1 && size <= GO_MAX_FILE_BYTES && chunks <= GO_MAX_CHUNKS, cipherBytes };
 }
 export const fitsToday = (plan, left) => plan.fits && Number.isSafeInteger(left) && plan.ops <= left;
 
+// [store-public]
+/** storeFile for a public (v2) file: `version: 2` with `encrypt: false` (v2 is public only: anything else is refused
+ *  before a byte is sent); `type`, `refs` and `prev` go in its manifest. A file of at most INLINE_MAX_BYTES (unless
+ *  `inline` is false) is its manifest alone, ONE operation; a larger one is its chunks, then the manifest, as v1. The same
+ *  bounds (maxBytes, maxChunks, opsLeft) and pace as storeFile; the same answer. */
+async function storePublic({ send, bytes, name = "file", version, encrypt = true, type, refs, inline = true, chunkBytes = AGENT_CHUNK_BYTES, maxChunks = Infinity, maxBytes = chunkBytes === GO_CHUNK_BYTES ? GO_MAX_FILE_BYTES : AGENT_MAX_FILE_BYTES, opsLeft, pointer = false, prev, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), paceGasPerS = PACE_GAS_PER_S }) {
+  if (version !== STORE_VERSION_PUBLIC || encrypt !== false) fail("storage v2 is public only (version 2 with encrypt false; an encrypted file is v1): nothing was sent");
+  const plain = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (!plain.length) fail("an empty file stores nothing");
+  if (plain.length > maxBytes) fail(`a file here is at most ${maxBytes === GO_MAX_FILE_BYTES ? "88 KB" : `${maxBytes.toLocaleString("en-US")} bytes`} (this one is ${plain.length.toLocaleString("en-US")} bytes): nothing was sent`);
+  if (type !== undefined && !typeOk(type)) fail("the file's type is not a media type (lowercase type/subtype, no parameters): nothing was sent");
+  if (refs !== undefined && !refsOk(refs)) fail(`refs name 1 to ${REFS_MAX} places [tx, block, index(, nonce)]: nothing was sent`);
+  const inside = inline !== false && plain.length <= INLINE_MAX_BYTES;
+  const parts = inside ? 0 : Math.ceil(plain.length / chunkBytes), ops = parts + 1 + (pointer ? 1 : 0);
+  if (parts > maxChunks) fail(`a file here is at most ${maxChunks} chunks of ${chunkBytes.toLocaleString("en-US")} bytes: nothing was sent`);
+  if (opsLeft !== undefined && !(Number.isSafeInteger(opsLeft) && ops <= opsLeft)) fail(`this file takes ${ops} store operations and ${Number.isSafeInteger(opsLeft) ? opsLeft : 0} are left today: nothing was sent`);
+  const sha256 = await sha256Hex(plain);
+  const head = { name: String(name), size: plain.length, sha256, ...(type !== undefined ? { type } : {}), ...(refs !== undefined ? { refs } : {}), ...(prev ? { prev: placeOf(prev) } : {}) };
+  let gas = 0;
+  const put = async (u8) => {
+    const r = await send(toHex(u8));
+    gas += Number(r.gasUsed || 0);
+    if (paceGasPerS > 0) await sleep(Math.ceil((Number(r.gasUsed || floorGas(u8)) / paceGasPerS) * 1000));
+    return { tx: String(r.hash).toLowerCase(), block: Number(r.blockNumber), index: Number(r.index), ...(r.nonce ? { nonce: String(r.nonce).toLowerCase() } : {}) };
+  };
+  const chunks = [];
+  if (!inside) for (const part of chunk(plain, chunkBytes)) { const at = await put(part); chunks.push([at.tx, at.block, at.index, part.length, ...(at.nonce ? [at.nonce] : [])]); }
+  const manifest = makePublicManifest({ ...head, ...(inside ? { inline: plain } : { stored: { size: plain.length, sha256 }, chunks }) });
+  const at = await put(encodeManifest(manifest));
+  return { at, sha256, bytes: plain.length, gas, manifest };
+}
+// [/store-public]
 /**
  * Store `bytes` (named `name`): sealed with `wrap` unless `encrypt` is false, chunked at `chunkBytes`, each chunk then the
  * manifest handed to `send(dataHex)` in order, which returns { hash, blockNumber, index, gasUsed[, nonce] } once mined
@@ -220,6 +380,9 @@ export const fitsToday = (plan, left) => plan.fits && Number.isSafeInteger(left)
  * the account's previous manifest. Returns { at: { tx, block, index[, nonce] }, sha256, bytes, gas, manifest }.
  */
 export async function storeFile({ send, bytes, name = "file", encrypt = true, wrap, chunkBytes = AGENT_CHUNK_BYTES, maxChunks = Infinity, maxBytes = chunkBytes === GO_CHUNK_BYTES ? GO_MAX_FILE_BYTES : AGENT_MAX_FILE_BYTES, opsLeft, pointer = false, prev, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), paceGasPerS = PACE_GAS_PER_S }) {
+  // [store-public] { version: 2, encrypt: false }: a public file (any other version is refused there)
+  if (arguments[0] && arguments[0].version !== undefined && arguments[0].version !== STORE_VERSION) return storePublic(arguments[0]);
+  // [/store-public]
   const plain = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   if (!plain.length) fail("an empty file stores nothing");
   if (plain.length > maxBytes) fail(`a file here is at most ${maxBytes === GO_MAX_FILE_BYTES ? "88 KB" : `${maxBytes.toLocaleString("en-US")} bytes`} (this one is ${plain.length.toLocaleString("en-US")} bytes): nothing was sent`);
@@ -321,6 +484,9 @@ export async function readManifestAt(rpc, at, { owner } = {}) {
  *  against its sealed sha256 and size. { bytes, meta: { name, size, sha256 }, manifest, sender, at }. */
 export async function readFile(rpc, at, { keyring, owner } = {}) {
   const m = await readManifestAt(rpc, at, { owner });
+  // [store-public] a v2 file inside its manifest: its bytes checked against its size and sha256
+  if (m.manifest.inline !== undefined) return { bytes: await inlineBytes(m.manifest), meta: publicMeta(m.manifest), manifest: m.manifest, sender: m.sender, at: m.at };
+  // [/store-public]
   const parts = [];
   for (const [tx, block, index, len, nonce] of m.manifest.chunks) {
     const t = await txAt(rpc, { block, index, tx });
@@ -337,6 +503,9 @@ export async function readFile(rpc, at, { keyring, owner } = {}) {
     meta = await openMeta(m.manifest.enc, keyring);
     bytes = await openFile(stored, m.manifest.enc, keyring);
   } else { bytes = stored; meta = { name: m.manifest.name, size: m.manifest.size, sha256: m.manifest.sha256 }; }
+  // [store-public] a v2 file's meta: its stated type too
+  if (m.manifest["priors-store"] === STORE_VERSION_PUBLIC) meta = publicMeta(m.manifest);
+  // [/store-public]
   if (bytes.length !== meta.size || (await sha256Hex(bytes)) !== meta.sha256) fail("the file read back does not match its sha256");
   return { bytes, meta, manifest: m.manifest, sender: m.sender, at: m.at };
 }
@@ -355,6 +524,9 @@ export async function walkFiles(rpc, start, { owner, keyring, max = 50 } = {}) {
     if (owner && !same(m.sender, owner)) break;
     let meta = null;
     if (m.manifest.enc) { if (keyring) { try { meta = await openMeta(m.manifest.enc, keyring); } catch (_) { meta = null; } } } else meta = { name: m.manifest.name, size: m.manifest.size, sha256: m.manifest.sha256 };
+    // [store-public] a v2 file's meta: its stated type too
+    if (m.manifest["priors-store"] === STORE_VERSION_PUBLIC) meta = publicMeta(m.manifest);
+    // [/store-public]
     out.push({ at: m.at, manifest: m.manifest, meta });
     const p = m.manifest.prev;
     at = p ? { tx: p[0], block: p[1], index: p[2], ...(p[3] ? { nonce: p[3] } : {}) } : null;
