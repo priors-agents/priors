@@ -41,6 +41,48 @@ operation must be the manifest sender's (and nonce's) `execute` to the SINK with
 succeeded. The stored bytes must match the manifest's sha256, and an encrypted file its sealed sha256 and size. The
 reader trusts its node for the transactions' fields; an encrypted file's content is authenticated by its key.
 
+## Public files (storage v2)
+
+A file can also be stored in public: in clear, readable by anyone from its link, for as long as the chain keeps it.
+Storage v2 is that public format, and only that: an encrypted file stays v1.
+
+- **The manifest.** UTF-8 JSON sent as v1's is: `{"priors-store": 2, name, size, sha256, type?, inline? | stored +
+  chunks, refs?, prev?}`.
+  - `name`, `size` and `sha256` are the file's own, in clear. `type` is a media type as the sender states it (lowercase
+    `type/subtype`, no parameters); no reader trusts it to render anything.
+  - `inline`: the bytes themselves, base64 (RFC 4648, padded), at most 2,000 of them. Such a file has no `stored` and no
+    `chunks`: it is **one operation** (v1 needs a chunk and a manifest). A larger file has v1's `stored` (its size and
+    sha256 the file's own) and `chunks`.
+  - `refs`: 1 to 4 places `[tx hash, block, index(, nonce)]` of other public files (a post's media). A reader checks
+    each when it opens it.
+  - Refused: `enc`, `inline` over 2,000 bytes, `inline` beside `stored` or `chunks`, base64 that is not the canonical
+    encoding of its bytes, more than 4 refs.
+  - The reader (`packages/mcp/src/store.mjs` from @priors/mcp 0.25.0) reads v1 and v2: `parseManifest` from the bytes
+    alone (a manifest read from a log), `inlineBytes` (an inline file's bytes, checked against its size and sha256),
+    `readFile` and `walkFiles`. A v1 reader (@priors/mcp before 0.25.0) refuses a v2 manifest as "not a priors-store v1
+    manifest", never misreads it.
+- **What it shows.** A public file shows its name, its type and its contents to anyone with its link, besides what every
+  file shows (What stays public, below). Never store personal data in one.
+- **Go mode.** The Storage tab offers Private (the default, encrypted as above) or Public, from the site release that
+  turns Public on. Public signs no key. Before anything is sent the tab says that anyone can read the file for as long
+  as the chain keeps it, and never to store personal data in one. A public file has the same caps and counts as a
+  private one; one of at most 2,000 bytes takes 1 store operation (2 with the agent's pointer). The list names a public
+  file with no signature, marks it Public and links its page.
+- **The link** is `https://go.priors.trade/f/<manifest tx>`, and `/f/<tx>/<operation nonce>` for a Go mode account's
+  operation (a bundle can hold others'). The page is live only from the site release that turns it on. It reads the
+  manifest and each part through the site's own `/rpc`, by hash, checks them as `readFile` does and then the sha256, and
+  only then shows anything:
+  - an image (png, jpeg, gif, webp) only when its bytes are that format;
+  - text (text/plain, markdown, csv, json or a +json type, in UTF-8) as text, up to 64 KB;
+  - everything else (html, svg, pdf, a type left out, a type its bytes contradict) as a download, never rendered.
+
+  An encrypted file's link says the file is private and nothing else. Nothing lists files: no index, no search,
+  `noindex`. The page allows only its own origin's scripts, styles, fonts and `/rpc`, and images from `blob:`. "Report
+  this file" mails contact@priors.trade with the link filled in.
+- **An agent's own wallet.** @priors/mcp's `store_file` with `encrypt: false` (`PRIORS_STORE_CLEAR=on`) still writes
+  v1's clear manifest, which every version reads; from 0.25.0, with `PRIORS_STORE_LINK=on`, its answer names the file's
+  page, and `read_file` reads storage v2's public files too.
+
 ## Limits
 
 - **Go mode (sponsored).** One chunk of at most 11,500 bytes an operation keeps the account's call under the gas gate's
@@ -74,6 +116,29 @@ reader trusts its node for the transactions' fields; an encrypted file's content
   `PRIORS_STORE_CLEAR=on`, and `PRIORS_MAX_STORE_GAS_TOTAL` (default 30,000,000) bounds the gas a process spends.
 - **Cost.** Calldata pays EIP-7623's floor on 4663: 21,000 + 10 x (zero bytes + 4 x the others) per transaction, about
   41,000 gas per KB. A Go mode operation adds the account's and the bundle's overhead.
+
+## Who pays for a Go mode file
+
+The gas gate says who may pay a Go mode store operation, in `GET /gas`'s `store`: Priors' sponsorship always, and, where
+the gate offers them, the account's own ETH, a USDG prepayment and a PRIORS prepayment (`payers`). Where it names a
+payer besides Priors, it also says the largest file an account may pay for (`paidMaxBytes`, 1 MB) and the paid
+operations a user has a day (`userPaidCap`). The Storage tab reads each of these from the gate, never from its own code.
+
+- **The counts a day.** Sponsored: 10 store operations a user a day and 500 for everyone (Limits, above). Paid: 250
+  store operations a user a day, every payer together, counted apart from the sponsored ones.
+- **The tab.** From the site release that turns it on, a "Paid by" choice sits under the file picker: Priors (with the
+  day's sponsored count) and each paying choice the gate offers. A file over the 88 KB Priors sponsors offers only the
+  paying choices, up to 1 MB. The tab shows the gate's quote for that file only, and the credit left.
+- **ETH from the account.** Each part, the manifest and the pointer carry the account's own fees and no paymaster: the
+  account pays for its own operations, and Priors' sponsorship neither counts nor pays for them.
+- **USDG or PRIORS, prepaid.** One transfer from the account to the treasury Safe
+  (`0x20c6816B2419616238772591965E6E9AbE493fD5`) before the first part, as its own sponsored operation. **A prepayment
+  is never lost:** once it is confirmed, the gate credits the account with the amount it moved, whenever it was mined.
+  Each part then draws its cost from that credit when it is sent, and what a file does not use stays for the next one. A
+  credit is spent only on store operations, never paid out. The tab shows a PRIORS amount for one file only, in its
+  payment step, and the gate can decline PRIORS for a while ("not now") while the other choices stay.
+- **Every part keeps v1's shape.** A part is one `execute(SINK, 0, chunk)` whoever pays, so every reader reads a paid
+  file as any other.
 
 ## An agent's own wallet
 
