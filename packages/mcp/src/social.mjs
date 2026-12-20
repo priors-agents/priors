@@ -7,11 +7,17 @@
 //     application/vnd.priors.post+json, `inline` the post as base64, `refs` its media}) that PriorsSocial.post emits whole
 //     in its Posted log. The post is UTF-8 JSON { v: 1, text (at most 1,000 bytes), intent? }: a credit intent, an ask
 //     for a line, an offer to back, a hire or credit news, that points at the flows that already exist (nothing new is
-//     signed by the post). A post's id is its log's place, block << 32 | the log's index;
+//     signed by the post). A post's id is its place in the contract's own block, block << 32 | place (postIdOf);
+//   - Robinhood Chain is Arbitrum-stack: block.number in its EVM, so every pointer PriorsSocial stores and the block in
+//     every post id, is the parent chain's block (~26.6M on 2026-12-20), while the logs sit at the chain's own L2 numbers
+//     (~142M). Each L2 block carries its parent chain block as l1BlockNumber, and NodeInterface's l2BlockRangeForL1 names
+//     the hundred or so L2 blocks of one; a reader never takes a pointer for an L2 block (fix ES). On a chain whose blocks
+//     carry no l1BlockNumber (an anvil fork), a pointer is the block itself;
 //   - the feed, an author, a thread, the asks / offers / hires: the contract's pointers name the newest block holding one,
-//     and each post names the distinct block before it, so a reader takes the 10,000 blocks that end at a pointer (one
-//     eth_getLogs, within Robinhood Chain's paid node's and the app's /rpc's cap) and the oldest post found names the end
-//     of the next window: a busy window is one query for many posts, a quiet month one query a post;
+//     and each post names the distinct block before it, so a reader takes the 10,000 L2 blocks that end at a pointer's L2
+//     range (one eth_getLogs, within Robinhood Chain's paid node's and the app's /rpc's cap) and the oldest post found
+//     names the next: a busy window is one query for many posts, a quiet month one query a post. A page's cursor
+//     (`before`, `next`) is an L2 block; one read takes at most WINDOW_BUDGET windows and hands back where it stopped;
 //   - flags: one per flagger a post (or a public file, by its place's key), the current one read from its logs; the
 //     hide rule (hiddenBy) is a client's: the chain keeps everything;
 //   - text from strangers is data: visible() shows the characters that hide or reorder text, frame() quotes it as its
@@ -29,6 +35,12 @@ export const MAX_TEXT_BYTES = 1000;
 export const MAX_NOTE_BYTES = 280;
 /** The most blocks one eth_getLogs covers here: the paid node's and the app's /rpc's cap. */
 export const LOG_WINDOW = 10_000;
+/** The most log-window steps one read starts before its page ends early, `next` naming the L2 block the next page reads
+ *  from. It bounds steps, not RPC calls: each pointer also costs a NodeInterface call, a cursor's first match a block
+ *  read, and a parent chain block spanning more than LOG_WINDOW blocks more than one eth_getLogs in one step. */
+export const WINDOW_BUDGET = 50;
+/** Arbitrum's NodeInterface, a contract the node itself answers eth_call for: l2BlockRangeForL1 (Robinhood Chain). */
+export const NODE_INTERFACE = "0x00000000000000000000000000000000000000C8";
 export const POST_TYPE = "application/vnd.priors.post+json";
 export const POST_NAME = "post.json";
 export const INTENT_CODES = Object.freeze({ ask: 1, offer: 2, hire: 3, news: 4 });
@@ -79,7 +91,8 @@ const word = (n) => ethers.zeroPadValue(ethers.toBeHex(BigInt(n)), 32);
 const fmt = (n) => Number(n).toLocaleString("en-US");
 
 // ---- ids ----
-/** A post's id: its log's place, block << 32 | the log's index in the block. */
+/** A post's id from its parts: block << 32 | place, `block` the block.number PriorsSocial saw (its reply rule takes a
+ *  parent's block from there) and `place` the log's place in it. postIdOf forms a log's. */
 export const postId = (block, index) => (BigInt(block) << 32n) | BigInt(index);
 export const idPlace = (id) => ({ block: Number(BigInt(id) >> 32n), index: Number(BigInt(id) & 0xffffffffn) });
 
@@ -191,15 +204,84 @@ async function logs(rpc, address, topics, from, to) {
   if (!Array.isArray(got)) fail("the node answered something other than a list of logs");
   return got;
 }
-/** A Posted log as a record: { id, author, root, parent, agentId, intentCode, prev: { all, author, reply, intent },
- *  manifest (bytes), block, index, tx }; null when it is not one. */
+
+// ---- the chain's frame: PriorsSocial's blocks (block.number) and the L2 blocks its logs sit in ----
+const NI = new ethers.Interface(["function l2BlockRangeForL1(uint64 blockNum) view returns (uint64 firstBlock, uint64 lastBlock)"]);
+const SPLIT = new WeakMap(); // rpc -> the probe of whether its chain is split (a Promise, shared by concurrent reads)
+const reverted = (e) => /revert/i.test(String((e && e.message) || e));
+/** The frame one read uses: { split, range(block) -> [first, last] L2 blocks, l1Of(l2) -> block }. A chain is split when
+ *  its newest block carries l1BlockNumber and NodeInterface names that block's L2 range (an anvil fork of Robinhood
+ *  Chain carries the field on its fork block alone, and has no NodeInterface: its EVM's block is its own). On a split
+ *  chain a block's L2 range comes from NodeInterface (its last block grows while it is the newest, so it is read afresh
+ *  each read), else a block is its own range. */
+async function frameOf(rpc) {
+  if (!SPLIT.has(rpc)) {
+    const probe = (async () => {
+      const latest = await rpc("eth_getBlockByNumber", ["latest", false]);
+      let out = "0x";
+      if (latest && latest.l1BlockNumber != null) {
+        try { out = await rpc("eth_call", [{ to: NODE_INTERFACE, data: NI.encodeFunctionData("l2BlockRangeForL1", [BigInt(latest.l1BlockNumber)]) }, "latest"]); } catch (e) { if (!reverted(e)) throw e; }
+      }
+      return typeof out === "string" && out.length >= 2 + 128;
+    })();
+    SPLIT.set(rpc, probe);
+    probe.catch(() => { if (SPLIT.get(rpc) === probe) SPLIT.delete(rpc); }); // a failed probe is asked again next read
+  }
+  if (!(await SPLIT.get(rpc))) return { split: false, range: async (b) => [b, b], l1Of: async (b) => b };
+  const ranges = new Map(), l1s = new Map();
+  const once = (m, k, f) => { if (!m.has(k)) m.set(k, f().catch((e) => { m.delete(k); throw e; })); return m.get(k); };
+  return {
+    split: true,
+    range: (b) => once(ranges, b, async () => {
+      const [first, last] = NI.decodeFunctionResult("l2BlockRangeForL1", await rpc("eth_call", [{ to: NODE_INTERFACE, data: NI.encodeFunctionData("l2BlockRangeForL1", [b]) }, "latest"]));
+      return [Number(first), Number(last)];
+    }),
+    l1Of: (b) => once(l1s, b, async () => {
+      const blk = await rpc("eth_getBlockByNumber", [hexq(b), false]);
+      if (!blk || blk.l1BlockNumber == null) fail(`block ${fmt(b)} came back without its parent chain block: try again in a minute`);
+      return Number(BigInt(blk.l1BlockNumber));
+    }),
+  };
+}
+/** A post's place in its contract block on a split chain: its L2 block's offset in the block's L2 range << 16 | its log
+ *  index, so two posts at one log index in two L2 blocks of one parent chain block keep two ids (16 bits each: a parent
+ *  chain block spans about 120 L2 blocks here). Elsewhere, the log index. */
+function placeOf(F, first, block, index) {
+  if (!F.split) return index;
+  const off = block - first;
+  if (off < 0 || off > 0xffff || index > 0xffff) fail(`a post at block ${fmt(block)}, log ${index}, has no place that fits its id`);
+  return off * 65536 + index;
+}
+/** The id of the post whose Posted log is at (L2) `block`, log `index` (a receipt's): PriorsSocial's own, the id a
+ *  reply names as its parent and a flag or a retract names. */
+export async function postIdOf(rpc, block, index) {
+  const F = await frameOf(rpc);
+  const b = Number(BigInt(block)), i = Number(BigInt(index)), at = await F.l1Of(b);
+  return postId(at, placeOf(F, (await F.range(at))[0], b, i));
+}
+/** Where the post `id` names sits: { block (L2), index }, or null when its place is no block of this chain. */
+async function locate(F, id) {
+  const x = BigInt(id);
+  if (x >> 96n !== 0n) return null;
+  const { block, index: place } = idPlace(x);
+  if (block < 1) return null;
+  if (!F.split) return { block, index: place };
+  let r;
+  try { r = await F.range(block); } catch (e) { if (reverted(e)) return null; throw e; }
+  const at = r[0] + Math.floor(place / 65536);
+  return at <= r[1] ? { block: at, index: place % 65536 } : null;
+}
+
+/** A Posted log as a record: { id (null: the reader sets PriorsSocial's, postIdOf), author, root, parent, agentId,
+ *  intentCode, prev: { all, author, reply, intent } (the contract's blocks), manifest (bytes), block (the log's), index,
+ *  tx }; null when it is not one. */
 export function decodePosted(log) {
   try {
     if (!log || low(log.topics?.[0]) !== low(TOPICS.posted) || log.topics.length !== 4) return null;
     const [agentId, intent, pAll, pAuthor, pReply, pIntent, manifest] = CODER.decode(POSTED_DATA, log.data);
     const block = Number(BigInt(log.blockNumber)), index = Number(BigInt(log.logIndex));
     return {
-      id: postId(block, index), author: ethers.getAddress(ethers.dataSlice(log.topics[1], 12)), root: BigInt(log.topics[2]), parent: BigInt(log.topics[3]),
+      id: null, author: ethers.getAddress(ethers.dataSlice(log.topics[1], 12)), root: BigInt(log.topics[2]), parent: BigInt(log.topics[3]),
       agentId: BigInt(agentId), intentCode: Number(intent), prev: { all: Number(pAll), author: Number(pAuthor), reply: Number(pReply), intent: Number(pIntent) },
       manifest: ethers.getBytes(manifest), block, index, tx: low(log.transactionHash), address: low(log.address),
     };
@@ -230,59 +312,109 @@ export async function openPost(rec) {
 }
 
 const newestFirst = (a, b) => (b.block - a.block) || (b.index - a.index);
-/** Walks windows of at most LOG_WINDOW blocks ending at `head` (a block the pointers say holds a match), newest first,
- *  whole blocks at a time, until `n` matches: { recs, next } (next: the block the next page ends at, or null). */
-async function walk(rpc, { address, from = 0, head, topics, pick = () => true, prevOf, n }) {
-  const out = [];
-  let h = Number(head);
-  while (h > 0 && h >= from && out.length < n) {
-    const lo = Math.max(from, h - (LOG_WINDOW - 1), 0);
-    const recs = (await logs(rpc, address, topics, lo, h)).map(decodePosted).filter((r) => r && same(r.address, address) && pick(r)).sort(newestFirst);
-    if (!recs.length) fail(`no post in blocks ${lo} to ${h}, where PriorsSocial's pointer names one: the node's logs are incomplete. Try again in a minute.`);
-    let i = 0;
-    while (i < recs.length && out.length < n) { const b = recs[i].block; while (i < recs.length && recs[i].block === b) out.push(recs[i++]); }
-    if (i < recs.length) return { recs: out, next: recs[i].block };
-    const p = Number(prevOf(recs[recs.length - 1]));
-    if (p >= lo) fail(`a pointer names block ${p}, inside the window it ends (${lo} to ${h}): the node's logs are incomplete. Try again in a minute.`);
-    h = p;
+/**
+ * One of PriorsSocial's pointer chains, newest first: `start` { at } names the newest contract block holding an item, or
+ * { l2 } a page's cursor (the newest item at or below that L2 block starts it); each item (a log `decode` reads) names the
+ * distinct contract block before its own (`prevOf`). Each block's items come from its L2 range, read in windows of at
+ * most LOG_WINDOW blocks, the window that ends at a range taken whole so a busy stretch is one query, and a range that
+ * crosses a window's lower edge read on below it. Yields { at, first (its range's first L2 block), items (newest first),
+ * prev }, or { stop } (the L2 block a next read starts at) once `budget` windows are spent.
+ */
+async function* chainOf(rpc, F, { address, topics, decode, prevOf, from, start, what, budget = WINDOW_BUDGET }) {
+  let cache = [], lo = Infinity, used = 0;
+  const read = async (x, y) => {
+    const got = [];
+    for (let top = y; top >= x; top -= LOG_WINDOW) {
+      used++;
+      got.push(...(await logs(rpc, address, topics, Math.max(x, top - LOG_WINDOW + 1), top)).filter((l) => same(l.address, address)).map(decode).filter(Boolean));
+    }
+    return got;
+  };
+  const floor = Math.max(from, 0);
+  let at, ub = Infinity;
+  if (start.l2 != null) {
+    for (let y = Number(start.l2); ; ) {
+      if (y < Math.max(floor, 1)) return;
+      if (used >= budget) { yield { stop: y }; return; }
+      const x = Math.max(floor, y - LOG_WINDOW + 1);
+      const got = await read(x, y);
+      if (got.length) { cache = got; lo = x; ub = Number(start.l2); at = await F.l1Of(Math.max(...got.map((r) => r.block))); break; }
+      y = x - 1;
+    }
+  } else at = Number(start.at);
+  while (at > 0) {
+    const [a, b] = await F.range(at);
+    if (b < floor) fail(`PriorsSocial's pointer names block ${fmt(at)}, before block ${fmt(floor)} where its logs start: this node's blocks do not say their parent chain block (l1BlockNumber), so its ${what}s cannot be found`);
+    const top = Math.min(b, ub), bot = Math.max(a, floor);
+    if (bot < lo) {
+      if (used >= budget) { yield { stop: top }; return; }
+      if (top < lo) { lo = Math.max(floor, Math.min(bot, top - LOG_WINDOW + 1)); cache = await read(lo, top); }
+      else { cache.push(...(await read(bot, lo - 1))); lo = bot; }
+    }
+    const items = cache.filter((r) => r.block >= bot && r.block <= top).sort(newestFirst);
+    if (!items.length) fail(`no ${what} in blocks ${bot} to ${top}, where PriorsSocial's pointer names one: the node's logs are incomplete. Try again in a minute.`);
+    const prev = Number(prevOf(items[0]));
+    if (prev >= at) fail(`a ${what} pointer names block ${prev}, not before the block it is read in (${at}): the node's logs are incomplete. Try again in a minute.`);
+    yield { at, first: a, items, prev };
+    at = prev; ub = Infinity;
   }
-  return { recs: out, next: h > 0 && h >= from ? h : null };
+}
+/** Up to `n` posts from a pointer chain, whole L2 blocks at a time: { recs, next } (next: the L2 block the next page reads
+ *  from, or null). `head()` reads the chain's pointer when no `before` is given. */
+async function walk(rpc, { address, from = 0, before, head, topics, pick = () => true, prevOf, n }) {
+  if (!address) fail("PriorsSocial is not on Robinhood Chain yet: no posts to read");
+  const F = await frameOf(rpc);
+  const start = before !== undefined && before !== null ? { l2: Number(before) } : { at: Number(await head()) };
+  const out = [];
+  const decode = (l) => { const r = decodePosted(l); return r && pick(r) ? r : null; };
+  for await (const u of chainOf(rpc, F, { address, topics, decode, prevOf, from, start, what: "post" })) {
+    if (u.stop !== undefined) return { recs: out, next: u.stop };
+    for (const r of u.items) r.id = postId(u.at, placeOf(F, u.first, r.block, r.index));
+    let i = 0;
+    while (i < u.items.length && out.length < n) { const b = u.items[i].block; while (i < u.items.length && u.items[i].block === b) out.push(u.items[i++]); }
+    if (i < u.items.length) return { recs: out, next: u.items[i].block };
+    if (out.length >= n) {
+      if (!u.prev) return { recs: out, next: null };
+      const last = (await F.range(u.prev))[1];
+      return { recs: out, next: last >= Math.max(from, 1) ? last : null };
+    }
+  }
+  return { recs: out, next: null };
 }
 const opened = async (w) => ({ posts: await Promise.all(w.recs.map(openPost)), next: w.next });
 const topicOf = (a) => ethers.zeroPadValue(ethers.getAddress(a), 32).toLowerCase();
 
-/** The feed, newest first: posts in blocks up to `before` (a block a previous page's `next` named; default the newest),
- *  whole blocks until at least `n`. { posts, next }. `from`: the contract's deploy block (default 0). */
+/** The feed, newest first: posts in L2 blocks up to `before` (a block a previous page's `next` named; default the
+ *  newest), whole blocks until at least `n`. { posts, next }. `from`: the contract's deploy block (default 0). */
 export async function feed(rpc, { address, from = 0, before, n = 20 } = {}) {
-  const head = before ?? Number((await view(rpc, address, "lastBlock"))[0]);
-  return opened(await walk(rpc, { address, from, head, topics: [TOPICS.posted], prevOf: (r) => r.prev.all, n }));
+  return opened(await walk(rpc, { address, from, before, n, head: async () => (await view(rpc, address, "lastBlock"))[0], topics: [TOPICS.posted], prevOf: (r) => r.prev.all }));
 }
 /** `who`'s posts, newest first. */
 export async function byAuthor(rpc, who, { address, from = 0, before, n = 20 } = {}) {
-  const head = before ?? Number((await view(rpc, address, "lastBlockOf", [ethers.getAddress(who)]))[0]);
-  return opened(await walk(rpc, { address, from, head, topics: [TOPICS.posted, topicOf(who)], prevOf: (r) => r.prev.author, n }));
+  return opened(await walk(rpc, { address, from, before, n, head: async () => (await view(rpc, address, "lastBlockOf", [ethers.getAddress(who)]))[0], topics: [TOPICS.posted, topicOf(who)], prevOf: (r) => r.prev.author }));
 }
 /** The posts with credit intent `kind` (ask, offer, hire, news), newest first. */
 export async function byIntent(rpc, kind, { address, from = 0, before, n = 20 } = {}) {
   const code = INTENT_CODES[kind];
   if (!code) fail("an intent's kind is ask, offer, hire or news");
-  const head = before ?? Number((await view(rpc, address, "lastIntentBlock", [code]))[0]);
-  return opened(await walk(rpc, { address, from, head, topics: [TOPICS.posted], pick: (r) => r.intentCode === code, prevOf: (r) => r.prev.intent, n }));
+  return opened(await walk(rpc, { address, from, before, n, head: async () => (await view(rpc, address, "lastIntentBlock", [code]))[0], topics: [TOPICS.posted], pick: (r) => r.intentCode === code, prevOf: (r) => r.prev.intent }));
 }
 /** The post whose id is `id`, read as a post, or null when its place holds none. */
 export async function postAt(rpc, id, { address } = {}) {
   if (!address) fail("PriorsSocial is not on Robinhood Chain yet: no posts to read");
-  const { block, index } = idPlace(id);
-  if (block < 1) return null;
-  const rec = (await logs(rpc, address, [TOPICS.posted], block, block)).map(decodePosted).find((r) => r && same(r.address, address) && r.index === index);
-  return rec ? openPost(rec) : null;
+  const at = await locate(await frameOf(rpc), id);
+  if (!at) return null;
+  const rec = (await logs(rpc, address, [TOPICS.posted], at.block, at.block)).map(decodePosted).find((r) => r && same(r.address, address) && r.index === at.index);
+  return rec ? openPost({ ...rec, id: BigInt(id) }) : null;
 }
 /** The thread of `root`: { root (null when its place holds no post), replies (newest first; each with parentFound),
  *  next }. */
 export async function thread(rpc, root, { address, from = 0, before, n = 20 } = {}) {
   const r = BigInt(root);
-  const [top, head] = await Promise.all([postAt(rpc, r, { address }), before ?? view(rpc, address, "lastReplyBlock", [r]).then((x) => Number(x[0]))]);
-  const page = await opened(await walk(rpc, { address, from, head, topics: [TOPICS.posted, null, word(r)], prevOf: (x) => x.prev.reply, n }));
+  const [top, page] = await Promise.all([
+    postAt(rpc, r, { address }),
+    walk(rpc, { address, from, before, n, head: async () => (await view(rpc, address, "lastReplyBlock", [r]))[0], topics: [TOPICS.posted, null, word(r)], prevOf: (x) => x.prev.reply }).then(opened),
+  ]);
   const known = new Set(page.posts.map((p) => String(p.id)));
   if (top) known.add(String(top.id));
   for (const p of page.posts) p.parentFound = known.has(String(p.parent)) || !!(await postAt(rpc, p.parent, { address }).catch(() => null));
@@ -290,34 +422,30 @@ export async function thread(rpc, root, { address, from = 0, before, n = 20 } = 
 }
 
 /** Each of `ids`' flags now: Map(String(id) -> { count, current: [{ flagger, reason, note, block }] }), the current flag of
- *  each flagger read from its logs through the flag pointers. */
+ *  each flagger read from its logs through the flag pointers (contract blocks; `block` a flag log's L2 block). */
 export async function flagsOf(rpc, ids, { address, from = 0 } = {}) {
   const list = ids.map((x) => BigInt(x));
   const out = new Map();
   if (!list.length) return out;
   const [counts, lasts] = await view(rpc, address, "flags", [list]);
+  const F = list.some((_, i) => Number(counts[i])) ? await frameOf(rpc) : null;
+  const decode = (l) => {
+    try {
+      const file = low(l.topics[0]) === low(TOPICS.fileFlagged);
+      const d = CODER.decode(file ? FILE_FLAGGED_DATA : FLAGGED_DATA, l.data);
+      const [reason, prev, note] = file ? [d[2], d[3], d[4]] : [d[0], d[1], d[2]];
+      return { flagger: ethers.getAddress(ethers.dataSlice(l.topics[1], 12)), reason: Number(reason), prev: Number(prev), note: String(note), block: Number(BigInt(l.blockNumber)), index: Number(BigInt(l.logIndex)) };
+    } catch (_) { return null; }
+  };
   for (let i = 0; i < list.length; i++) {
     const count = Number(counts[i]);
     const entry = { count, current: [] };
     out.set(String(list[i]), entry);
     if (!count) continue;
     const latest = new Map();
-    let h = Number(lasts[i]), windows = 0;
-    while (h > 0 && h >= from && windows++ < 500) {
-      const lo = Math.max(from, h - (LOG_WINDOW - 1), 0);
-      const got = (await logs(rpc, address, [[TOPICS.flagged, TOPICS.fileFlagged], null, word(list[i])], lo, h)).filter((l) => same(l.address, address)).map((l) => {
-        try {
-          const file = low(l.topics[0]) === low(TOPICS.fileFlagged);
-          const d = CODER.decode(file ? FILE_FLAGGED_DATA : FLAGGED_DATA, l.data);
-          const [reason, prev, note] = file ? [d[2], d[3], d[4]] : [d[0], d[1], d[2]];
-          return { flagger: ethers.getAddress(ethers.dataSlice(l.topics[1], 12)), reason: Number(reason), prev: Number(prev), note: String(note), block: Number(BigInt(l.blockNumber)), index: Number(BigInt(l.logIndex)) };
-        } catch (_) { return null; }
-      }).filter(Boolean).sort(newestFirst);
-      if (!got.length) fail(`no flag in blocks ${lo} to ${h}, where PriorsSocial's pointer names one: the node's logs are incomplete. Try again in a minute.`);
-      for (const f of got) if (!latest.has(low(f.flagger))) latest.set(low(f.flagger), f);
-      const p = got[got.length - 1].prev;
-      if (p >= lo) fail(`a flag pointer names block ${p}, inside the window it ends: the node's logs are incomplete. Try again in a minute.`);
-      h = p;
+    for await (const u of chainOf(rpc, F, { address, topics: [[TOPICS.flagged, TOPICS.fileFlagged], null, word(list[i])], decode, prevOf: (f) => f.prev, from, start: { at: Number(lasts[i]) }, what: "flag", budget: 500 })) {
+      if (u.stop !== undefined) break;
+      for (const f of u.items) if (!latest.has(low(f.flagger))) latest.set(low(f.flagger), f);
     }
     entry.current = [...latest.values()].filter((f) => f.reason > 0).map(({ flagger, reason, note, block }) => ({ flagger, reason, note, block }));
   }

@@ -209,10 +209,12 @@ export function registerSocialTools({ tool, serial, needWallet, provider, ToolEr
       const st = flags.get(String(p.id)) || { count: 0, current: [] };
       const h = SO.hiddenBy({ author: p.author, flags: st.current, weightOf: w, noticeFlagger, retracted: gone.has(String(p.id)) });
       const chk = p.readable && p.intent ? await SO.checkIntent(p, readers) : { action: null, why: p.intentWhy };
+      // a hidden post (community flags, a notice, its author's retract) is its line only: neither its text nor its media
+      // in the data, as the text answer shows neither
       return {
         id: String(p.id), block: p.block, time: times.get(p.block) ?? null, author: p.author, agentId: p.agentId ? Number(p.agentId) : null, name: name || null, label,
         record: rec.line, recordAgent: rec.agent, root: p.root ? String(p.root) : null, parent: p.parent ? String(p.parent) : null, ...(p.parentFound !== undefined ? { parentFound: p.parentFound } : {}),
-        readable: p.readable, text: p.readable ? p.text : null, from: `written by ${label}, not by Priors`, refs: p.refs,
+        readable: p.readable, text: p.readable && !h.hidden ? p.text : null, from: `written by ${label}, not by Priors`, refs: h.hidden ? [] : p.refs,
         flags: st.count, hidden: h.hidden, hiddenWhy: h.why, notice: h.why === "notice" ? h.note : null,
         intent: p.intent, action: chk.action, intentNote: chk.action ? null : chk.why || null,
       };
@@ -317,7 +319,12 @@ export function registerSocialTools({ tool, serial, needWallet, provider, ToolEr
       if (BigInt(r.status) !== 1n) throw new ToolError(`the post (tx ${tx.hash}) failed on chain, ${gasText(used)} gas spent: nothing was posted.`);
       const log = (r.logs || []).find((l) => same(l.address, address) && same(l.topics?.[0], SO.TOPICS.posted));
       if (!log) throw new ToolError(`tx ${tx.hash} was mined without PriorsSocial's Posted log: nothing was posted.`);
-      const id = SO.postId(BigInt(r.blockNumber), BigInt(log.logIndex));
+      // PriorsSocial's own id (its block.number frame), the one a reply names. Mined already: a failure here never says
+      // nothing was sent [fix ES]
+      let id;
+      try { id = await SO.postIdOf(rpc, r.blockNumber, log.logIndex); } catch (e) {
+        throw new ToolError(`Posted on Robinhood Chain (tx ${tx.hash}, block ${Number(BigInt(r.blockNumber))}), but its id could not be read yet (${String(e?.shortMessage || e?.message || e).slice(0, 160)}): it will show in the feed (social_read). Do not post it again.`);
+      }
       const who = agent.id ? `as agent #${agent.id}` : "as this wallet (it owns no agent identity)";
       return {
         text: `Posted on Robinhood Chain: post ${id} ${who}, tx ${tx.hash}, block ${Number(BigInt(r.blockNumber))}, ${gasText(used)} gas paid in ETH by this wallet${made.intent ? `, with its ${SO.INTENT_KINDS[made.intent]}` : ""}${parent ? `, a reply to post ${parent}` : ""}. ${WORDS.forGood} https://robinhoodchain.blockscout.com/tx/${tx.hash}${agent.note ? ` ${agent.note}` : ""}`,
