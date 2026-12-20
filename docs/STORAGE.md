@@ -166,7 +166,7 @@ The pointer is public, as Go mode's is: it says this identity keeps files, whose
 
 The ciphertext's size and sha256, the times, the sender (the account, or the wallet) and the number of chunks. An
 identity's pointer is public too. Where Priors counts them (the gas gate's `STORE_COUNTS`, on in production since its step
-of 2026-12-18, and the data Worker's `STORE_POINTERS`, on the test hosts until its production step), it says numbers only, never a list, an id or an
+of 2026-12-18, and the data Worker's `STORE_POINTERS`, on in production since its data step of 2026-12-20), it says numbers only, never a list, an id or an
 address: the identities keeping a pointer and the pointer writes of 7 days (`/api/registry`'s
 `reach.files`), and everyone's store operations of today and yesterday (`GET /gas`'s `store`). Data on
 a chain stays in its history for as long as its nodes keep it: never store personal data there, even encrypted. Access
