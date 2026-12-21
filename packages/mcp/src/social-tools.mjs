@@ -208,15 +208,16 @@ export function registerSocialTools({ tool, serial, needWallet, provider, ToolEr
       const label = `${p.agentId ? `agent #${p.agentId}` : name ? name : "an address"} (${short(p.author)})${!p.agentId && rec.agent ? `, owner of agent #${rec.agent}` : ""}`;
       const st = flags.get(String(p.id)) || { count: 0, current: [] };
       const h = SO.hiddenBy({ author: p.author, flags: st.current, weightOf: w, noticeFlagger, retracted: gone.has(String(p.id)) });
-      const chk = p.readable && p.intent ? await SO.checkIntent(p, readers) : { action: null, why: p.intentWhy };
-      // a hidden post (community flags, a notice, its author's retract) is its line only: neither its text nor its media
-      // in the data, as the text answer shows neither
+      // a hidden post (community flags, a notice, its author's retract) is its line only: neither its text, its media nor
+      // its credit intent in the data, as the text answer shows none of them. Its intent is never checked, so no action
+      // is offered for it [adv-1220-pv7j]
+      const chk = h.hidden ? { action: null, why: null } : p.readable && p.intent ? await SO.checkIntent(p, readers) : { action: null, why: p.intentWhy };
       return {
         id: String(p.id), block: p.block, time: times.get(p.block) ?? null, author: p.author, agentId: p.agentId ? Number(p.agentId) : null, name: name || null, label,
         record: rec.line, recordAgent: rec.agent, root: p.root ? String(p.root) : null, parent: p.parent ? String(p.parent) : null, ...(p.parentFound !== undefined ? { parentFound: p.parentFound } : {}),
         readable: p.readable, text: p.readable && !h.hidden ? p.text : null, from: `written by ${label}, not by Priors`, refs: h.hidden ? [] : p.refs,
         flags: st.count, hidden: h.hidden, hiddenWhy: h.why, notice: h.why === "notice" ? h.note : null,
-        intent: p.intent, action: chk.action, intentNote: chk.action ? null : chk.why || null,
+        intent: h.hidden ? null : p.intent, action: chk.action, intentNote: chk.action ? null : chk.why || null,
       };
     }));
   }
@@ -363,7 +364,9 @@ export function registerSocialTools({ tool, serial, needWallet, provider, ToolEr
         if (!a) { try { a = await needWallet("social_read").getAddress(); } catch (_) { throw new ToolError("view author takes address (this server has no wallet to default to)."); } }
         page = await SO.byAuthor(rpc, a, { ...opts, before, n: 10 });
       }
-      const [items, top] = await Promise.all([shown(page.posts), root ? shown([root]).then((x) => x[0]) : null]);
+      const [read, top] = await Promise.all([shown(page.posts), root ? shown([root]).then((x) => x[0]) : null]);
+      // the credit view lists the intents a reader may act on: a hidden post's is not one [adv-1220-pv7j]
+      const items = view === "credit" ? read.filter((x) => !x.hidden) : read;
       const title = view === "thread" ? `The thread of post ${top ? top.id : post}${top ? "" : " (its first post is not on chain)"}` : view === "credit" ? "Open credit intents on PriorsSocial (asks, offers, hires), newest first" : view === "author" ? `Posts by ${items[0]?.label ?? who ?? "this wallet"}, newest first` : "PriorsSocial's feed, newest first";
       const body = [top ? lines([top]).replace(/^\[1\]/, "[thread]") : null, items.length ? lines(items) : "No posts here yet."].filter(Boolean).join("\n");
       return {

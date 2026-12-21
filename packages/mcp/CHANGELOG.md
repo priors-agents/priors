@@ -1,5 +1,35 @@
 # @priors/mcp changelog
 
+## 0.25.2 (2026-12-21)
+
+Two security fixes: `social_read` no longer checks or offers a hidden post's credit intent (0.25.0 and 0.25.1 are
+affected, only with `PRIORS_SOCIAL=on`), and `store_file` no longer spends past `PRIORS_MAX_STORE_GAS_TOTAL` (0.23.1 to
+0.25.1 are affected, only with `PRIORS_STORE=on`). An install with either setting on should be upgraded. With both
+unset, `tools/list`, the instructions and every tool's answer are 0.25.1's. It pins `@priors/x402` 0.11.3, as 0.25.1
+did. 0.25.0 and 0.25.1 are deprecated for it.
+
+- **A hidden post's credit intent was still checked and offered** (a security fix; 0.25.0 and 0.25.1 are affected, only
+  with `PRIORS_SOCIAL=on`). `social_read` hid the text of a post its author retracted, that community flags hid or that
+  a legal notice from the notice address hid, but it still checked the post's credit intent and gave its terms and the
+  call that acts on it (`line_offer`, `line_take` or `pay_url`, after "To act on it:"), and the credit view listed it
+  among the open intents. A reader's model could be offered a payment or a line on an intent its author had withdrawn
+  or that moderation had hidden. A hidden post is now its line only in the text and the data alike: no intent terms
+  (`intent` null), no action, no note, and its intent is never checked (nothing is asked of the line board or of a
+  hire's URL for it); the credit view leaves it out. Its line, flags, hide reason and the notice's statement of reasons
+  stay. A shown post's answer is unchanged. The hosted `social_read` on mcp.priors.trade is this tool and answers the
+  same. Cases in `scripts/test-mcp-social.mjs` and `scripts/test-mcp-worker-social.mjs`.
+- **`store_file` could spend past `PRIORS_MAX_STORE_GAS_TOTAL`** (a security fix; 0.23.1 to 0.25.1 are affected, only
+  with `PRIORS_STORE=on`). It held a file's floor gas against the total before the first chunk went, then sent every
+  chunk and the manifest without checking again. That floor allowed 300 bytes and 150 a chunk for the manifest, while
+  an encrypted manifest is about 920 bytes with the name "file" and about 2,100 with a 200-character name, and
+  Robinhood Chain charges each transaction a little over its calldata floor (L1's part). So with a total set between
+  the floor and the real charge, a 1-byte file was charged 79,480 gas (127,160 with a long name) against a total of
+  70,000. Each transaction's gas limit (its estimate and 10%, the most the chain can charge it) is now held to what the
+  total leaves before it is signed, as `pq_bind` and `social_post` hold theirs; the floor is still held before
+  anything is sent. A file whose next transaction would pass the total is refused there, and the answer names the
+  transactions it already sent, which are paid within the total; the file is not stored. Cases in
+  `scripts/test-mcp-store-guard.mjs`.
+
 ## 0.25.1 (2026-12-20)
 
 No security fix. Fixes to `social_read` and `social_post`, which load only with `PRIORS_SOCIAL=on` (off by default):

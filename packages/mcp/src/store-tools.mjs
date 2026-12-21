@@ -11,7 +11,10 @@
 //   - bytes holding this wallet's key are never written, nor returned by read_file (holdsKey);
 //   - encrypt:false writes only with PRIORS_STORE_CLEAR=on: what is written in clear is readable by anyone, for good;
 //   - PRIORS_MAX_STORE_GAS_TOTAL bounds the gas store_file spends while the server runs (P-2's rule), each file's floor
-//     gas held to it before anything is sent.
+//     gas held to it before anything is sent, and [adv-1220-jxx9] each transaction's gas limit (its estimate and 10%,
+//     the most the chain can charge it) held to what is left before it is signed, as pq_bind and social_post hold
+//     theirs: the floor is an estimate (an encrypted manifest is longer than it allows, and 4663 charges L1's part over
+//     the calldata floor), so a file is refused at the transaction that would pass the total, its earlier ones paid.
 // [ei] 0.24.0 (growth loop batch 32's EI): an agent finds its own files again from its key alone.
 //   - list_files (with PRIORS_STORE on, read-only) reads the pointer in this wallet's own ERC-8004 identity (metadata
 //     "priors-store", docs/STORAGE.md "The pointer", the format Go mode's Storage tab writes): PRIORS_AGENT_ID when this
@@ -292,14 +295,25 @@ export function registerStoreTools({ tool, serial, needWallet, provider, ToolErr
     // the gas this server's writes may spend while it runs: the file's floor gas held to it, counted before the first
     // chunk goes (a write that fails part way stays counted: its chunks may have mined), then what the chain charged
     // ([ei] and the pointer's hold with it)
-    const fileNeed = floorGas(bytes.length, encrypt), need = fileNeed + hold;
+    const fileNeed = floorGas(bytes.length, encrypt), need = fileNeed + hold, before = gasSpent;
     if (gasSpent + need > gasTotal) throw new ToolError(`${hold ? "this file and its pointer need" : "this file needs"} about ${need.toLocaleString("en-US")} gas, which would bring what store_file spent while this server runs to ${(gasSpent + need).toLocaleString("en-US")} gas, above PRIORS_MAX_STORE_GAS_TOTAL (${gasTotal.toLocaleString("en-US")} gas; ${gasSpent.toLocaleString("en-US")} spent). The operator can raise it and restart the server. Nothing was sent.`);
     gasSpent += need;
     const from = await wallet.getAddress();
+    // [adv-1220-jxx9] each transaction's gas limit held to what PRIORS_MAX_STORE_GAS_TOTAL leaves (the pointer's hold
+    // kept) before it is signed: `signed`, the limits of this file's transactions sent so far, the most they can cost
+    let signed = 0;
+    const sent = [];
     const send = async (data) => {
       const gas = BigInt(await rpc("eth_estimateGas", [{ from, to: S.SINK, data }]));
+      const limit = gas + gas / 10n;
+      if (before + signed + Number(limit) + hold > gasTotal) {
+        const what = sent.length ? `The file is not stored: its ${sent.length === 1 ? "transaction" : `${sent.length} transactions`} sent already (${sent.join(", ")}) ${sent.length === 1 ? "is" : "are"} paid, within the total; nothing else was sent.` : "Nothing was sent.";
+        throw new ToolError(`this file's next transaction needs a gas limit of ${Number(limit).toLocaleString("en-US")}, which would bring what store_file may spend while this server runs to ${(before + signed + Number(limit) + hold).toLocaleString("en-US")} gas${hold ? " with its pointer's hold" : ""}, above PRIORS_MAX_STORE_GAS_TOTAL (${gasTotal.toLocaleString("en-US")} gas; ${before.toLocaleString("en-US")} spent before this file). ${what} The operator can raise it and restart the server.`);
+      }
       const price = BigInt(await rpc("eth_gasPrice", []));
-      const tx = await wallet.sendTransaction({ to: S.SINK, data, value: 0n, type: 2, gasLimit: gas + gas / 10n, maxFeePerGas: price * 2n, maxPriorityFeePerGas: 0n });
+      signed += Number(limit);
+      const tx = await wallet.sendTransaction({ to: S.SINK, data, value: 0n, type: 2, gasLimit: limit, maxFeePerGas: price * 2n, maxPriorityFeePerGas: 0n });
+      sent.push(tx.hash);
       const r = await receiptOf(tx.hash);
       if (BigInt(r.status) !== 1n) throw new ToolError(`${tx.hash} failed on chain. The file is not stored.`);
       return { hash: tx.hash, blockNumber: Number(BigInt(r.blockNumber)), index: Number(BigInt(r.transactionIndex)), gasUsed: Number(BigInt(r.gasUsed)) };
@@ -308,7 +322,7 @@ export function registerStoreTools({ tool, serial, needWallet, provider, ToolErr
     let res;
     try {
       res = await S.storeFile({ send, bytes, name: fileName, encrypt, wrap: encrypt ? S.eciesWrapper(new ethers.SigningKey(key).publicKey, secp) : undefined, ...(sleep ? { sleep } : {}), ...(plan && plan.prev ? { prev: plan.prev } : {}) });
-    } catch (e) { gasSpent -= hold; throw e; } // [ei] no manifest mined, so no pointer goes: its hold given back
+    } catch (e) { gasSpent = before + Math.max(fileNeed, signed); throw e; } // [ei] no manifest mined, so no pointer goes: its hold given back; [adv-1220-jxx9] what was signed stays counted
     gasSpent += res.gas - fileNeed; // what the chain charged, in place of the floor held for it
     // [ei] the manifest is mined (send read its receipt, status 1): now, and only now, its place in the identity
     const kept = plan ? await savePointer(plan, res.at, wallet, from) : null;
