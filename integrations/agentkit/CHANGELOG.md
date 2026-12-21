@@ -2,9 +2,9 @@
 
 ## 0.4.1 (2026-12-21)
 
-A security fix: `pay_x402_with_priors_credit` sends a payment it kept for a purchase again only within the `maxPrice`
-and `checkPayee` of the call that sends it (0.2.3 to 0.4.0 are affected; below). It should be upgraded. It depends on
-`@priors/x402` 0.10.0, as 0.4.0 did. 0.4.0 is deprecated for it.
+A security fix (GHSA-5w75-6jf2-8mxw, reported by @whalerony): `pay_x402_with_priors_credit` sends a payment it kept for
+a purchase again only within the `maxPrice` and `checkPayee` of the call that sends it (0.2.3 to 0.4.0 are affected;
+below). It should be upgraded. It depends on `@priors/x402` 0.10.0, as 0.4.0 did. 0.4.0 is deprecated for it.
 
 - **A payment kept for a purchase is sent again only within the terms of the call that sends it** (a security fix;
   0.2.3 and later are affected for `maxPrice`, 0.4.0 for `checkPayee`). `pay_x402_with_priors_credit` sends a payment it

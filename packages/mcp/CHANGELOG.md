@@ -2,10 +2,10 @@
 
 ## 0.25.3 (2026-12-21)
 
-A security fix: `pay_url` and `pay_gateway` send a payment kept on file for a purchase again only within the terms of
-the call that sends it (every version from 0.1.4 to 0.25.2 is affected; below). An install that pays should be upgraded.
-`tools/list` and the instructions are 0.25.2's. It pins `@priors/x402` 0.11.3, as 0.25.2 did. 0.25.0 to 0.25.2 are
-deprecated for it.
+A security fix (GHSA-5w75-6jf2-8mxw, reported by @whalerony): `pay_url` and `pay_gateway` send a payment kept on file
+for a purchase again only within the terms of the call that sends it (every version from 0.1.4 to 0.25.2 is affected;
+below). An install that pays should be upgraded. `tools/list` and the instructions are 0.25.2's. It pins `@priors/x402`
+0.11.3, as 0.25.2 did. 0.25.0 to 0.25.2 are deprecated for it.
 
 - **A payment kept on file is sent again only within the terms of the call that sends it** (a security fix; every
   version from 0.1.4 is affected for `max_price_usd`, `pay_gateway`'s terms from 0.10.0, `PRIORS_PAYEE_CHECK=before`
@@ -30,11 +30,12 @@ deprecated for it.
 
 ## 0.25.2 (2026-12-21)
 
-Two security fixes: `social_read` no longer checks or offers a hidden post's credit intent (0.25.0 and 0.25.1 are
-affected, only with `PRIORS_SOCIAL=on`), and `store_file` no longer spends past `PRIORS_MAX_STORE_GAS_TOTAL` (0.23.1 to
-0.25.1 are affected, only with `PRIORS_STORE=on`). An install with either setting on should be upgraded. With both
-unset, `tools/list`, the instructions and every tool's answer are 0.25.1's. It pins `@priors/x402` 0.11.3, as 0.25.1
-did. 0.25.0 and 0.25.1 are deprecated for it.
+Two security fixes: `social_read` no longer checks or offers a hidden post's credit intent (GHSA-pv7j-x2x8-jq22,
+reported by @whalerony; 0.25.0 and 0.25.1 are affected, only with `PRIORS_SOCIAL=on`), and `store_file` no longer spends
+past `PRIORS_MAX_STORE_GAS_TOTAL` (GHSA-jxx9-7494-v7v9, reported by @whalerony; 0.23.1 to 0.25.1 are affected, only with
+`PRIORS_STORE=on`). An install with either setting on should be upgraded. With both unset, `tools/list`, the
+instructions and every tool's answer are 0.25.1's. It pins `@priors/x402` 0.11.3, as 0.25.1 did. 0.25.0 and 0.25.1 are
+deprecated for it.
 
 - **A hidden post's credit intent was still checked and offered** (a security fix; 0.25.0 and 0.25.1 are affected, only
   with `PRIORS_SOCIAL=on`). `social_read` hid the text of a post its author retracted, that community flags hid or that
