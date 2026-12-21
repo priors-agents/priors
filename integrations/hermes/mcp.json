@@ -1,10 +1,6 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
   "mcpServers": {
-    "priors": {
-      "type": "streamable-http",
-      "url": "https://mcp.priors.trade/mcp"
-    },
     "priors-wallet": {
       "type": "stdio",
       "command": "priors-mcp",
@@ -22,7 +18,14 @@
         "PRIORS_MAX_SPEND_USD": "${PRIORS_MAX_SPEND_USD}",
         "PRIORS_MAX_BORROW_TOTAL_USD": "${PRIORS_MAX_BORROW_TOTAL_USD}",
         "PRIORS_AUTO_BORROW_USD": "${PRIORS_AUTO_BORROW_USD}",
-        "PRIORS_RPC": "${PRIORS_RPC}"
+        "PRIORS_JOIN": "${PRIORS_JOIN}",
+        "PRIORS_SOCIAL": "${PRIORS_SOCIAL}",
+        "PRIORS_SOCIAL_MAX_DAY": "${PRIORS_SOCIAL_MAX_DAY}",
+        "PRIORS_MAX_SOCIAL_GAS_TOTAL": "${PRIORS_MAX_SOCIAL_GAS_TOTAL}",
+        "PRIORS_RPC": "${PRIORS_RPC}",
+        "PRIORS_PAY_PRIORS_MAX": "",
+        "PRIORS_PAY_PRIORS_TOTAL": "",
+        "PRIORS_TOKEN_ROUTERS": ""
       }
     }
   }
