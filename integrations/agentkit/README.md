@@ -111,7 +111,9 @@ What `pay_x402_with_priors_credit` will and will not do:
   with `@priors/x402`'s client (USDG on Robinhood Chain only, an authorization valid at most 600 s); a different one in
   the paid round's 402 is never signed;
 - one payment per purchase: until a payment it signed settles or expires, a call for the same purchase (the same
-  method, URL and body, from the same wallet) sends that same payment again and borrows nothing more. Only a 2xx answer
+  method, URL and body, from the same wallet) sends that same payment again and borrows nothing more, only within that
+  call's terms (0.4.1), as a payment it signed would be: its `maxPrice`, and its `checkPayee`, read before it is sent again;
+  outside them nothing is sent and the payment stays kept until it expires. Only a 2xx answer
   is reported as paid, also when its body breaks off (the answer then says so, and that calling again pays again);
   after any other one the answer says until when the seller may still settle it. This is kept in the process's memory,
   one record per wallet for every provider object of the process: a restart within those 600 s forgets it;

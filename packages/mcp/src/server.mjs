@@ -815,8 +815,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   // for the check and every answer is as before. On: after pay_url's and pay_gateway's "Paid ... to {payTo} ..." line, one
   // line of Priors' check of that payTo (payeeAfter, by pay_url), information only. Never echoed
   const payeeCheckOn = String(env.PRIORS_PAYEE_CHECK ?? "").trim() === "on";
-  // [payee-before] "before" (growth loop batch 29's DP): the check is read before pay_url and pay_gateway sign, and an
-  // address tied to an agent that defaulted is not paid (payeeBefore, below). Any other value is as above.
+  // [payee-before] "before" (growth loop batch 29's DP): the check is read before pay_url and pay_gateway sign, and before
+  // they send a payment on file again (keptPayee, GHSA-5w75), and an address tied to an agent that defaulted is not paid
+  // (payeeBefore, below). Any other value is as above.
   const payeeCheckBefore = String(env.PRIORS_PAYEE_CHECK ?? "").trim() === "before";
   // [/payee-before]
   // [/payee-lookup]
@@ -2379,6 +2380,70 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     return [`Moved ${usd(amount)} from Robinhood Chain to ${X.formatUsdg(r.outputAmount)} USDC on Base through Across (fee ${X.formatUsdg(r.fee)}), as the Base float was short of the price (PRIORS_AUTO_BASE_USD).`];
   }
 
+  // ---- The terms of one payment (pay_url, pay_gateway) ----------------------------------------------------------
+  /**
+   * What one call of pay_url or pay_gateway may pay, read once from what the tool hands payPurchase (GHSA-5w75): the
+   * payer is given these and refuses a 402 outside them before anything is signed, and a payment kept on file for the
+   * purchase is held to the same ones before it is sent again (outsideTerms, keptPayee, keptCatalog), counted or not. The
+   * one list both ways of paying read: a term the payer is given for a new payment goes here too, or a payment on file
+   * would be sent past it (before, the kept one was held to the session totals and the Base float only).
+   */
+  function payTerms(o) {
+    const gateway = o.payerOpts?.gateway ?? null;
+    return {
+      who: o.who,
+      maxPrice: o.maxPrice, // max_price_usd, within PRIORS_MAX_PRICE_USD: a payment in USDG or USDC
+      maxPriors: o.priors ? priorsMax : null, // PRIORS_PAY_PRIORS_MAX, pay_url only: a payment in PRIORS (null: none)
+      // where it pays: pay_url on PRIORS_PAY_NETWORKS (Base only when on), Keyring's gateway on Robinhood Chain only
+      networks: gateway ? X.DEFAULT_PAY_NETWORKS : X.payNetworks(o.payerOpts?.networks),
+      gateway: !!gateway,
+      payTo: gateway?.payTo ?? null, // PRIORS_GATEWAY_PAYTO
+      maxFeeBps: gateway?.maxFeeBps ?? null, // PRIORS_GATEWAY_MAX_FEE_BPS, over the seller's listed price
+      payeeBefore: payeeCheckBefore, // PRIORS_PAYEE_CHECK=before
+    };
+  }
+  /** Why a payment on file (`e`) is outside this call's terms `t` (payTerms), in words, or null: what needs no read. */
+  function outsideTerms(e, t) {
+    const net = e.network ?? X.ROBINHOOD_USDG.network;
+    if (!t.networks.includes(net)) return `it is paid on ${X.networkOf(net)?.name ?? "another network"}, where ${t.who} does not pay${t.gateway ? "" : " (PRIORS_PAY_NETWORKS)"}`;
+    if (isPriors(e)) {
+      if (t.maxPriors === null) return `it is in PRIORS, while ${t.who} pays no seller in PRIORS${t.gateway ? "" : " (PRIORS_PAY_PRIORS_MAX is not set)"}`;
+      if (e.price > t.maxPriors) return `its ${X.formatPriors(e.price)} PRIORS are above PRIORS_PAY_PRIORS_MAX (${X.formatPriors(t.maxPriors)} PRIORS)`;
+    } else if (e.price > t.maxPrice) return `its price is above this call's max_price_usd (${usd(t.maxPrice)})`;
+    if (t.payTo && String(e.payTo).toLowerCase() !== t.payTo.toLowerCase()) return `it pays ${e.payTo}, and PRIORS_GATEWAY_PAYTO lets Keyring's gateway be paid at ${t.payTo} only`;
+    return null;
+  }
+  /** PRIORS_PAYEE_CHECK=before for a payment on file: its payee checked as a new payment's is (payeeBefore). Null, or the
+   *  refusal in words; `keep(line)` is given the payee line when it goes on. */
+  async function keptPayee(e, keep, deadline) {
+    try { await payeeBefore(keep)({ payTo: e.payTo, signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())) }); return null; } catch (x) {
+      return x?.payeeBefore ? x.message.replace(/^Nothing was paid: /, "") : `Priors' check of ${e.payTo} could not be finished (${explain(x)}), and this server reads it before it pays (PRIORS_PAYEE_CHECK=before)`;
+    }
+  }
+  /**
+   * pay_gateway, for a payment on file: Keyring's record and quote read again for this call by the payer's own checks
+   * (payViaGateway: the record names this call's seller_url when it gives one, is not marked suspicious or testnet and
+   * lists a price; the quote within max_price_usd and PRIORS_GATEWAY_MAX_FEE_BPS over that price), stopped before its
+   * run request leaves: nothing is signed or sent. Then the payment's own price within PRIORS_GATEWAY_MAX_FEE_BPS over
+   * the seller's listed price. Null, or the refusal in words.
+   */
+  async function keptCatalog(o, t, e, deadline) {
+    const STOP = "KEPT_CATALOG_READ";
+    const reads = o.payerOpts.fetchImpl ?? payFetch;
+    const stop = (input, init) => { const r = input instanceof Request ? input : new Request(input, init); return r.method === "GET" ? reads(r) : Promise.reject(Object.assign(new Error("not sent: a payment on file is checked"), { code: STOP })); };
+    let listed;
+    try {
+      await o.pay(X.createPayer({ ...o.payerOpts, signer: o.signer, maxPrice: t.maxPrice, fetchImpl: stop, pendingRetries: 0, timeoutMs: requestTimeoutMs, signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())) }));
+      return "Keyring's gateway could not be checked for it";
+    } catch (x) {
+      if (x?.code !== STOP) return `Keyring's record and quote, read again for this call, do not allow it (${explain(x)})`;
+      listed = x.gateway?.listed;
+    }
+    if (typeof listed !== "bigint" || listed <= 0n) return "Keyring's record lists no price for its seller, so its fee cannot be checked";
+    if (e.price * 10_000n > listed * BigInt(10_000 + t.maxFeeBps)) return `its price is more than ${t.maxFeeBps / 100}% over the ${X.formatUsdg(listed)} USD Keyring lists for the seller (PRIORS_GATEWAY_MAX_FEE_BPS)`;
+    return null;
+  }
+
   // ---- One purchase under pay_url's guards (pay_url, pay_gateway) ------------------------------------------------
   /**
    * The payment pay_url and pay_gateway make, in serial()'s queue, once the tool's own checks have passed (its target,
@@ -2391,7 +2456,8 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
    * the request a payment kept for this purchase is sent again as; purchase: its X.purchaseKey; urlOnly (pay_url): the
    * key without the body; maxPrice, maxBorrow, useSavings, signer; payerOpts: the tool's own createPayer options;
    * pay(payer): the purchase; paidFor(r): what the first line says was paid for; notes(r), optional: the tool's own
-   * lines after the first }. Returns the answer.
+   * lines after the first; priors (pay_url): it may pay a seller's PRIORS; catalog (pay_gateway): a payment on file is
+   * held to Keyring's record and quote read again (keptCatalog) }. Returns the answer.
    */
   async function payPurchase(o, deadline, count, { add, reserveDay, landed, poolDay }) {
     const { who, same, target, url, init, purchase, urlOnly, maxPrice, signer, auto = false } = o;
@@ -2422,8 +2488,12 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     let signedNetwork = null; // where: Robinhood Chain (USDG) or Base (USDC)
     let signedAsset = null; // what: PRIORS, or the network's dollar token
     let beforeLine = ""; // [payee-before] the payee line PRIORS_PAYEE_CHECK=before read before the signature
+    const terms = payTerms(o); // what this call may pay, a new payment or one on file (GHSA-5w75)
     if (prior) {
       // A payment for this purchase is already out and still cashable: send that same one, never a second.
+      // It is held first to this call's terms (payTerms), counted or not, as a new 402 of this call would be: a payment
+      // signed and recorded, then never sent (a request lost before it reached the seller, a process that died between
+      // the record and the send, the Base recheck's), reaches its seller through the call that sends it (GHSA-5w75).
       // One this server did not count (another session's, one kept from before a restart, or one the
       // Base recheck refused that a failed write left on file) is held to the session cap and the day's limit first, and
       // counted then; and a payment on Base is sent again only while the float, less what is held for the payments
@@ -2431,6 +2501,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       const priorKey = JSON.stringify(prior.paymentHeaders);
       const stays = `Nothing was sent: that payment stays on file until ${when(prior.validBefore + X.SKEW_SECONDS)}.`;
       const onFileText = `A payment of ${money(prior.price, prior.network, prior.asset)} to ${prior.payTo} for this purchase was signed earlier and is on file`;
+      const outsideText = (why) => `${onFileText}, and ${why.replace(/\.$/, "")}. ${stays} A call for this purchase whose limits allow it sends that same payment, never a new one.`;
+      const outside = outsideTerms(prior, terms);
+      if (outside) throw new ToolError(outsideText(outside));
       // a payment in PRIORS counts against none of the USD caps: against PRIORS_PAY_PRIORS_TOTAL (0.23.1)
       if (counted.get(purchase) !== priorKey && !isPriors(prior)) {
         if (session.spent + prior.price > spendCap) throw new ToolError(`${onFileText}, and this server has not counted it: sending it would bring what ${signers} signed in this session to ${usd(session.spent + prior.price)}, above ${usd(spendCap)} (PRIORS_MAX_SPEND_USD). ${stays}`);
@@ -2447,6 +2520,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
         } catch (err) { throw new ToolError(`${onFileText}, and the Base float could not be read to check it before sending it again (${explain(err)}). ${stays} Call ${who} again in a moment.`); }
         if (float < held + prior.price) throw new ToolError(`${onFileText}. The wallet's Base float holds ${X.formatUsdg(float)} USDC, and ${X.formatUsdg(held)} of it is held for payments on Base signed before it or not settled yet, leaving less than its price. ${stays} wallet_balance shows the float; call ${who} again once it covers the payment.`);
       }
+      // the terms that need a read, last: the payee's check (PRIORS_PAYEE_CHECK=before), Keyring's record and quote
+      if (terms.payeeBefore) { const no = await keptPayee(prior, (line) => { beforeLine = line; }, deadline); if (no) throw new ToolError(outsideText(no)); }
+      if (o.catalog) { const no = await keptCatalog(o, terms, prior, deadline); if (no) throw new ToolError(outsideText(no)); }
       if (counted.get(purchase) !== priorKey) { add(isPriors(prior) ? "priors" : "spent", prior.price); counted.set(purchase, priorKey); }
       r = await X.createPayer({ signer, fetchImpl: payFetch, pendingRetries: 2, maxSleepMs: 10_000, timeoutMs: requestTimeoutMs, signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())), ...(sleep ? { sleep } : {}) }).resend(url, prior.paymentHeaders, init);
       r = { ...r, requirement: { payTo: prior.payTo }, paid: r.response.ok ? prior.price : 0n, borrowed: 0n, signed: prior, resent: true, network: prior.network, ...(r.response.ok ? { settlement: settlementOf(r.response) } : {}) };
@@ -2464,8 +2540,8 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       count("spent", maxPrice); count("borrowed", maxBorrow); // the most it may sign and borrow, until it ends (GHSA-cq9v)
       // pay_url's PRIORS (PRIORS_PAY_PRIORS_MAX): each payment within it, and all of them within what PRIORS_PAY_PRIORS_TOTAL
       // leaves, reserved until the call ends like the caps above (0.23.1); none left, the seller is paid in USDG
-      const priorsLeft = o.priors && priorsTotal !== null && priorsTotal > session.priors ? priorsTotal - session.priors : 0n;
-      const callPriors = priorsLeft < (priorsMax ?? 0n) ? priorsLeft : (priorsMax ?? 0n);
+      const priorsLeft = terms.maxPriors !== null && priorsTotal !== null && priorsTotal > session.priors ? priorsTotal - session.priors : 0n;
+      const callPriors = priorsLeft < (terms.maxPriors ?? 0n) ? priorsLeft : (terms.maxPriors ?? 0n);
       if (callPriors > 0n) count("priors", callPriors);
       let agentId;
       // auto: the agent is PRIORS_AGENT_ID (no read), and its checks run only once the wallet is short (beforeBorrow), so a
@@ -2475,7 +2551,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       const beforeBorrow = maxBorrow > 0n ? async ({ due }) => { if (auto) { await needController(agentId, "borrowed or signed"); await autoRepayCovers(agentId, due); } await poolDay("Nothing was borrowed or signed."); } : undefined;
       // The agent's own savings before a loan: once the 402 names the price, only what the wallet is short of.
       const topUp = o.useSavings && autoSavings && typeof credit.topUp === "function" ? (need) => topUpWithin(need, deadline) : undefined;
-      const payerOpts = { signer, maxPrice, maxBorrow, fetchImpl: payFetch, pendingRetries: 2, maxSleepMs: 10_000, timeoutMs: requestTimeoutMs, signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())), ...(sleep ? { sleep } : {}), ...(maxBorrow > 0n ? { pool: addresses.pool, agentId, ...v5 } : {}), ...(beforeBorrow ? { beforeBorrow } : {}), ...(auto && maxBorrow > 0n ? { termSeconds: AUTO_TERM_S, fitTerm: true } : {}), ...(topUp ? { topUp } : {}), ...(reserveOn && autopay ? { reserve: autopayReserve } : {}),
+      // the payer is given this call's terms (payTerms), as a payment on file is held to them: max_price_usd here, the
+      // networks and Keyring's pins in o.payerOpts, PRIORS_PAY_PRIORS_MAX in callPriors, the payee's check in beforePay
+      const payerOpts = { signer, maxPrice: terms.maxPrice, maxBorrow, fetchImpl: payFetch, pendingRetries: 2, maxSleepMs: 10_000, timeoutMs: requestTimeoutMs, signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())), ...(sleep ? { sleep } : {}), ...(maxBorrow > 0n ? { pool: addresses.pool, agentId, ...v5 } : {}), ...(beforeBorrow ? { beforeBorrow } : {}), ...(auto && maxBorrow > 0n ? { termSeconds: AUTO_TERM_S, fitTerm: true } : {}), ...(topUp ? { topUp } : {}), ...(reserveOn && autopay ? { reserve: autopayReserve } : {}),
         ...o.payerOpts, // the tool's own: Base for pay_url (when on), Keyring's gateway for pay_gateway
         ...(callPriors > 0n ? { prefer: "PRIORS", maxPriors: callPriors } : {}),
         // Recorded, then counted, when signed, at the price the payer checked and signed (a v1 requirement's `amount` is the
@@ -2492,7 +2570,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
           signedPrice = s.price; signedNetwork = s.network; signedAsset = s.asset ?? null; add(isPriors(s) ? "priors" : "spent", s.price); counted.set(purchase, JSON.stringify(e.paymentHeaders));
         } };
       // [payee-before] PRIORS_PAYEE_CHECK=before: the check of the payTo, before anything is read, borrowed or signed
-      if (payeeCheckBefore) payerOpts.beforePay = payeeBefore((line) => { beforeLine = line; });
+      if (terms.payeeBefore) payerOpts.beforePay = payeeBefore((line) => { beforeLine = line; });
       // [/payee-before]
       const payer = X.createPayer(payerOpts);
       // One-call Base (PRIORS_AUTO_BASE_USD, pay_url only): a Base seller's price the float is short of, refused before
@@ -2664,6 +2742,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       const purchase = await X.purchaseKey(new Request(runUrl, init));
       return payPurchase({ who: "pay_gateway", same: "the same service_id and input", target: `Keyring's gateway (POST ${runUrl} for ${service_id})`, url: runUrl, init, purchase, maxPrice, maxBorrow, auto, useSavings: use_savings, signer,
         payerOpts: { fetchImpl: noRedirect, gateway: { url: GATEWAY_URL, maxFeeBps: gatewayFeeBps, payTo: gatewayPayTo } },
+        catalog: true, // a payment on file is held to Keyring's record and quote, read again for this call (keptCatalog)
         pay: (payer) => payer.payViaGateway({ serviceId: service_id, ...(seller_url !== undefined ? { resource: seller_url } : {}), input: input ?? {} }),
         paidFor: () => `for service ${service_id} through Keyring's gateway`,
         // Keyring's quote and listing, once read (not on a payment sent again): the prices are the payer's checked numbers,

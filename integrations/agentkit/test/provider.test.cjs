@@ -1112,3 +1112,53 @@ test("checkPayee: a check that cannot be read refuses, nothing paid; the schema 
   assert.match(PayX402WithCreditSchema.shape.checkPayee.description, /Default false/);
 });
 // [/x402-check-before-pay]
+
+// ---- GHSA-5w75: a payment kept for a purchase is sent again only within the terms of the call that sends it -------
+// @priors/mcp's report (pay_url's prior branch), here in the provider's own: a payment signed and kept, then never
+// sent (its request lost before it reached the seller), was sent again by a later call for the same purchase with no
+// check of that call's maxPrice or checkPayee. A call outside them now sends nothing; the payment stays kept until it
+// expires, and a call within them sends that same payment, never a new one.
+/** The seller `seller`, with its paid requests lost `n` times before they reach it (the connection refused). */
+const lostFirst = (seller, n = 1) => async (input, init) => {
+  const r = new Request(input, init);
+  if (r.headers.get("payment-signature") && n-- > 0) { lostHeaders.push(r.headers.get("payment-signature")); throw new TypeError("fetch failed (connect ECONNREFUSED)"); }
+  return seller(input, init);
+};
+const lostHeaders = [];
+
+test("GHSA-5w75: a 1.00 payment kept for a purchase (its request lost before it reached the seller) is not sent by a call for that purchase at maxPrice 0.10; at 1.00 it is, the same payment [breaks if: a kept payment is sent past the call's maxPrice]", async () => {
+  paid.length = 0; lostHeaders.length = 0;
+  const p = priorsActionProvider(lostFirst(ask402("1000000")));
+  const w = wallet({ balanceOf: 5000000n });
+  const first = await p.payX402WithCredit(w, { url: URL_, agentId: 437, maxPrice: "1.00" });
+  assert.match(first, /\(the connection was lost\)/, first);
+  assert.equal(paid.length, 0, "it never reached the seller");
+  const low = await p.payX402WithCredit(w, { url: URL_, agentId: 437, maxPrice: "0.10" });
+  assert.match(low, /^Error: the payment of 1 USDG to 0x86727111a44084cc7a7c1c5d8ac4b0eca4d7db66 signed earlier for this purchase was not sent: it is above this call's maxPrice 0\.10\./, low);
+  assert.match(low, /stays kept until .*a call for this purchase within its terms sends that same payment, never a new one/s, low);
+  assert.equal(paid.length, 0, "nothing reached the seller");
+  const same = await p.payX402WithCredit(w, { url: URL_, agentId: 437, maxPrice: "1.00" });
+  assert.match(same, /No new payment was signed: the payment of 1 USDG .* was sent again\. \nPaid 1 USDG/s, same);
+  assert.equal(paid.length, 1);
+  assert.equal(paid[0].header, lostHeaders[0], "the payment signed first, sent once");
+});
+
+test("GHSA-5w75: checkPayee on a call that would send a kept payment checks its payee first: tied to an agent that defaulted, or the check unread, nothing is sent; a clean record, it is [breaks if: a kept payment skips the call's checkPayee]", async () => {
+  paid.length = 0; lostHeaders.length = 0; checked.length = 0;
+  let answer = checkAnswer([agentEntry(437, true, DEFAULT_437)]);
+  const p = priorsActionProvider(lostFirst(async (input, init) => withCheck(ask402("50000"), answer)(input, init)));
+  const w = wallet({ balanceOf: 1000000n });
+  assert.match(await p.payX402WithCredit(w, { url: URL_, agentId: 437, maxPrice: "0.10" }), /\(the connection was lost\)/);
+  assert.equal(checked.length, 0, "no check without checkPayee");
+  const dflt = await p.payX402WithCredit(w, { url: URL_, agentId: 437, maxPrice: "0.10", checkPayee: true });
+  assert.match(dflt, /^Error: the payment of 0\.05 USDG to 0x86727111a44084cc7a7c1c5d8ac4b0eca4d7db66 signed earlier for this purchase was not sent: Priors' check of 0x86727111a44084cc7a7c1c5d8ac4b0eca4d7db66 finds agent #437 .*which defaulted on a Priors loan/s, dflt);
+  answer = 503;
+  assert.match(await p.payX402WithCredit(w, { url: URL_, agentId: 437, maxPrice: "0.10", checkPayee: true }), /was not sent: Priors' check of 0x[0-9a-f]{40} could not be read/);
+  assert.equal(paid.length, 0, "nothing reached the seller");
+  answer = checkAnswer([agentEntry(5, false)]);
+  const ok = await p.payX402WithCredit(w, { url: URL_, agentId: 437, maxPrice: "0.10", checkPayee: true });
+  assert.match(ok, /No new payment was signed: .*\nPaid 0\.05 USDG/s, ok);
+  assert.equal(paid.length, 1);
+  assert.equal(paid[0].header, lostHeaders[0]);
+  assert.equal(checked.length, 3, "read before each call that would send it");
+});

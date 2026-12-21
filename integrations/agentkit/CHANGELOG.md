@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.1 (2026-12-21)
+
+A security fix: `pay_x402_with_priors_credit` sends a payment it kept for a purchase again only within the `maxPrice`
+and `checkPayee` of the call that sends it (0.2.3 to 0.4.0 are affected; below). It should be upgraded. It depends on
+`@priors/x402` 0.10.0, as 0.4.0 did. 0.4.0 is deprecated for it.
+
+- **A payment kept for a purchase is sent again only within the terms of the call that sends it** (a security fix;
+  0.2.3 and later are affected for `maxPrice`, 0.4.0 for `checkPayee`). `pay_x402_with_priors_credit` sends a payment it
+  signed for a purchase and has not seen settled again, rather than sign a second one, and did so before anything else,
+  with no check of the call that sends it. A payment signed and kept but never sent (its request lost before it reached
+  the seller) reached the seller for the first time through a later call for the same purchase whose `maxPrice` is below
+  it (a 1.00 USDG payment through a call at 0.10), or whose `checkPayee` refuses its payee. It is now held to that
+  call's `maxPrice` and, with `checkPayee`, to the payee's Priors record read first, as a payment the call signs is.
+  Outside them nothing is sent, the payment stays kept until it expires, and the answer says why; a call within them
+  sends that same payment, never a new one. Two cases in `test/provider.test.cjs`.
+
 ## 0.4.0 (2026-12-15)
 
 No security fix. One option, off by default: `checkPayee` (below). It depends on `@priors/x402` 0.10.0 (it depended on

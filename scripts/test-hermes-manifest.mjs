@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The Hermes package (integrations/hermes), token-neutral on @priors/mcp 0.25.2 (growth loop batch 34's EX).
+// The Hermes package (integrations/hermes), token-neutral on @priors/mcp (growth loop batch 34's EX).
 // NousResearch/hermes-agent#168793 (a pin bump to @priors/mcp 0.25.0) was closed on 2026-12-19 under their catalog rule
 // 20: the package "can preferentially select the project's own token for payments" (pay_url with PRIORS_PAY_PRIORS_MAX
 // set). "A token-neutral Hermes package is welcome in a fresh PR. Please also distinguish standalone settings from the ones
@@ -14,7 +14,7 @@
 //   5. the skill names no PRIORS payment and no PRIORS token; the README names them only in its "Fixed" table (its
 //      "Standalone only" table lists, by name, the two settings read only with PRIORS_TOKEN_ROUTERS on) and says that
 //      pay_url pays in USDG only;
-//   6. the README and the skill install @priors/mcp 0.25.2, and plugin.json's version is the skill's;
+//   6. the README and the skill install packages/mcp's version of @priors/mcp, and plugin.json's version is the skill's;
 //   7. behaviour: the env Hermes builds from this mcp.json (hermesChildEnv below), for a profile that sets
 //      PRIORS_PAY_PRIORS_MAX=25 in its .env AND through an external secret source (whose variables Hermes hands every
 //      stdio server), starts the real server, and pay_url pays a seller offering USDG and PRIORS in USDG; the same
@@ -56,8 +56,8 @@ import { USDG, TXH, MockRpc, mockPool } from "./fixtures/mock-keyring.mjs";
 const ROOT = new URL("../", import.meta.url).pathname;
 const HERMES = path.join(ROOT, "integrations/hermes");
 const read = (rel) => readFileSync(path.join(ROOT, rel), "utf8");
-/** The @priors/mcp version the package installs; it moves with each catalog pin. */
-const PIN = "0.25.2";
+/** The @priors/mcp version the package installs: packages/mcp's own, read here so that a pin round moves it with the package. */
+const PIN = JSON.parse(read("packages/mcp/package.json")).version;
 const FORWARDED_REQUIRED = ["PRIORS_JOIN", "PRIORS_SOCIAL", "PRIORS_SOCIAL_MAX_DAY", "PRIORS_MAX_SOCIAL_GAS_TOTAL"];
 const FIXED_EMPTY = ["PRIORS_PAY_PRIORS_MAX", "PRIORS_PAY_PRIORS_TOTAL", "PRIORS_TOKEN_ROUTERS"];
 

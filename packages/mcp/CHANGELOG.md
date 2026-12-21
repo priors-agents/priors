@@ -1,5 +1,33 @@
 # @priors/mcp changelog
 
+## 0.25.3 (2026-12-21)
+
+A security fix: `pay_url` and `pay_gateway` send a payment kept on file for a purchase again only within the terms of
+the call that sends it (every version from 0.1.4 to 0.25.2 is affected; below). An install that pays should be upgraded.
+`tools/list` and the instructions are 0.25.2's. It pins `@priors/x402` 0.11.3, as 0.25.2 did. 0.25.0 to 0.25.2 are
+deprecated for it.
+
+- **A payment kept on file is sent again only within the terms of the call that sends it** (a security fix; every
+  version from 0.1.4 is affected for `max_price_usd`, `pay_gateway`'s terms from 0.10.0, `PRIORS_PAYEE_CHECK=before`
+  from 0.22.4 and `PRIORS_PAY_PRIORS_MAX` from 0.23.0). `pay_url` and `pay_gateway` send a payment still out for the
+  same purchase again rather than sign a second one, and held it to the session cap, the day's limit, the PRIORS total
+  and the Base float only, and only when this server had not counted it. They never held it to the terms a new payment
+  of the same call is held to before anything is signed. A payment signed and recorded but never sent reaches its
+  seller for the first time through the call that sends it: one whose request was lost before it reached the seller,
+  one from a process that died between the record and the send, or one the Base recheck refused and could not take off
+  the file. A later call for the same purchase sent it past that call's own terms: a 1.00 USDG payment at the default
+  `max_price_usd` of 0.10. A payment on file is now held to every term the payer holds a new 402 of the call to,
+  counted or not: `max_price_usd`; a payment in PRIORS to `PRIORS_PAY_PRIORS_MAX` and only when it is set; the
+  networks the call pays on (`pay_gateway`: Robinhood Chain only); `PRIORS_GATEWAY_PAYTO`; and `PRIORS_PAYEE_CHECK=before`,
+  which reads the payee's check before it is sent again (until now a payment sent again was not checked, as the
+  README said). For `pay_gateway`, Keyring's record and quote are read again with the payer's own checks, stopped
+  before the run request: the call's `seller_url`, a seller not marked suspicious or testnet, the quote within
+  `max_price_usd` and `PRIORS_GATEWAY_MAX_FEE_BPS`, and the payment's own amount within `PRIORS_GATEWAY_MAX_FEE_BPS`
+  over the seller's listed price. Outside one of them nothing is sent, and the payment stays on file until it
+  expires, as with the session cap; the answer says which term refused it, and a call whose terms allow it sends that
+  same payment, never a new one. The terms are read in one place (`payTerms`) for a new payment and a payment on
+  file alike. `scripts/test-mcp-pay-kept.mjs`.
+
 ## 0.25.2 (2026-12-21)
 
 Two security fixes: `social_read` no longer checks or offers a hidden post's credit intent (0.25.0 and 0.25.1 are

@@ -28,7 +28,7 @@ repaying.
 
 | tool | what it does | needs the key |
 |---|---|---|
-| `pay_url(url, method?, body?, max_price_usd?, max_borrow_usd?, use_savings?)` | fetch an https URL, pay its x402 402 in USDG if the price is ≤ `max_price_usd` (default **$0.10**); once the 402 names the price, if the wallet is short it first takes the difference out of savings (unless `use_savings: false`), and borrows the gap only if `max_borrow_usd` is given. Refuses private and local addresses, never follows a redirect, answers within 45 s, and never signs a second payment for a purchase (the same method, URL and body) that is still pending, until its validBefore plus 60 s (a new call resends the same one, also after a restart, in a new session or from another session of the same wallet: see `PRIORS_STATE_DIR`) | yes |
+| `pay_url(url, method?, body?, max_price_usd?, max_borrow_usd?, use_savings?)` | fetch an https URL, pay its x402 402 in USDG if the price is ≤ `max_price_usd` (default **$0.10**); once the 402 names the price, if the wallet is short it first takes the difference out of savings (unless `use_savings: false`), and borrows the gap only if `max_borrow_usd` is given. Refuses private and local addresses, never follows a redirect, answers within 45 s, and never signs a second payment for a purchase (the same method, URL and body) that is still pending, until its validBefore plus 60 s (a new call resends the same one, also after a restart, in a new session or from another session of the same wallet: see `PRIORS_STATE_DIR`; (from 0.25.3) it is resent only within that call's terms, as a new payment would be paid: its `max_price_usd`, `PRIORS_PAY_PRIORS_MAX`, the networks it pays on and the payee's check when it is read before paying (below); otherwise nothing is sent and it stays on file until it expires) | yes |
 | `wallet_balance(address?)` | USDG and gas ETH of the wallet (or any address) | no (with `address`) |
 | `credit_status(agent_id?)` | line, drawn, available, backer, record, score, open loans and due dates; on a stock line, the stock tokens behind it, and `available` capped by what the stock vault lets it draw. (0.12.1) `available`, and a stock line's "can be drawn now", are 0 with the reason when every loan would be refused: a default marked on the owner's account (any line), or a stock line whose agent changed hands, defaulted or is frozen; from 0.21.3 (`@priors/x402` 0.9.0), also while the pool is paused, when the backer's hook refuses the smallest loan, or when the backer's free backing can't hold that loan's fee. (0.19.0) For an identity the registry knows with no Priors record yet, its next step: the routes to a first line that `line_options` on the hosted server reads, and the line board | no (with `agent_id`) |
 | `stock_assets(symbol?)` | the stock tokens the Priors stock vault accepts: live Chainlink price, whether it lends against each now (or why not: a sharp price move, a multiplier change, a paused or blocked token, or no room under the token's line cap), loan-to-value | no |
@@ -109,8 +109,8 @@ nothing is signed or borrowed. An address shared by several agents has no single
 it counts the same. A check that cannot be read within 5 s refuses the payment too, saying so: call again, or use `on`
 to read it after paying. Otherwise the payment goes on, and the same line follows its "Paid ..." line. An address with
 no record is paid, as most sellers have none yet. The refusal states a ledger fact, never a judgement of the seller.
-A payment already signed for the same purchase and sent again is not checked again (nothing new is signed), and that
-answer has no line; the move to Base `PRIORS_AUTO_BASE_USD` makes for a payment is preceded by the check, which is read
+A payment already signed for the same purchase is checked the same way before it is sent again (from 0.25.3), and its answer has
+the same line; the move to Base `PRIORS_AUTO_BASE_USD` makes for a payment is preceded by the check, which is read
 again before the payment after it.
 
 ## Savings
@@ -712,7 +712,10 @@ line covers such a seller with no Base float. Without that setting nothing chang
   minimum loan) when `max_borrow_usd` covers it; one money call at a time; the same session and daily caps
   (`pay_url` and `pay_gateway` count together); `PRIORS_PAY_HOSTS`, which must then list `keyring.vantis.sh`; and one
   payment per purchase (the same `service_id` and `input`), kept in `PRIORS_STATE_DIR` and sent again, never signed
-  twice.
+  twice. It is sent again (from 0.25.3) only within the call's terms, as a new payment would be paid: `max_price_usd`,
+  `PRIORS_GATEWAY_PAYTO`, and Keyring's record and quote read again (the call's `seller_url`, a seller not marked
+  suspicious or testnet, `PRIORS_GATEWAY_MAX_FEE_BPS` over the seller's listed price, the payment's own price
+  included); otherwise nothing is sent and it stays on file until it expires.
 - **It does not complete a purchase today: leave it off.** Live tries on 2026-10-21 read Keyring's 402 (x402 v2,
   `exact` USDG on Robinhood Chain, paid to `0xa68a4ee3fe22340dde776601a5f67cdcf996f9e9`), but Keyring answered every
   signed payment with another 402 or a 502: it reads the payment from `X-PAYMENT`, not the `PAYMENT-SIGNATURE` header
@@ -802,7 +805,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.25.2"],
+      "args": ["-y", "@priors/mcp@0.25.3"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -824,7 +827,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.25.2"],
+      "args": ["-y", "@priors/mcp@0.25.3"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -837,7 +840,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.25.2' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.25.3' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -945,7 +948,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.25.2"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.25.3"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -957,7 +960,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.25.2"]
+    args: ["-y", "@priors/mcp@0.25.3"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -984,7 +987,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.25.2 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.25.3 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

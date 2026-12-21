@@ -645,12 +645,38 @@ Inputs:
       const X = await x402();
       const me = walletProvider.getAddress() as Hex;
       const purchase = `${me.toLowerCase()} ${await X.purchaseKey(new Request(args.url, init()))}`;
+      // [x402-check-before-pay] checkPayee (growth loop batch 29's DP): the payee's Priors record by @priors/x402's
+      // priorsCheck (its rules and words: an address tied to an agent that defaulted is refused, and so is a check it
+      // cannot read; no record is paid). An @priors/x402 without priorsCheck (before 0.10.0) refuses too, never pays
+      // unchecked. Null when it allows paying `payTo` (or checkPayee is off), else why not; read for the payment this call
+      // signs and for a payment kept for the purchase alike (GHSA-5w75).
+      const payeeRefusal = async (X: Awaited<ReturnType<typeof x402>>, payTo: string): Promise<string | null> => {
+        if (!args.checkPayee) return null;
+        const check = (X as unknown as { priorsCheck?: (o: { fetchImpl: typeof fetch }) => (p: { payTo: string; signal?: AbortSignal }) => Promise<void> }).priorsCheck;
+        if (typeof check !== "function")
+          return "checkPayee needs @priors/x402 0.10.0 or later (priorsCheck), and the one installed has none. Nothing was borrowed or paid";
+        try {
+          await check({ fetchImpl: this.fetchImpl })({ payTo });
+          return null;
+        } catch (error) {
+          return String((error as { message?: unknown })?.message ?? error).replace(/^pay: /, "").replace(/\.$/, "");
+        }
+      };
+      // [/x402-check-before-pay]
       return await this.onePerWallet(walletProvider, async () => {
         // a payment signed for this purchase that may still settle is sent again, before anything is probed or borrowed
         const now = Math.floor(Date.now() / 1000);
         for (const [k, v] of unsettled) if (v.validBefore + X.SKEW_SECONDS <= now) unsettled.delete(k);
         const out = unsettled.get(purchase);
         if (out) {
+          // held first to the terms of this call, as the payment it would sign is (GHSA-5w75): one signed and kept, then
+          // never sent (its request lost before it reached the seller), reaches the seller through the call that sends
+          // it. Outside them nothing is sent, and it stays kept until it expires.
+          const why = out.price > maxPrice ? `it is above this call's maxPrice ${args.maxPrice}` : await payeeRefusal(X, out.payTo);
+          if (why) {
+            const until = new Date((out.validBefore + X.SKEW_SECONDS) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+            return guarded(`Error: the payment of ${usdg(out.price)} USDG to ${out.payTo} signed earlier for this purchase was not sent: ${why}. It stays kept until ${until}: a call for this purchase within its terms sends that same payment, never a new one. Nothing was paid.`);
+          }
           const r = await X.resend(args.url, out.paymentHeaders, { ...RESEND, init: init(), fetchImpl: this.fetchImpl, timeoutMs: X.DEFAULT_TIMEOUT_MS });
           if (r.response.ok) unsettled.delete(purchase);
           const first = out.borrowed ? `Its first attempt: ${out.borrowed}` : "\n";
@@ -716,21 +742,9 @@ Inputs:
         } catch {
           return "Error: x402 would not sign the requirement this URL asks for. Nothing was borrowed or paid.";
         }
-        // [x402-check-before-pay] checkPayee (growth loop batch 29's DP): the payee's Priors record, read before anything
-        // is read, borrowed or signed, by @priors/x402's priorsCheck (its rules and words: an address tied to an agent that
-        // defaulted is refused, and so is a check it cannot read; no record is paid). An @priors/x402 without priorsCheck
-        // (before 0.10.0) refuses too, never pays unchecked.
-        if (args.checkPayee) {
-          const check = (X as unknown as { priorsCheck?: (o: { fetchImpl: typeof fetch }) => (p: { payTo: string; signal?: AbortSignal }) => Promise<void> }).priorsCheck;
-          if (typeof check !== "function")
-            return "Error: checkPayee needs @priors/x402 0.10.0 or later (priorsCheck), and the one installed has none. Nothing was borrowed or paid.";
-          try {
-            await check({ fetchImpl: this.fetchImpl })({ payTo });
-          } catch (error) {
-            const words = String((error as { message?: unknown })?.message ?? error).replace(/^pay: /, "");
-            return `Error: ${words}.`;
-          }
-        }
+        // [x402-check-before-pay] checkPayee: the payee's Priors record, read before anything is read, borrowed or signed
+        const refused = await payeeRefusal(X, payTo);
+        if (refused) return `Error: ${refused}.`;
         // [/x402-check-before-pay]
         const balance = (await walletProvider.readContract({
           address: USDG,
