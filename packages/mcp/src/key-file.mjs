@@ -149,28 +149,58 @@ export function securePathProblem(file, st, fs) {
  * nothing (GHSA-52gp). `dir` must belong to this user with no group or other write bit; each directory above it,
  * on the path as given and as resolved, must belong to root or this user with no group or other write bit unless it
  * is sticky (/tmp is): OpenSSH's rule, since a user's primary group can be shared (macOS's staff). `fs` needs
- * realpathSync and statSync; `uid` is this process's.
+ * realpathSync and statSync; `uid` is this process's. The first of stateDirFaults's, in words.
  */
-export function stateDirProblem(dir, { fs, uid }) {
+export function stateDirProblem(dir, at) {
+  const [f] = stateDirFaults(dir, at);
+  if (!f) return null;
+  const mode = () => (f.mode & 0o7777).toString(8).padStart(4, "0");
+  if (!f.above) return f.code ? `it could not be checked (${f.code})` : f.mode === undefined ? `it belongs to another user (uid ${f.uid})` : `other users can write to it (mode ${mode()})`;
+  if (f.code) return `the directory ${f.dir} above it could not be checked (${f.code})`;
+  return f.mode === undefined ? `the directory ${f.dir} above it belongs to another user (uid ${f.uid})` : `other users can write to the directory ${f.dir} above it (mode ${mode()})`;
+}
+
+/**
+ * The same rule, with everything that fails it: [] when `dir` passes, else one entry per folder at fault, `dir` first,
+ * { dir, above, uid, mode | code }: `above` for a folder above it, `mode` when other users can write to it (else it
+ * belongs to another user), `code` when it could not be checked. A folder reached by two names (a symlinked home) is
+ * named once, as given.
+ */
+export function stateDirFaults(dir, { fs, uid }) {
   let real, st;
-  try { real = fs.realpathSync(dir); st = fs.statSync(real); } catch (e) { return `it could not be checked (${e?.code || "error"})`; }
-  if (st.uid !== uid) return `it belongs to another user (uid ${st.uid})`;
-  if ((st.mode & 0o022) !== 0) return `other users can write to it (mode ${(st.mode & 0o7777).toString(8).padStart(4, "0")})`;
+  try { real = fs.realpathSync(dir); st = fs.statSync(real); } catch (e) { return [{ dir, above: false, code: e?.code || "error" }]; }
+  const own = st.uid !== uid ? [{ dir, above: false, uid: st.uid }] : (st.mode & 0o022) !== 0 ? [{ dir, above: false, uid, mode: st.mode }] : [];
+  return [...own, ...faultsAbove([...chainOf(dir, fs), real], { fs, uid })];
+}
+
+/** The rule's part on the folders above, for a `dir` that is not there yet: what fails it from its nearest existing
+ *  folder up, so that a records folder is made only where it would pass. */
+export function missingDirFaults(dir, { fs, uid }) {
+  let at = path.posix.dirname(dir), real;
+  while (!fs.existsSync(at) && at !== path.posix.dirname(at)) at = path.posix.dirname(at);
+  try { real = fs.realpathSync(at); } catch (e) { return [{ dir: at, above: true, code: e?.code || "error" }]; }
+  return faultsAbove([path.posix.join(at, "x"), path.posix.join(real, "x")], { fs, uid });
+}
+
+function faultsAbove(paths, { fs, uid }) {
   const dirs = [];
-  for (const p of [...chainOf(dir, fs), real]) {
+  for (const p of paths) {
     for (let d = path.posix.dirname(p); ; d = path.posix.dirname(d)) {
       if (!dirs.includes(d)) dirs.push(d);
       if (d === path.posix.dirname(d)) break;
     }
   }
+  const out = [], seen = new Set();
   for (const d of dirs) {
     let ds;
-    try { ds = fs.statSync(d); } catch (e) { return `the directory ${d} above it could not be checked (${e?.code || "error"})`; }
+    try { ds = fs.statSync(d); } catch (e) { out.push({ dir: d, above: true, code: e?.code || "error" }); continue; }
+    if (seen.has(`${ds.dev}:${ds.ino}`)) continue;
+    seen.add(`${ds.dev}:${ds.ino}`);
     const sticky = (ds.mode & 0o1000) !== 0;
-    if (ds.uid !== 0 && ds.uid !== uid) return `the directory ${d} above it belongs to another user (uid ${ds.uid})`;
-    if (!sticky && (ds.mode & 0o022) !== 0) return `other users can write to the directory ${d} above it (mode ${(ds.mode & 0o7777).toString(8).padStart(4, "0")})`;
+    if (ds.uid !== 0 && ds.uid !== uid) out.push({ dir: d, above: true, uid: ds.uid });
+    else if (!sticky && (ds.mode & 0o022) !== 0) out.push({ dir: d, above: true, uid: ds.uid, mode: ds.mode });
   }
-  return null;
+  return out;
 }
 
 /** The absolute path PRIORS_KEY_FILE names on `platform` (~ expanded), or a problem. */

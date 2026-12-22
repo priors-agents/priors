@@ -20,6 +20,7 @@ import { z } from "zod";
 import * as SO from "./social.mjs";
 import * as SF from "./social-facts.mjs"; // [social-share] the house's facts and check (sdk/social-facts.mjs byte for byte)
 import * as S from "./store.mjs";
+import { receiptBy, sendKnown } from "./sent.mjs";
 
 /** PRIORS_SOCIAL_MAX_DAY's default: 10 posts a UTC day, the cap Go mode's sponsored posts have too. */
 export const DEFAULT_SOCIAL_MAX_DAY = 10;
@@ -466,14 +467,16 @@ export function registerSocialTools({ tool, serial, needWallet, provider, ToolEr
       const data = SO.postData({ manifest: made.manifest, root, parent, agentId: agent.id, intent: made.intent });
       const est = BigInt(await rpc("eth_estimateGas", [{ from: me, to: address, data }]));
       const limit = est + est / 5n;
-      if (gasSpent + Number(limit) > gasTotal) throw new ToolError(`the post needs up to ${gasText(limit)} gas, which would bring what social_post spent while this server runs to ${gasText(gasSpent + Number(limit))} gas, above PRIORS_MAX_SOCIAL_GAS_TOTAL (${gasText(gasTotal)} gas; ${gasText(gasSpent)} spent). The operator can raise it and restart the server. ${NOTHING}`);
       const maxFee = BigInt(await rpc("eth_gasPrice", [])) * 2n;
       const balance = BigInt(await rpc("eth_getBalance", [me, "latest"]));
+      // nothing is awaited from the total's check to the count: a call still running once its hold has ended runs beside
+      // later ones (server.mjs serial)
+      if (gasSpent + Number(limit) > gasTotal) throw new ToolError(`the post needs up to ${gasText(limit)} gas, which would bring what social_post spent while this server runs to ${gasText(gasSpent + Number(limit))} gas, above PRIORS_MAX_SOCIAL_GAS_TOTAL (${gasText(gasTotal)} gas; ${gasText(gasSpent)} spent). The operator can raise it and restart the server. ${NOTHING}`);
       if (balance < limit * maxFee) throw new ToolError(`this wallet holds ${ethers.formatEther(balance)} ETH on Robinhood Chain, and the post may take up to ${ethers.formatEther(limit * maxFee)} ETH of gas (${gasText(limit)} gas): add ETH and post again. ${NOTHING}`);
       gasSpent += Number(limit);
-      const tx = await wallet.sendTransaction({ to: address, data, value: 0n, type: 2, gasLimit: limit, maxFeePerGas: maxFee, maxPriorityFeePerGas: 0n });
-      let r = null;
-      while (!r && Date.now() < deadline - 2_000) { r = await rpc("eth_getTransactionReceipt", [tx.hash]); if (!r) await new Promise((ok) => setTimeout(ok, 250)); }
+      // from here the post may be out: an answer lost is never "nothing was sent" (./sent.mjs)
+      const tx = { hash: await sendKnown(wallet, rpc, { to: address, data, value: 0n, type: 2, gasLimit: limit, maxFeePerGas: maxFee, maxPriorityFeePerGas: 0n }) };
+      const r = await receiptBy(rpc, tx.hash, deadline - 2_000);
       if (!r) throw new ToolError(`no receipt yet for the post (tx ${tx.hash}): it may still land. Do not post it again; social_read shows it once it is mined.`);
       const used = Number(BigInt(r.gasUsed));
       gasSpent += used - Number(limit);

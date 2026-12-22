@@ -15,6 +15,8 @@
 //     the most the chain can charge it) held to what is left before it is signed, as pq_bind and social_post hold
 //     theirs: the floor is an estimate (an encrypted manifest is longer than it allows, and 4663 charges L1's part over
 //     the calldata floor), so a file is refused at the transaction that would pass the total, its earlier ones paid.
+//     A call still running once its hold has ended runs beside later ones (server.mjs serial): the total is one count,
+//     each limit added to it in the same step as its check, and a call only ever adds or takes back its own part.
 // [ei] 0.24.0 (growth loop batch 32's EI): an agent finds its own files again from its key alone.
 //   - list_files (with PRIORS_STORE on, read-only) reads the pointer in this wallet's own ERC-8004 identity (metadata
 //     "priors-store", docs/STORAGE.md "The pointer", the format Go mode's Storage tab writes): PRIORS_AGENT_ID when this
@@ -30,6 +32,7 @@ import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { ethers } from "ethers";
 import { z } from "zod";
 import * as S from "./store.mjs";
+import { receiptBy, sendKnown } from "./sent.mjs";
 
 /** PRIORS_MAX_STORE_GAS_TOTAL's default: about 730 KB stored a process, about what one call writes at the pace. */
 export const DEFAULT_STORE_GAS_TOTAL = 30_000_000;
@@ -161,13 +164,11 @@ export function registerStoreTools({ tool, serial, needWallet, provider, ToolErr
   }
   const secp = S.ethersSecp(ethers);
   const rpc = (method, params) => provider.send(method, params);
-  async function receiptOf(hash) {
-    for (let i = 0; i < 480; i++) {
-      const r = await rpc("eth_getTransactionReceipt", [hash]);
-      if (r) return r;
-      await new Promise((ok) => setTimeout(ok, 250));
-    }
-    throw new ToolError(`no receipt for ${hash} after 2 minutes: it may still land. Do not store the file again; read_file it by that hash later.`);
+  /** The receipt of `hash` within 2 minutes and the call's own `deadline`; none is a NO_RECEIPT error. */
+  async function receiptOf(hash, deadline) {
+    const r = await receiptBy(rpc, hash, Math.min(Date.now() + 120_000, deadline - 2_000));
+    if (r) return r;
+    throw Object.assign(new Error(`no receipt for ${hash}`), { code: "NO_RECEIPT" });
   }
 
   // [ei] ---- this wallet's own identity and its pointer ----
@@ -211,7 +212,7 @@ export function registerStoreTools({ tool, serial, needWallet, provider, ToolErr
   }
   /** After the manifest is mined: one setMetadata(agent, "priors-store", its place) from this wallet, its gas limit inside
    *  what PRIORS_MAX_STORE_GAS_TOTAL leaves with the hold given back. { saved, agent, tx?, gas?, why? }. */
-  async function savePointer(plan, at, w, from) {
+  async function savePointer(plan, at, w, from, deadline) {
     if (plan.id === null) return { saved: false, agent: null, why: plan.why };
     const agent = Number(plan.id);
     const data = REG.encodeFunctionData("setMetadata", [plan.id, S.META_KEY, S.encodePointer(at)]);
@@ -219,13 +220,12 @@ export function registerStoreTools({ tool, serial, needWallet, provider, ToolErr
     try {
       const est = BigInt(await rpc("eth_estimateGas", [{ from, to: registry, data }]));
       limit = est + est / 5n;
-      if (gasSpent - POINTER_GAS + Number(limit) > gasTotal) { gasSpent -= POINTER_GAS; return { saved: false, agent, why: `its transaction's gas limit (${Number(limit).toLocaleString("en-US")}) would pass PRIORS_MAX_STORE_GAS_TOTAL` }; }
       const price = BigInt(await rpc("eth_gasPrice", []));
+      if (gasSpent - POINTER_GAS + Number(limit) > gasTotal) { gasSpent -= POINTER_GAS; return { saved: false, agent, why: `its transaction's gas limit (${Number(limit).toLocaleString("en-US")}) would pass PRIORS_MAX_STORE_GAS_TOTAL` }; }
+      gasSpent += Number(limit) - POINTER_GAS; // its limit held from its check, whatever the node answers, until the chain says what it charged
       sending = true;
-      const tx = await w.sendTransaction({ to: registry, data, value: 0n, type: 2, gasLimit: limit, maxFeePerGas: price * 2n, maxPriorityFeePerGas: 0n });
-      hash = tx.hash;
-      gasSpent += Number(limit) - POINTER_GAS; // sent: its limit held until the chain says what it charged
-      const r = await receiptOf(hash);
+      hash = await sendKnown(w, rpc, { to: registry, data, value: 0n, type: 2, gasLimit: limit, maxFeePerGas: price * 2n, maxPriorityFeePerGas: 0n });
+      const r = await receiptOf(hash, deadline);
       gasSpent += Number(BigInt(r.gasUsed)) - Number(limit);
       if (BigInt(r.status) !== 1n) return { saved: false, agent, tx: hash, why: `its setMetadata, tx ${hash}, failed on chain` };
       return { saved: true, agent, tx: hash, gas: Number(BigInt(r.gasUsed)) };
@@ -295,37 +295,47 @@ export function registerStoreTools({ tool, serial, needWallet, provider, ToolErr
     // the gas this server's writes may spend while it runs: the file's floor gas held to it, counted before the first
     // chunk goes (a write that fails part way stays counted: its chunks may have mined), then what the chain charged
     // ([ei] and the pointer's hold with it)
-    const fileNeed = floorGas(bytes.length, encrypt), need = fileNeed + hold, before = gasSpent;
+    const fileNeed = floorGas(bytes.length, encrypt), need = fileNeed + hold;
     if (gasSpent + need > gasTotal) throw new ToolError(`${hold ? "this file and its pointer need" : "this file needs"} about ${need.toLocaleString("en-US")} gas, which would bring what store_file spent while this server runs to ${(gasSpent + need).toLocaleString("en-US")} gas, above PRIORS_MAX_STORE_GAS_TOTAL (${gasTotal.toLocaleString("en-US")} gas; ${gasSpent.toLocaleString("en-US")} spent). The operator can raise it and restart the server. Nothing was sent.`);
     gasSpent += need;
     const from = await wallet.getAddress();
     // [adv-1220-jxx9] each transaction's gas limit held to what PRIORS_MAX_STORE_GAS_TOTAL leaves (the pointer's hold
-    // kept) before it is signed: `signed`, the limits of this file's transactions sent so far, the most they can cost
-    let signed = 0;
+    // kept) before it is signed: `signed`, the limits of this file's transactions sent so far, the most they can cost;
+    // `held`, this file's own part of gasSpent (the pointer's hold apart): its floor, or `signed` once that is more
+    let signed = 0, held = fileNeed;
     const sent = [];
     const send = async (data) => {
       const gas = BigInt(await rpc("eth_estimateGas", [{ from, to: S.SINK, data }]));
       const limit = gas + gas / 10n;
-      if (before + signed + Number(limit) + hold > gasTotal) {
-        const what = sent.length ? `The file is not stored: its ${sent.length === 1 ? "transaction" : `${sent.length} transactions`} sent already (${sent.join(", ")}) ${sent.length === 1 ? "is" : "are"} paid, within the total; nothing else was sent.` : "Nothing was sent.";
-        throw new ToolError(`this file's next transaction needs a gas limit of ${Number(limit).toLocaleString("en-US")}, which would bring what store_file may spend while this server runs to ${(before + signed + Number(limit) + hold).toLocaleString("en-US")} gas${hold ? " with its pointer's hold" : ""}, above PRIORS_MAX_STORE_GAS_TOTAL (${gasTotal.toLocaleString("en-US")} gas; ${before.toLocaleString("en-US")} spent before this file). ${what} The operator can raise it and restart the server.`);
-      }
       const price = BigInt(await rpc("eth_gasPrice", []));
+      const more = Math.max(0, signed + Number(limit) - held);
+      if (gasSpent + more > gasTotal) {
+        const what = sent.length ? `The file is not stored: its ${sent.length === 1 ? "transaction" : `${sent.length} transactions`} sent already (${sent.join(", ")}) ${sent.length === 1 ? "is" : "are"} paid, within the total; nothing else was sent.` : "Nothing was sent.";
+        throw new ToolError(`this file's next transaction needs a gas limit of ${Number(limit).toLocaleString("en-US")}, which would bring what store_file may spend while this server runs to ${(gasSpent + more).toLocaleString("en-US")} gas${hold ? " with its pointer's hold" : ""}, above PRIORS_MAX_STORE_GAS_TOTAL (${gasTotal.toLocaleString("en-US")} gas; ${(gasSpent - held - hold).toLocaleString("en-US")} spent outside this file). ${what} The operator can raise it and restart the server.`);
+      }
+      gasSpent += more; // in the same step as its check: nothing is awaited between the two
+      held += more;
       signed += Number(limit);
-      const tx = await wallet.sendTransaction({ to: S.SINK, data, value: 0n, type: 2, gasLimit: limit, maxFeePerGas: price * 2n, maxPriorityFeePerGas: 0n });
+      const tx = { hash: await sendKnown(wallet, rpc, { to: S.SINK, data, value: 0n, type: 2, gasLimit: limit, maxFeePerGas: price * 2n, maxPriorityFeePerGas: 0n }) };
       sent.push(tx.hash);
-      const r = await receiptOf(tx.hash);
+      const r = await receiptOf(tx.hash, deadline).catch((e) => { throw e.code === "NO_RECEIPT" ? new ToolError(notSeen(tx.hash)) : e; });
       if (BigInt(r.status) !== 1n) throw new ToolError(`${tx.hash} failed on chain. The file is not stored.`);
       return { hash: tx.hash, blockNumber: Number(BigInt(r.blockNumber)), index: Number(BigInt(r.transactionIndex)), gasUsed: Number(BigInt(r.gasUsed)) };
     };
+    // what went out before a write stopped, said whatever stopped it (./sent.mjs)
+    const parts = Math.ceil((bytes.length + (encrypt ? 16 : 0)) / S.AGENT_CHUNK_BYTES);
+    const paidBefore = (list) => (list.length ? ` Sent before it and paid: ${list.join(", ")}.` : "");
+    const notSeen = (hash) => (sent.length > parts
+      ? `no receipt yet for the file's manifest (tx ${hash}): it may still land, and the file is stored once it does. Do not store the file again; read_file it by that hash in a minute.${paidBefore(sent.slice(0, -1))}`
+      : `no receipt yet for part ${sent.length} of ${parts} of the file (tx ${hash}): it may still land, but the file is not stored, as nothing more was sent. Storing it again pays for every part again; https://robinhoodchain.blockscout.com/tx/${hash} shows whether it landed.${paidBefore(sent.slice(0, -1))}`);
     const fileName = name ?? (path !== undefined ? basename(path) : "file");
     let res;
     try {
       res = await S.storeFile({ send, bytes, name: fileName, encrypt, wrap: encrypt ? S.eciesWrapper(new ethers.SigningKey(key).publicKey, secp) : undefined, ...(sleep ? { sleep } : {}), ...(plan && plan.prev ? { prev: plan.prev } : {}) });
-    } catch (e) { gasSpent = before + Math.max(fileNeed, signed); throw e; } // [ei] no manifest mined, so no pointer goes: its hold given back; [adv-1220-jxx9] what was signed stays counted
-    gasSpent += res.gas - fileNeed; // what the chain charged, in place of the floor held for it
+    } catch (e) { gasSpent -= hold; if (!sent.length || e instanceof ToolError) throw e; throw new ToolError(`${String(e?.shortMessage || e?.message || e).slice(0, 160)}. The file is not stored: ${sent.length === 1 ? "its transaction" : `its ${sent.length} transactions`} sent already (${sent.join(", ")}) ${sent.length === 1 ? "is" : "are"} paid; nothing else was sent.`); } // [ei] no manifest mined, so no pointer goes: its hold given back; [adv-1220-jxx9] what was signed stays counted (`held`)
+    gasSpent += res.gas - held; // what the chain charged, in place of what was held for it
     // [ei] the manifest is mined (send read its receipt, status 1): now, and only now, its place in the identity
-    const kept = plan ? await savePointer(plan, res.at, wallet, from) : null;
+    const kept = plan ? await savePointer(plan, res.at, wallet, from, deadline) : null;
     const chunks = res.manifest.chunks.length;
     // [ek] a file in clear, with PRIORS_STORE_LINK: its public read page (an encrypted one has none: it is private)
     const page = link && !encrypt ? `${link}${S.linkPath(res.at)}` : null;

@@ -29,7 +29,9 @@ if (argv[0] === "link-wallet") {
     const server = await createPriorsMcpServer({ deps: { key: keyed } });
     await server.connect(new StdioServerTransport());
     const wallet = keyed.problem ? `no wallet: ${keyed.problem}; read-only tools only` : keyed.key ? `wallet configured from ${keyed.source}` : "no PRIORS_KEY_FILE or PRIORS_KEY, read-only tools only";
-    process.stderr.write(`priors-mcp ${VERSION} ready: ${wallet}, ${process.env.PRIORS_RPC ? "custom RPC" : "public RPC"}\n`);
+    const rpc = process.env.PRIORS_RPC ? "custom RPC" : "public RPC";
+    // a records folder it can't use refuses every money tool: said here first, not at the first payment
+    process.stderr.write(`priors-mcp ${VERSION} ready: ${server.stateProblem ? `read-only tools only, ${rpc}. ${server.stateProblem}.` : `${wallet}, ${rpc}`}\n`);
   } catch (e) {
     // Configuration errors only (bad PRIORS_MAX_* values); the message never includes the key.
     let m = String(e?.message || e);

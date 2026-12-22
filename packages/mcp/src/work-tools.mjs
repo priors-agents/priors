@@ -127,6 +127,8 @@ export function registerWorkTools({ tool, ToolError, fetchImpl, url, wallet, key
     const r = await fetchImpl(url + path, { ...init, signal: AbortSignal.timeout(10_000) });
     let j = null;
     try { j = await r.json(); } catch (_) { j = null; }
+    // a 5xx with no JSON is the way to the board's, not the board's: it may have kept the message (never "not recorded")
+    if (body !== undefined && r.status >= 500 && !isObj(j)) throw new Error(`HTTP ${r.status}`);
     return { status: r.status, body: isObj(j) ? j : null };
   }
   const why = (res) => `${res.body && typeof res.body.error === "string" && res.body.error.trim() ? clean(res.body.error, 300) : "it gave no reason"} (HTTP ${res.status}${res.body && CODE.test(String(res.body.code)) ? `, "${res.body.code}"` : ""})`;

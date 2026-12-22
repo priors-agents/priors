@@ -1,5 +1,70 @@
 # @priors/mcp changelog
 
+## 0.26.1 (2026-12-22)
+
+A security fix in `store_file`, `pq_bind` and `social_post`, only with `PRIORS_STORE=on`, `PRIORS_PQ=on` or
+`PRIORS_SOCIAL=on` (each off by default; unset, nothing of it is reached): when a call ran on past the time it holds
+later ones, the server could spend more gas, in this wallet's ETH, than `PRIORS_MAX_STORE_GAS_TOTAL`,
+`PRIORS_MAX_PQ_GAS_TOTAL` or `PRIORS_MAX_SOCIAL_GAS_TOTAL` allows. `store_file` is affected from 0.25.2 to 0.26.0, its
+pointer (`PRIORS_STORE_POINTER=on`) and `pq_bind` from 0.24.0 to 0.26.0, `social_post` from 0.25.0 to 0.26.0. An install
+with one of these settings on should be upgraded. 0.24.0 to 0.26.0 are deprecated for it.
+
+Two more fixes: on an ordinary Ubuntu account every tool that moves money refused (0.8.3 to 0.26.0), and some answers
+said that nothing was sent when a transaction may have been (which tools and versions: below). There is no new tool and
+no new setting: `tools/list` is 0.26.0's, and so are the instructions unless the records folder is refused. It pins
+`@priors/x402` 0.11.3, as 0.26.0 did.
+
+- **Three gas totals could be passed when a call outlived its hold** (a security fix; only with `PRIORS_STORE=on`,
+  `PRIORS_PQ=on` or `PRIORS_SOCIAL=on`, all off by default). A money call that has not ended after 45 seconds holds the
+  later ones for 2 minutes more; one still running after that (a node that stalls or drops a transaction) runs beside
+  them. `store_file` (0.25.2 to 0.26.0) kept a copy of the gas spent when it began and wrote it back when it failed, which
+  erased what the files stored meanwhile had spent of `PRIORS_MAX_STORE_GAS_TOTAL`: as much again could then be spent.
+  `store_file`'s pointer (0.24.0 to 0.26.0, with `PRIORS_STORE_POINTER=on`), `pq_bind` (0.24.0 to 0.26.0,
+  `PRIORS_MAX_PQ_GAS_TOTAL`) and `social_post` (0.25.0 to 0.26.0, `PRIORS_MAX_SOCIAL_GAS_TOTAL`) checked their total,
+  then read the node, and only then counted, so two such calls could both pass one check. Each total is now one count: a
+  transaction's gas limit is added to it in the same step as its check, before it is signed, and a call adds or takes
+  back its own part only. A transaction whose answer was lost stays counted at its gas limit.
+  `scripts/test-mcp-call-budget.mjs`.
+- **The default records folder works on an ordinary Ubuntu account** (0.8.3 to 0.26.0). There `~/.local` can be written
+  to by the user's own group (umask 0002), so the rule on the records folder failed and every tool that moves money
+  refused. With `PRIORS_STATE_DIR` unset, on Linux, a wallet with no records yet now keeps them in `~/.priors-mcp` (0700)
+  when `~/.local/state/priors-mcp` fails the rule only because of a folder above it. The rule itself is the same for
+  every folder. A folder that holds records stays the one used: one that no longer passes is refused with the command
+  that mends it, and records in both folders are refused. macOS and Windows keep the usual folder. `PRIORS_STATE_DIR`,
+  when set, is checked as before and nothing falls back.
+- **`~/.priors-mcp/in-use`**: on Linux, the first server with a wallet leaves this link, which says which of the two
+  folders the account's servers use, also where that is the usual one. It is made once, so servers started together
+  agree, and someone who can write to `~/.local` cannot make a server start from nothing by moving the records away.
+  Keep it. An account where it can't be made goes on with the usual folder.
+- **A refused records folder is said at once, with its remedy.** One sentence names every folder at fault and one command
+  that closes those that are yours (`chmod g-w,o-w ...`, quoted for a shell), and says whose the others are. It is on the
+  server's first stderr line, which said "ready: wallet configured", and first in the instructions, as well as in each
+  money tool's answer.
+- Give every client of a wallet this version: 0.26.0 and older know only the usual folder, so one of them beside this
+  version could count apart once `~/.local` is closed. The next start of this version then finds records in both folders
+  and refuses. `scripts/test-mcp-state-folder.mjs`.
+- **Once a transaction may be out, no answer says that nothing was sent.** A node's answer can be lost after it took a
+  transaction, and a receipt can go unread; some tools then answered as if nothing had gone out, or with the node's bare
+  error, and a call made again could send again. A transaction's hash is now known before it is broadcast, a receipt read
+  that fails is asked again while the call has time, and only a node's refusal for funds of a transaction it doesn't know
+  is answered as nothing sent. Otherwise the answer names the hash and what to check.
+  - `social_post` (0.25.0 to 0.26.0, with `PRIORS_SOCIAL=on`): one failed read of the receipt was answered "Nothing was
+    sent. Try again in a minute.", and an agent that did posted twice.
+  - `line_back_own` (0.20.0 to 0.26.0, with `PRIORS_LINE_BOARD=on`): when its receipt was not read, it said that the pool
+    refuses a second consent. Each call signs a new one, so a second call added a second line to the first. The next call
+    for that agent now reads the first transaction before it sends anything, and says so when that line went through.
+  - `store_file` (0.23.0 to 0.26.0, with `PRIORS_STORE=on`) and `pq_bind` (0.24.0 to 0.26.0, with `PRIORS_PQ=on`) gave the
+    node's error alone after a transaction that may be out.
+  - `repay` with `all: true` (0.1.0 to 0.26.0) listed a loan whose repayment's answer was lost as still open. It is now
+    said first, and the answer is an error.
+  - `pay_url`'s move to Base (0.21.0 to 0.26.0, with `PRIORS_AUTO_BASE_USD`) said that nothing was signed after an approval
+    that may be out, and `start` (0.22.0 to 0.26.0, with `PRIORS_JOIN=on`) said it after its registration.
+  - `line_ask` and `line_take` (0.19.0 to 0.26.0), `line_offer` (0.20.0 to 0.26.0), `work_take` and `work_deliver` (0.21.0
+    to 0.26.0) took a board's bare 5xx for a refusal: the message may be listed, and the answer says so.
+  - The other tools that send now name the hash too, also when a call runs out of time; a payment whose answer is lost
+    names its authorization's nonce, and `return_to_robinhood` Relay's request.
+  `scripts/test-mcp-sent-unread.mjs`.
+
 ## 0.26.0 (2026-12-22)
 
 A security fix in `social_post` and `social_read`, only with `PRIORS_SOCIAL=on` (unset, the default, nothing of it is

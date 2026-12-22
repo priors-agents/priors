@@ -33,6 +33,7 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { ethers } from "ethers";
 import * as PQ from "./pq-binding.mjs";
+import { receiptBy, refused } from "./sent.mjs";
 
 /** The parameter set pq_bind makes (FIPS 205, SHA2, category 1, small signatures). */
 export const ALGORITHM = "SLH-DSA-SHA2-128s";
@@ -181,14 +182,6 @@ export function registerPqTools({ tool, serial, needWallet, provider, ToolError,
     }
     if (!ds.isDirectory() || (ds.mode & 0o022) !== 0 || (typeof process.getuid === "function" && ds.uid !== process.getuid())) throw new ToolError(`PRIORS_PQ_DIR (${dir}) is not a directory of this user's that only this user can write to (mode ${(ds.mode & 0o777).toString(8)}): another user could remove or replace the key's file, or leave a record there for pq_bind to read. chmod 700 it, or name another. ${kept}`);
   }
-  async function receiptOf(hash, deadline) {
-    while (Date.now() < deadline - 2_000) {
-      const r = await rpc("eth_getTransactionReceipt", [hash]);
-      if (r) return r;
-      await new Promise((ok) => setTimeout(ok, 250));
-    }
-    return null;
-  }
 
   /** The answer for a binding the chain holds: `b` { blockNumber, transactionHash, contentAddress, statement }. */
   async function boundAnswer(b, f, { sent = false, gas, since } = {}) {
@@ -268,6 +261,7 @@ export function registerPqTools({ tool, serial, needWallet, provider, ToolError,
     const made = sk === null;
     if (made) sk = slh.keygen().secretKey;
     const kept = made ? NOTHING : `Nothing was sent; the key in ${f.key} stays for the next call.`;
+    let unsent = 0; // the anchor's gas limit, counted in gasSpent and not broadcast yet: given back if the call ends there
     try {
       const pub = PQ.publicFromSecret(sk);
       const statement = PQ.bindingStatement({ address: me, pqPubkey: hex(pub), algorithm: ALGORITHM });
@@ -285,6 +279,9 @@ export function registerPqTools({ tool, serial, needWallet, provider, ToolError,
       const gasLimit = estimate + estimate / 10n;
       const maxFee = BigInt(await rpc("eth_gasPrice")) * 2n;
       if (gasSpent + Number(gasLimit) > gasTotal) throw new ToolError(`the anchor needs up to ${gasText(gasLimit)} gas, which would bring what pq_bind spent while this server runs to ${gasText(gasSpent + Number(gasLimit))} gas, above PRIORS_MAX_PQ_GAS_TOTAL (${gasText(gasTotal)} gas; ${gasText(gasSpent)} spent). The operator can raise it and restart the server. ${kept}`);
+      // counted from its check on: a call still running once its hold has ended runs beside later ones (server.mjs serial)
+      unsent = Number(gasLimit);
+      gasSpent += unsent;
       const balance = BigInt(await rpc("eth_getBalance", [me, "latest"]));
       if (balance < gasLimit * maxFee) throw new ToolError(`this wallet holds ${ethers.formatEther(balance)} ETH on Robinhood Chain, and the anchor may take up to ${ethers.formatEther(gasLimit * maxFee)} ETH of gas (${gasText(gasLimit)} gas): add ETH and call again. ${kept}`);
       // 5. written before anything is sent: the secret (a new key), then the public record
@@ -302,26 +299,31 @@ export function registerPqTools({ tool, serial, needWallet, provider, ToolError,
       };
       await writeRecord(f.record, record);
       // 6. the anchor, from this wallet itself (the address the statement binds): signed, its hash and nonce written to
-      //    the record, then broadcast, so a call after a crash in between finds it; its gas counted before it goes
+      //    the record, then broadcast, so a call after a crash in between finds it; once it goes, its gas stays counted
       const tx = await wallet.populateTransaction({ to: PQ.ANCHOR_ADDRESS, data, value: 0n, type: 2, gasLimit, maxFeePerGas: maxFee, maxPriorityFeePerGas: 0n });
       const signed = await wallet.signTransaction(tx);
       const sent = { hash: ethers.Transaction.from(signed).hash, nonce: Number(tx.nonce) };
       record.anchor = { ...record.anchor, tx: sent.hash, nonce: sent.nonce };
       await writeRecord(f.record, record);
-      gasSpent += Number(gasLimit);
-      await provider.broadcastTransaction(signed);
-      const r = await receiptOf(sent.hash, deadline);
+      unsent = 0;
+      // from here the anchor may be out: only the node's refusal for funds shows it is not (./sent.mjs)
+      try { await provider.broadcastTransaction(signed); } catch (e) { if (await refused(rpc, sent.hash, e)) throw e; }
+      const r = await receiptBy(rpc, sent.hash, deadline - 2_000);
       if (!r) throw new ToolError(`no receipt yet for the anchor (tx ${sent.hash}): it may still land. Do not send it again; call pq_bind in a minute, and it reads the binding once it is mined. The key's secret is in ${f.key}.`);
       const used = Number(BigInt(r.gasUsed));
       gasSpent += used - Number(gasLimit); // what the chain charged, in place of what was held for it
       if (BigInt(r.status) !== 1n) throw new ToolError(`the anchor (tx ${sent.hash}) failed on chain, ${gasText(used)} gas spent: this wallet is not bound. The key stays in ${f.key}; call pq_bind again to anchor that same key.`);
       const a = PQ.firstAnchor(r.logs, text);
       if (!a) throw new ToolError(`tx ${sent.hash} was mined without the anchor's log for this statement: this wallet is not bound by it. The key stays in ${f.key}.`);
-      const since = await blockTime(a.blockNumber);
-      record.anchor = { ...record.anchor, block: a.blockNumber, time: since };
-      await writeRecord(f.record, record);
+      let since;
+      try {
+        since = await blockTime(a.blockNumber);
+        record.anchor = { ...record.anchor, block: a.blockNumber, time: since };
+        await writeRecord(f.record, record);
+      } catch (e) { throw new ToolError(`the anchor (tx ${sent.hash}) was mined in block ${a.blockNumber} and this wallet is bound, but its record could not be finished (${String(e?.shortMessage || e?.message || e).slice(0, 160)}). Do not send it again; call pq_bind again: it reads the binding and sends nothing. The key's secret is in ${f.key}: keep a copy offline.`); }
       return boundAnswer({ ...a, statement }, f, { sent: true, gas: used, since });
     } finally {
+      gasSpent -= unsent;
       sk.fill(0);
     }
   }));
