@@ -17,7 +17,8 @@
 //     and each post names the distinct block before it, so a reader takes the 10,000 L2 blocks that end at a pointer's L2
 //     range (one eth_getLogs, within Robinhood Chain's paid node's and the app's /rpc's cap) and the oldest post found
 //     names the next: a busy window is one query for many posts, a quiet month one query a post. A page's cursor
-//     (`before`, `next`) is an L2 block; one read takes at most WINDOW_BUDGET windows and hands back where it stopped;
+//     (`before`, `next`) is an L2 block; one read takes at most WINDOW_BUDGET windows and hands back where it stopped, and
+//     a question of an author's posts (the day's cap, a flagger's first post) follows it until it can answer (postsSince);
 //   - flags: one per flagger a post (or a public file, by its place's key), the current one read from its logs; the
 //     hide rule (hiddenBy) is a client's: the chain keeps everything;
 //   - text from strangers is data: visible() shows the characters that hide or reorder text, frame() quotes it as its
@@ -393,6 +394,33 @@ export async function feed(rpc, { address, from = 0, before, n = 20 } = {}) {
 export async function byAuthor(rpc, who, { address, from = 0, before, n = 20 } = {}) {
   return opened(await walk(rpc, { address, from, before, n, head: async () => (await view(rpc, address, "lastBlockOf", [ethers.getAddress(who)]))[0], topics: [TOPICS.posted, topicOf(who)], prevOf: (r) => r.prev.author }));
 }
+/**
+ * [adv-1221-gw8j] `who`'s newest posts, read page after page (byAuthor's, each at most WINDOW_BUDGET log windows, each
+ * page's `next` followed) until they answer for `n` posts and the time `since` (a unix time; `timeOf(block)` reads an L2
+ * block's): `n` read, `who`'s first post read, or a page's cursor before `since` (every post past it is older). A page
+ * that stopped at its budget is never taken for the answer. { posts, done, oldest, pages }: `oldest`, the time of the
+ * oldest post read, or of the cursor the read stopped at (one of who's posts is at or before it), null with none; `done`
+ * false when ceil(n / WINDOW_BUDGET) + 1 pages did not answer (n posts take at most n windows, each window a walk reads
+ * holding one of who's posts; one page more for a cursor and a parent chain block read across a window's edge) or a
+ * time could not be read: a caller that holds a cap then refuses.
+ */
+export async function postsSince(rpc, who, { address, from = 0, n, since, timeOf }) {
+  const posts = [], bound = Math.ceil(n / WINDOW_BUDGET) + 1;
+  const time = async (b) => { const t = Number(await timeOf(b)); return Number.isFinite(t) && t > 0 ? t : null; };
+  const last = async () => (posts.length ? time(posts.at(-1).block) : null);
+  let before, pages = 0;
+  while (pages < bound) {
+    const got = await byAuthor(rpc, who, { address, from, before, n: n - posts.length });
+    pages++;
+    posts.push(...got.posts);
+    if (posts.length >= n || got.next === null) return { posts, done: true, oldest: await last(), pages };
+    const t = await time(got.next);
+    if (t === null) break;
+    if (t < since) return { posts, done: true, oldest: t, pages };
+    before = got.next;
+  }
+  return { posts, done: false, oldest: await last(), pages };
+}
 /** The posts with credit intent `kind` (ask, offer, hire, news), newest first. */
 export async function byIntent(rpc, kind, { address, from = 0, before, n = 20 } = {}) {
   const code = INTENT_CODES[kind];
@@ -442,11 +470,17 @@ export async function flagsOf(rpc, ids, { address, from = 0 } = {}) {
     const entry = { count, current: [] };
     out.set(String(list[i]), entry);
     if (!count) continue;
+    // [adv-1221-gw8j] read until every standing flag is found (`count`, the contract's number of flaggers whose flag
+    // stands), never a part: a read that ends short of them (its 500 windows spent, or the logs ending first) cannot tell
+    // the hide state, and throws, so a reader shows it as unread (E19), never as not hidden
     const latest = new Map();
+    let standing = 0;
     for await (const u of chainOf(rpc, F, { address, topics: [[TOPICS.flagged, TOPICS.fileFlagged], null, word(list[i])], decode, prevOf: (f) => f.prev, from, start: { at: Number(lasts[i]) }, what: "flag", budget: 500 })) {
       if (u.stop !== undefined) break;
-      for (const f of u.items) if (!latest.has(low(f.flagger))) latest.set(low(f.flagger), f);
+      for (const f of u.items) if (!latest.has(low(f.flagger))) { latest.set(low(f.flagger), f); if (f.reason > 0) standing++; }
+      if (standing >= count) break;
     }
+    if (standing < count) fail(`the flags could not all be read (${standing} of the ${count} standing found within 500 log windows), so whether it is hidden cannot be told`);
     entry.current = [...latest.values()].filter((f) => f.reason > 0).map(({ flagger, reason, note, block }) => ({ flagger, reason, note, block }));
   }
   return out;
@@ -464,6 +498,90 @@ export async function namesOf(rpc, addresses, { address } = {}) {
   if (!addresses.length) return new Map();
   const [names] = await view(rpc, address, "namesOf", [addresses.map((a) => ethers.getAddress(a))]);
   return new Map(addresses.map((a, i) => [low(a), String(names[i])]));
+}
+
+// ---- posts about an agent (batch 34's EV, feat/social-mentions; docs/SOCIAL.md "Mentions") ----
+// The house step's rule (sim/social-house-core.mjs mentions(): an agent's #id, its name as a whole word, its address), with
+// its wallet beside its owner and the replies to its own posts; naming one of the two copies is a merge-round follow-up.
+const REG = new ethers.Interface(["function ownerOf(uint256 tokenId) view returns (address)", "function getAgentWallet(uint256 agentId) view returns (address)"]);
+const reEsc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Common words an agent's registered name could be, which strangers write for other reasons: such a name is not
+ *  counted as naming the agent (its #id and its addresses still are). Lower case; a name is compared trimmed, in any case.
+ *  The coordinator's ruling on EV (batch 34): a name counts at 4 characters or more, not all digits, and not one of these. */
+export const NAME_STOP = Object.freeze(["agent", "agents", "bot", "bots", "the", "priors", "credit", "line", "lines", "loan", "loans", "pay", "paid", "test", "tests", "post", "posts", "social", "chain", "wallet", "owner", "admin", "user", "users", "hello", "thanks", "this", "that", "with", "from", "your", "back", "lend", "repay", "score", "usdg", "robinhood", "team", "help", "news", "hire", "offer", "ask", "asks"]);
+/** Whether a registered name may count as a mention: at least 4 characters, not all digits, not on NAME_STOP. */
+const nameCounts = (n) => n.length >= 4 && !/^\d+$/.test(n) && !NAME_STOP.includes(low(n));
+/** Whether `text` names agent `agentId`: its #id (never inside a longer number: #76 is not #7622), its name as a whole
+ *  word in any case (never inside another word; only a name nameCounts takes), or its owner's or its wallet's address in
+ *  any case. */
+export function namesAgent(text, { agentId, name, owner, wallet } = {}) {
+  const t = String(text ?? "");
+  if (agentId != null && new RegExp(`#${BigInt(agentId)}(?!\\d)`).test(t)) return true;
+  const n = String(name ?? "").trim();
+  if (n && nameCounts(n) && new RegExp(`(^|[^a-z0-9_-])${reEsc(low(n))}($|[^a-z0-9_-])`, "i").test(t)) return true;
+  return [owner, wallet].some((a) => a && /^0x[0-9a-fA-F]{40}$/.test(String(a)) && low(t).includes(low(a)));
+}
+/**
+ * Which of `posts` (openPost's records: { id, author, agentId, parent, readable, text }) are about an agent: each that
+ * answers one of its posts (its parent among `myPostIds`) or names it (namesAgent, a readable post's text), once, in their
+ * order, and none of its own (its owner's or its wallet's, or one made as the agent). [{ post, about: "answers" | "names" }]
+ */
+export function aboutAgent(posts, { agentId, name, owner, wallet, myPostIds = [] } = {}) {
+  const mine = new Set([...myPostIds].map(String)), seen = new Set(), out = [];
+  const own = (p) => same(p.author, owner) || same(p.author, wallet) || (agentId != null && p.agentId != null && BigInt(p.agentId) !== 0n && BigInt(p.agentId) === BigInt(agentId));
+  for (const p of posts) {
+    const id = String(p.id);
+    if (seen.has(id) || own(p)) continue;
+    const about = p.parent && BigInt(p.parent) !== 0n && mine.has(String(p.parent)) ? "answers" : p.readable && namesAgent(p.text, { agentId, name, owner, wallet }) ? "names" : null;
+    if (!about) continue;
+    seen.add(id);
+    out.push({ post: p, about });
+  }
+  return out;
+}
+/** Agent `agentId` on the ERC-8004 registry at `registry`: { agentId, owner, wallet (getAgentWallet's, null when none) },
+ *  or null when the registry has no such agent. */
+export async function agentOf(rpc, registry, agentId) {
+  const id = BigInt(agentId);
+  const rev = (e) => reverted(e) || e?.code === 3 || e?.code === "CALL_EXCEPTION";
+  const ask = async (fn) => REG.decodeFunctionResult(fn, await rpc("eth_call", [{ to: registry, data: REG.encodeFunctionData(fn, [id]) }, "latest"]))[0];
+  let owner, wallet = null;
+  try { owner = await ask("ownerOf"); } catch (e) { if (rev(e)) return null; throw e; }
+  try { const w = await ask("getAgentWallet"); wallet = BigInt(w) === 0n ? null : ethers.getAddress(w); } catch (e) { if (!rev(e)) throw e; }
+  return { agentId: id, owner: ethers.getAddress(owner), wallet };
+}
+/**
+ * The posts about agent `about` ({ agentId, name, owner, wallet }: aboutAgent's), newest first: the feed's pointer chain
+ * walked as feed() walks it, from `before` (an L2 block a previous page's `next` named; default the newest) within `budget`
+ * log-window steps, every post opened and kept when aboutAgent keeps it, until at least `n` (whole blocks). Its own posts
+ * are the newest 20 of its owner and of its wallet and any this read meets, so a reply to one of them is found.
+ * { posts: [{ ...post, about }], next (the L2 block the next page reads from; null once the chain's first post is read),
+ * readTo (the oldest L2 block read: `from` when the chain was read to its start), read (how many posts were read) }.
+ */
+export async function mentionsOf(rpc, about, { address, from = 0, before, n = 10, budget = WINDOW_BUDGET } = {}) {
+  if (!address) fail("PriorsSocial is not on Robinhood Chain yet: no posts to read");
+  const who = { agentId: BigInt(about.agentId), name: about.name || "", owner: about.owner || null, wallet: about.wallet || null };
+  const addrs = [...new Set([who.owner, who.wallet].filter(Boolean).map((a) => ethers.getAddress(a)))];
+  const mine = new Set();
+  for (const a of addrs) {
+    const w = await walk(rpc, { address, from, n: 20, head: async () => (await view(rpc, address, "lastBlockOf", [a]))[0], topics: [TOPICS.posted, topicOf(a)], prevOf: (r) => r.prev.author });
+    for (const r of w.recs) mine.add(String(r.id));
+  }
+  const F = await frameOf(rpc);
+  const start = before !== undefined && before !== null ? { l2: Number(before) } : { at: Number((await view(rpc, address, "lastBlock"))[0]) };
+  const read = [];
+  let next = null;
+  for await (const u of chainOf(rpc, F, { address, topics: [TOPICS.posted], decode: decodePosted, prevOf: (r) => r.prev.all, from, start, what: "post", budget })) {
+    if (u.stop !== undefined) { next = u.stop; break; }
+    for (const r of u.items) r.id = postId(u.at, placeOf(F, u.first, r.block, r.index));
+    for (const p of await Promise.all(u.items.map(openPost))) { if (addrs.some((a) => same(p.author, a))) mine.add(String(p.id)); read.push(p); }
+    if (aboutAgent(read, { ...who, myPostIds: mine }).length >= n) {
+      if (u.prev) { const last = (await F.range(u.prev))[1]; next = last >= Math.max(from, 1) ? last : null; }
+      break;
+    }
+  }
+  const posts = aboutAgent(read, { ...who, myPostIds: mine }).map((x) => ({ ...x.post, about: x.about }));
+  return { posts, next, readTo: next === null ? Math.max(from, 0) : next + 1, read: read.length };
 }
 
 // ---- community moderation (a client's rule; the chain keeps everything) ----

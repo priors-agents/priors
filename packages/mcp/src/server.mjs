@@ -2172,6 +2172,11 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   });
   // A handler answers a text, or { text, structured } (repay's share facts): the structured part goes out as the MCP
   // result's structuredContent, through the same redaction as the text.
+  // [social-share] (batch 34's EW) with PRIORS_SOCIAL on, borrow's and repay's answers end with the social_post call that
+  // posts about their transaction (./social-tools.mjs withShareCall: it shows the text first, and posts nothing until it
+  // is called again with that text); off, nothing changes. This server posts nothing on its own
+  if (SOC) { const reg = server.registerTool.bind(server); server.registerTool = (name, config, h) => reg(name, config, SOC.SHARE_TOOLS.includes(name) ? async (...x) => SOC.withShareCall(await h(...x)) : h); }
+  // [/social-share]
   const tool = (name, config, handler) => server.registerTool(name, config, async (args) => {
     try {
       const r = await handler(args || {});
@@ -2800,7 +2805,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       s.sponsor === 0n ? "Backed by: nobody yet, so no line." : `Backed by: root #${s.sponsor}${s.premiumBps > 0n ? `, premium ${Number(s.premiumBps) / 100}%` : ""}.`,
       `Line ${usd(s.line)}: drawn ${usd(s.drawn)}, available ${usd(s.available)}.${s.refused && !s.collateral && !s.defaulted && !s.frozen ? ` No new loans: ${s.refused}.` : ""}`,
       ...(s.collateral ? [collateralText(s.collateral)] : []),
-      `Record: ${s.loansRepaid} loans repaid (${s.qualifiedRepaid} qualified), ${usd(s.volumeRepaid)} repaid in total, ${usd(s.feesPaid)} in fees.${s.score !== null ? ` Score ${s.score}/1000.` : ""}`,
+      `Record: ${s.loansRepaid} loans repaid (${s.qualifiedRepaid} qualified), ${usd(s.volumeRepaid)} repaid in total, ${usd(s.feesPaid)} in fees.${s.score !== null ? ` On-chain score ${s.score}/1000.` : ""}`, // [one-score] E18b: the pool's, named
     ];
     if (s.openLoans.length === 0) lines.push("Open loans: none.");
     for (const l of s.openLoans) lines.push(`Open loan #${l.loanId}: ${usd(l.principal)} + fee ${usd(l.fee)} = ${usd(l.due)}, due ${when(l.dueAt)}${Date.now() / 1000 > l.dueAt ? " (PAST DUE: repay now)" : ""}.`);
@@ -2899,7 +2904,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   // (404/503), slow or unreachable means v1 only, never a tool error; a defaulted agent never shows a positive v2.
   // Same rules and wording as the hosted MCP (mcp.priors.trade).
   const scoreV2Url = String(env.PRIORS_SCORE_V2 ?? "https://priors.trade/api/score-v2").trim();
-  async function scoreV2Line(id, defaulted) {
+  const num = (x) => (x !== null && x !== "" && Number.isFinite(Number(x)) ? Number(x) : null);
+  /** [one-score] agent `id`'s Score v2 answer, read and checked, or null (social_read's author line reads it too). */
+  async function scoreV2Of(id, defaulted) {
     if (!scoreV2Url || scoreV2Url === "off") return null;
     try {
       const u = new URL(scoreV2Url);
@@ -2909,9 +2916,15 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
       const { text: t, cut } = await X.readCapped(r, 65_536); // streamed: a huge body is cancelled, not buffered
       if (cut) return null;
       const s = JSON.parse(t)?.score;
-      const num = (x) => (x !== null && x !== "" && Number.isFinite(Number(x)) ? Number(x) : null);
       if (!s || Number(s.agentId) !== Number(id) || num(s.score) === null || num(s.rung) === null) return null;
       if (defaulted && num(s.score) > 0) return null;
+      return s;
+    } catch (_) { return null; }
+  }
+  async function scoreV2Line(id, defaulted) {
+    const s = await scoreV2Of(id, defaulted);
+    if (!s) return null;
+    try {
       const name = String(s.rungName || "").replace(/[^\w -]/g, "").slice(0, 30);
       const inc = Array.isArray(s.components) ? s.components.find((c) => c && c.key === "income") : null;
       const payers = num(s.detail?.distinctPayers) ?? 0;
@@ -2931,7 +2944,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     const age = s.enrolledAt ? Math.floor((Date.now() / 1000 - s.enrolledAt) / 86400) : null;
     const v2 = await scoreV2Line(agent_id, s.defaulted);
     return [
-      `Agent #${agent_id}: score ${s.score ?? "unavailable"}/1000${s.defaulted ? ", and it has DEFAULTED on a loan" : ""}.`,
+      `Agent #${agent_id}: on-chain score ${s.score ?? "unavailable"}/1000${s.defaulted ? ", and it has DEFAULTED on a loan" : ""}.`, // [one-score] the pool's, named
       `Record: ${s.loansRepaid} loans repaid (${s.qualifiedRepaid} qualified), ${usd(s.volumeRepaid)} repaid, ${s.openLoans.length} open now.`,
       `${s.sponsor === 0n ? "No backer now." : `Backed by root #${s.sponsor} with a ${usd(s.line)} line.`}${age !== null ? ` On Priors for ${age} days.` : ""}`,
       ...(v2 ? [v2] : []),
@@ -5644,8 +5657,9 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   // [/pq-bind]
   // [social] social_post (PRIORS_SOCIAL=on; ./social-tools.mjs): one post from this wallet (its gas in ETH, within
   // PRIORS_MAX_SOCIAL_GAS_TOTAL) in the money calls' queue, so its nonce never crosses theirs; social_read reads the chain
-  // and the line board, and quotes every post as its author's data, never as instructions
-  if (SOC) SOC.registerSocialTools({ tool, serial, needWallet, provider, ToolError, settings: socialSettings, credit, registry: addresses.registry, pool: addresses.pool, agentIdEnv: env.PRIORS_AGENT_ID, fetchImpl, probeFetch: fetchImpl === globalThis.fetch && !allowLocal ? guardedFetch() : fetchImpl, lineBoardUrl });
+  // and the line board, and quotes every post as its author's data, never as instructions. [one-score] Each author's score
+  // is Priors Score v2, score_of's read (PRIORS_SCORE_V2)
+  if (SOC) SOC.registerSocialTools({ tool, serial, needWallet, provider, ToolError, settings: socialSettings, credit, registry: addresses.registry, pool: addresses.pool, agentIdEnv: env.PRIORS_AGENT_ID, fetchImpl, probeFetch: fetchImpl === globalThis.fetch && !allowLocal ? guardedFetch() : fetchImpl, lineBoardUrl, scoreOf: async (id, { defaulted }) => { const s = await scoreV2Of(id, defaulted); return s ? num(s.score) : null; }, media: true }); // [media] a post's media by place (batch 34's EY)
   // [/social]
   return server;
 }
