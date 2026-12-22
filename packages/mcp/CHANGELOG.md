@@ -1,5 +1,57 @@
 # @priors/mcp changelog
 
+## 0.26.2 (2026-12-22)
+
+One repair and three security fixes. Every install should be upgraded; no setting changes.
+
+- **With `PRIORS_AGENT_ID` unset, `credit_status`, `borrow` and `repay`, `pay_url` on credit and every other tool that looks
+  the wallet's agent up failed after 45 seconds**, whether the wallet owned an agent or not. The lookup is the same in every
+  version up to 0.26.1 and reads further each day, so it has failed for some weeks: at the public node's speed, since about
+  the middle of October 2026. Setting `PRIORS_AGENT_ID` or passing `agent_id` avoids it.
+- **A spending limit could be passed once** by a call that ran on past the time it holds later ones, with one of these on
+  (each off by default): `PRIORS_SOCIAL=on` (one post more than `PRIORS_SOCIAL_MAX_DAY`, 0.25.0 to 0.26.1), or Base on,
+  `eip155:8453` in `PRIORS_PAY_NETWORKS` with `PRIORS_BRIDGE=across` (a Base float above `PRIORS_MAX_BASE_FLOAT_USD`,
+  0.7.0 to 0.26.1).
+- **A records folder or key file reached through a link was not checked whole**, on Linux and macOS: `PRIORS_STATE_DIR`, or
+  the usual folder when it is unset, where the path goes through a link or the folder is not there when the server starts
+  (0.8.3 to 0.26.1), and a server run by root whose `PRIORS_KEY_FILE` is another user's and is reached through a link in
+  the middle of its path (0.8.0 to 0.26.1). Another local user who can write to the folder that holds the link could put
+  something else in its place.
+- **A first start could begin without the wallet's earlier records and say nothing** (0.26.1 only, on Linux, with
+  `PRIORS_STATE_DIR` unset). The records are what keeps a payment from being signed twice. If the wallet was used with an
+  earlier version and the server says that its records start new, set `PRIORS_STATE_DIR` to them before anything is paid.
+
+There is no new tool and no new setting: `tools/list` is 0.26.1's, and so are the instructions but for the sentence on
+records that start new. It pins `@priors/x402` 0.11.3, as 0.26.1 did.
+
+- **A wallet's agent is found again without `PRIORS_AGENT_ID`.** With neither `agent_id` nor `PRIORS_AGENT_ID`, the tools
+  read the registry's logs 50,000 blocks at a time from the pool's deployment, over 1,400 reads by now, and the call ran
+  out of time. A wallet that owns no identity now costs one read, and one that owns an agent a few seconds. A node that
+  reads the logs of few blocks at a time is given up on early, and the answer says to set `PRIORS_AGENT_ID` or pass
+  `agent_id`. A failed read is never told as "owns no agent". The same holds for the `priors` command, which also no
+  longer takes an identity that left the wallet and came back. `scripts/test-mcp-agent-lookup.mjs`.
+- **Three more reads of old logs**: a market bid settled weeks after it was made is found; `pq_bind` gives up early on a
+  node of short ranges; `social_read` says that an author's record could not be read instead of "No Priors record yet".
+- **Two limits read from the chain hold for a call that runs very long** (a security fix). `PRIORS_SOCIAL_MAX_DAY` (with
+  `PRIORS_SOCIAL=on`, 0.25.0 to 0.26.1) and `PRIORS_MAX_BASE_FLOAT_USD` (`fund_base`, 0.7.0 to 0.26.1, and `pay_url` with
+  `PRIORS_AUTO_BASE_USD`, 0.21.0 to 0.26.1) could each be passed once by a call still running after later calls were let
+  through. Such a call now signs no further transaction and says what it had sent. `scripts/test-mcp-call-budget.mjs`,
+  `scripts/test-x402-base.mjs`.
+- **`PRIORS_STATE_DIR` and `PRIORS_KEY_FILE` reached through links are checked whole** (a security fix, on Linux and
+  macOS). `PRIORS_STATE_DIR`, or the usual folder when it is unset, where the path goes through a link or the folder is
+  not there when the server starts: 0.8.3 to 0.26.1. `PRIORS_KEY_FILE`: 0.8.0 to 0.26.1, only for a server run by root
+  that reads a key file another user owns, through a link in the middle of its path. The folders that hold those links,
+  and the one a missing folder would be made in, must be closed to other users like the rest; in a sticky folder such as
+  `/tmp`, a link on the way to the records must be root's or yours. Otherwise the money tools refuse and say what mends
+  it: follow what the refusal says and restart the server. `scripts/test-mcp-state-folder.mjs`,
+  `scripts/test-mcp-080.mjs`.
+- **A first start that finds no records says so** (a security fix; 0.26.1 only, on Linux, with `PRIORS_STATE_DIR` unset
+  and no `~/.priors-mcp` yet). When `~/.local` is open to other users, another local user could move the records of an
+  earlier version away before 0.26.1's first start, and the server then began in `~/.priors-mcp` without a word. It now
+  says, on its first line and in its instructions, that this wallet's records start new there, until the folder holds a
+  record. A folder above the usual one that belongs to another user is refused. If the wallet was used with an earlier
+  version, set `PRIORS_STATE_DIR` to its records before anything is paid. `scripts/test-mcp-state-folder.mjs`.
+
 ## 0.26.1 (2026-12-22)
 
 A security fix in `store_file`, `pq_bind` and `social_post`, only with `PRIORS_STORE=on`, `PRIORS_PQ=on` or
@@ -34,7 +86,8 @@ no new setting: `tools/list` is 0.26.0's, and so are the instructions unless the
   when set, is checked as before and nothing falls back.
 - **`~/.priors-mcp/in-use`**: on Linux, the first server with a wallet leaves this link, which says which of the two
   folders the account's servers use, also where that is the usual one. It is made once, so servers started together
-  agree, and someone who can write to `~/.local` cannot make a server start from nothing by moving the records away.
+  agree. Once 0.26.1 has started there, someone who can write to `~/.local` cannot make a server start from nothing by
+  moving the records away; before that first start they can (see 0.26.2).
   Keep it. An account where it can't be made goes on with the usual folder.
 - **A refused records folder is said at once, with its remedy.** One sentence names every folder at fault and one command
   that closes those that are yours (`chmod g-w,o-w ...`, quoted for a shell), and says whose the others are. It is on the

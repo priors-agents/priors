@@ -141,7 +141,7 @@ export function registerSocialTools({ tool, serial, needWallet, provider, ToolEr
   const call = async (to, iface, fn, args) => iface.decodeFunctionResult(fn, await rpc("eth_call", [{ to, data: iface.encodeFunctionData(fn, args) }, "latest"]));
   const reverted = (e) => e && (e.code === "CALL_EXCEPTION" || e.code === 3 || /revert/i.test(String(e.message || e.shortMessage || "")));
   const blockTime = async (n) => Number(BigInt((await rpc("eth_getBlockByNumber", ["0x" + Number(n).toString(16), false])).timestamp));
-  const as = (e, tail = NOTHING) => { if (e instanceof ToolError) return e; return new ToolError(e instanceof SO.SocialError ? `${e.message}. ${tail}` : `Robinhood Chain could not be read just now (${String(e?.shortMessage || e?.message || e).slice(0, 160)}). ${tail} Try again in a minute.`); };
+  const as = (e, tail = NOTHING) => { if (e instanceof ToolError) return e; return new ToolError(e instanceof SO.SocialError || e?.code === "HOLD_ENDED" ? `${e.message}. ${tail}` : `Robinhood Chain could not be read just now (${String(e?.shortMessage || e?.message || e).slice(0, 160)}). ${tail} Try again in a minute.`); };
   const notDeployed = () => { if (!address) throw new ToolError(`${WORDS.notDeployed} ${NOTHING}`); };
 
   // ---- the agent a post is made as ----
@@ -171,7 +171,7 @@ export function registerSocialTools({ tool, serial, needWallet, provider, ToolEr
     if (recordCache.has(key)) return recordCache.get(key);
     const job = (async () => {
       let id = agentId ? BigInt(agentId) : null;
-      if (id === null && typeof credit?.agentsOf === "function") { const mine = await credit.agentsOf(author).catch(() => []); if (mine.length) id = mine.map((x) => BigInt(x)).reduce((a, b) => (b < a ? b : a)); }
+      if (id === null && typeof credit?.agentsOf === "function") { const mine = await credit.agentsOf(author).catch(() => null); if (!mine) return { agent: null, line: "its record could not be read just now", identity: false, weightBase: 0.25 }; if (mine.length) id = mine.map((x) => BigInt(x)).reduce((a, b) => (b < a ? b : a)); }
       if (id === null) return { agent: null, line: WORDS.noRecord, identity: false, weightBase: 0.25 };
       const s = await credit.status(id).catch(() => null);
       if (!s) return { agent: Number(id), line: "its record could not be read just now", identity: true, weightBase: 1 };
@@ -410,7 +410,7 @@ export function registerSocialTools({ tool, serial, needWallet, provider, ToolEr
       }).optional().describe("A credit intent: what a reader may act on, in one call, once it is checked against the chain and the line board."),
     },
     annotations: WRITES,
-  }, serial(async ({ text, from_tx, reply_to, files, intent }, deadline) => {
+  }, serial(async ({ text, from_tx, reply_to, files, intent }, deadline, _count, { chainCap }) => {
     const wallet = needWallet("social_post");
     notDeployed();
     const me = ethers.getAddress(await wallet.getAddress());
@@ -453,7 +453,9 @@ export function registerSocialTools({ tool, serial, needWallet, provider, ToolEr
       const made = await SO.makePost({ text, intent: it, refs });
       // the day's posts, from the chain: the newest maxDay of this wallet's, the oldest of them within this UTC day. Read
       // page after page until they answer (maxDay read, the wallet's first post, or the read past 00:00 UTC); a read that
-      // cannot get that far refuses, never taking a page that stopped at its budget for the day [adv-1221-gw8j]
+      // cannot get that far refuses, never taking a page that stopped at its budget for the day [adv-1221-gw8j]. Read, not
+      // counted here: past its hold this call signs nothing more (server.mjs chainCap)
+      chainCap("PRIORS_SOCIAL_MAX_DAY");
       const head = await rpc("eth_getBlockByNumber", ["latest", false]);
       const dayStart = Math.floor(Number(BigInt(head.timestamp)) / 86400) * 86400;
       const lastBlock = Number(BigInt((await rpc("eth_call", [{ to: address, data: new ethers.Interface(SO.ABI).encodeFunctionData("lastBlockOf", [me]) }, "latest"])) || 0));
@@ -475,7 +477,8 @@ export function registerSocialTools({ tool, serial, needWallet, provider, ToolEr
       if (balance < limit * maxFee) throw new ToolError(`this wallet holds ${ethers.formatEther(balance)} ETH on Robinhood Chain, and the post may take up to ${ethers.formatEther(limit * maxFee)} ETH of gas (${gasText(limit)} gas): add ETH and post again. ${NOTHING}`);
       gasSpent += Number(limit);
       // from here the post may be out: an answer lost is never "nothing was sent" (./sent.mjs)
-      const tx = { hash: await sendKnown(wallet, rpc, { to: address, data, value: 0n, type: 2, gasLimit: limit, maxFeePerGas: maxFee, maxPriorityFeePerGas: 0n }) };
+      // (where it throws, nothing is out: this call's gas is given back)
+      const tx = { hash: await sendKnown(wallet, rpc, { to: address, data, value: 0n, type: 2, gasLimit: limit, maxFeePerGas: maxFee, maxPriorityFeePerGas: 0n }).catch((e) => { gasSpent -= Number(limit); throw e; }) };
       const r = await receiptBy(rpc, tx.hash, deadline - 2_000);
       if (!r) throw new ToolError(`no receipt yet for the post (tx ${tx.hash}): it may still land. Do not post it again; social_read shows it once it is mined.`);
       const used = Number(BigInt(r.gasUsed));

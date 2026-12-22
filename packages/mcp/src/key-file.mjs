@@ -113,12 +113,41 @@ function chainOf(p, fs) {
   return out;
 }
 
+/** The way to `p` as the system reads it, name by name, each link's target in its place (up to 40): `met`, every link on it,
+ *  wherever on the path, and where it ends (at `p`'s folder, or the first name not there), each by the folder that holds
+ *  it; and `gone`, when a link on it leads nowhere yet, the folders to make for it to lead somewhere, in order, or null when
+ *  no making helps (it leads round to itself, through a file, or where this user can't look). */
+export function wayTo(p, fs) {
+  const met = [], gone = [];
+  let at = "/", links = 0, dangling = false;
+  for (let left = p.split("/"); left.length;) {
+    const name = left.shift();
+    if (name === "" || name === ".") continue;
+    if (name === "..") { at = path.posix.dirname(at); continue; }
+    const next = path.posix.join(at, name);
+    let to = null;
+    try { if (fs.lstatSync(next).isSymbolicLink()) to = String(fs.readlinkSync(next)); } catch (e) {
+      if (!gone.includes(at)) met.push(next);
+      if (e?.code !== "ENOENT") return { met, gone: dangling || e?.code === "ENOTDIR" ? null : [] };
+      if (!gone.includes(next)) gone.push(next); // a .. passes one twice
+    }
+    if (to === null) { at = next; continue; }
+    met.push(next);
+    try { fs.statSync(next); } catch (_) { dangling = true; }
+    if (++links >= 40) return { met, gone: null };
+    if (to.startsWith("/")) at = "/";
+    left = [...to.split("/"), ...left];
+  }
+  if (!gone.length) met.push(at);
+  return { met, gone: dangling ? gone : [] };
+}
+
 /**
  * For root reading a POSIX file another user owns: null when nobody but root and the file's owner could have put it at
  * `file`, else what is wrong (in words, never the content). OpenSSH's secure_path rule: every directory above the file
  * belongs to root or to the file's owner and has no group or other write bit (a root-owned sticky /tmp fails too). It
  * is checked on the path as given (whoever can write one of its directories could have put a symlink there), on each
- * link a chain of symlinks passes through on the way (chainOf), and on the path that resolves to (realpath), up to /,
+ * link met on the way, at its end or in the middle (chainOf, wayTo), and on the path that resolves to (realpath), up to /,
  * and the resolved file must be the one that was opened (`st`, its fstat: same device and inode), so nothing was
  * swapped in between. `fs` needs realpathSync and statSync (lstatSync and readlinkSync for the chain).
  */
@@ -127,7 +156,7 @@ export function securePathProblem(file, st, fs) {
   try { real = fs.realpathSync(file); rs = fs.statSync(real); } catch (e) { return `its path could not be resolved (${e?.code || "error"})`; }
   if (rs.dev !== st.dev || rs.ino !== st.ino) return "it changed while it was being checked";
   const dirs = [];
-  for (const p of [...chainOf(file, fs), real]) {
+  for (const p of [...chainOf(file, fs), real, ...wayTo(file, fs).met]) {
     for (let d = path.posix.dirname(p); ; d = path.posix.dirname(d)) {
       if (!dirs.includes(d)) dirs.push(d);
       if (d === path.posix.dirname(d)) break;
@@ -147,9 +176,10 @@ export function securePathProblem(file, st, fs) {
  * It keeps the records that stop a payment being signed twice and the daily limits' ledgers, and a user who can write
  * to it, or to a directory above it without the sticky bit, can move them aside so the server starts counting from
  * nothing (GHSA-52gp). `dir` must belong to this user with no group or other write bit; each directory above it,
- * on the path as given and as resolved, must belong to root or this user with no group or other write bit unless it
- * is sticky (/tmp is): OpenSSH's rule, since a user's primary group can be shared (macOS's staff). `fs` needs
- * realpathSync and statSync; `uid` is this process's. The first of stateDirFaults's, in words.
+ * on the path as given, as resolved and at every link between the two (wayTo), must belong to root or this user with no
+ * group or other write bit unless it is sticky (/tmp is): OpenSSH's rule, since a user's primary group can be shared
+ * (macOS's staff). In such a sticky folder a link on the way must be root's or this user's too: whoever made it can point
+ * it elsewhere. `fs` is node:fs or its like; `uid` is this process's. The first of stateDirFaults's, in words.
  */
 export function stateDirProblem(dir, at) {
   const [f] = stateDirFaults(dir, at);
@@ -168,23 +198,25 @@ export function stateDirProblem(dir, at) {
  */
 export function stateDirFaults(dir, { fs, uid }) {
   let real, st;
-  try { real = fs.realpathSync(dir); st = fs.statSync(real); } catch (e) { return [{ dir, above: false, code: e?.code || "error" }]; }
+  try { real = fs.realpathSync(dir); st = fs.statSync(dir); } catch (e) { return [{ dir, above: false, code: e?.code || "error" }]; }
   const own = st.uid !== uid ? [{ dir, above: false, uid: st.uid }] : (st.mode & 0o022) !== 0 ? [{ dir, above: false, uid, mode: st.mode }] : [];
-  return [...own, ...faultsAbove([...chainOf(dir, fs), real], { fs, uid })];
+  return [...own, ...faultsAbove([...chainOf(dir, fs), real], wayTo(dir, fs).met, { fs, uid })];
 }
 
 /** The rule's part on the folders above, for a `dir` that is not there yet: what fails it from its nearest existing
- *  folder up, so that a records folder is made only where it would pass. */
-export function missingDirFaults(dir, { fs, uid }) {
+ *  folder up, and where a link on the way leads nowhere yet, from the folder it would be made in too, so that a records
+ *  folder is made only where it would pass. `left`: it is not about to be made, so a sticky folder it is missing from fails
+ *  as well, since anyone who can write there can make it. */
+export function missingDirFaults(dir, { fs, uid, left }) {
   let at = path.posix.dirname(dir), real;
   while (!fs.existsSync(at) && at !== path.posix.dirname(at)) at = path.posix.dirname(at);
   try { real = fs.realpathSync(at); } catch (e) { return [{ dir: at, above: true, code: e?.code || "error" }]; }
-  return faultsAbove([path.posix.join(at, "x"), path.posix.join(real, "x")], { fs, uid });
+  return faultsAbove([path.posix.join(at, "x"), path.posix.join(real, "x")], wayTo(dir, fs).met, { fs, uid, left });
 }
 
-function faultsAbove(paths, { fs, uid }) {
+function faultsAbove(paths, met, { fs, uid, left }) {
   const dirs = [];
-  for (const p of paths) {
+  for (const p of [...paths, ...met]) {
     for (let d = path.posix.dirname(p); ; d = path.posix.dirname(d)) {
       if (!dirs.includes(d)) dirs.push(d);
       if (d === path.posix.dirname(d)) break;
@@ -199,6 +231,17 @@ function faultsAbove(paths, { fs, uid }) {
     const sticky = (ds.mode & 0o1000) !== 0;
     if (ds.uid !== 0 && ds.uid !== uid) out.push({ dir: d, above: true, uid: ds.uid });
     else if (!sticky && (ds.mode & 0o022) !== 0) out.push({ dir: d, above: true, uid: ds.uid, mode: ds.mode });
+  }
+  for (const p of new Set(met)) { // sticky: nobody else can move a name there, but its owner can, and anyone can make one
+    const d = path.posix.dirname(p);
+    let ds, st;
+    try { ds = fs.statSync(d); } catch (_) { continue; } // said above
+    if ((ds.mode & 0o1000) === 0 || (ds.mode & 0o022) === 0 || (ds.uid !== 0 && ds.uid !== uid)) continue;
+    try { st = fs.lstatSync(p); } catch (e) {
+      if (left && e?.code === "ENOENT" && !out.some((f) => f.dir === d)) out.push({ dir: d, above: true, uid: ds.uid, mode: ds.mode });
+      continue;
+    }
+    if (st.isSymbolicLink() && st.uid !== 0 && st.uid !== uid) out.push({ dir: p, above: true, uid: st.uid });
   }
   return out;
 }

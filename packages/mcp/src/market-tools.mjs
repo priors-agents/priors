@@ -54,6 +54,7 @@ import { LISTING_RULES, LISTING_WORDS } from "./market-abi.mjs";
 import { MARKET_V2_IFACE, bidView, proofOf, idsRootOf, inRoot } from "./market-bids.mjs";
 import { leaseView } from "./agent-lease.mjs";
 import { dailyLedger, ledgerOwners } from "./daily.mjs";
+import { logScanner } from "./log-scan.mjs";
 
 const V1_TOOLS = ["market_agent", "market_list", "market_cancel", "market_buy"];
 const V2_TOOLS = [...V1_TOOLS, "market_bid", "market_bid_any", "market_cancel_bid", "market_accept"];
@@ -333,10 +334,10 @@ export function registerMarketTools(ctx) {
     return want.name === "bidAny" && lc(a.root) === lc(w.root) && BigInt(a.count) === BigInt(w.count) && BigInt(a.price) === BigInt(w.price) && BigInt(a.expiry) === BigInt(w.expiry) && BigInt(a.minRepaid) === BigInt(w.minRepaid) && BigInt(a.minLine) === BigInt(w.minLine);
   }
   // SHORTCUT: a step kept without its block (the node didn't answer the block number when it was sent: sentBlock 0) is
-  // looked for in the last LOG_SPAN blocks only, one getLogs range. Ceiling: a replacement mined before them is not
+  // looked for in the last LATEST_BLOCKS only, one getLogs range. Ceiling: a replacement mined before them is not
   // found, and the step settles as dropped (a retry's bid is then still refused while the hub shows the replacement's,
   // hubBid). Upgrade trigger: a retry refused that way (dupBid) after a step with sentBlock 0.
-  const LOG_SPAN = 50_000;
+  const LATEST_BLOCKS = 50_000;
   /**
    * A bid step the node no longer knows while its nonce is used may have been replaced (the same call signed again
    * outside this server with a higher fee, or a load-balanced endpoint's node that hasn't seen it): the transaction that
@@ -352,17 +353,16 @@ export function registerMarketTools(ctx) {
     try {
       const latest = Number(await withinTime(provider.getBlockNumber(), T.left()));
       const topics = [MARKET_V2_IFACE.getEvent(name).topicHash, null, null, ethers.zeroPadValue(wallet.address, 32)];
-      for (let b = s.sentBlock > 0 ? s.sentBlock : Math.max(0, latest - LOG_SPAN + 1); b <= latest; b += LOG_SPAN) {
-        const logs = await withinTime(provider.send("eth_getLogs", [{ address: s.to, topics, fromBlock: ethers.toQuantity(b), toBlock: ethers.toQuantity(Math.min(latest, b + LOG_SPAN - 1)) }]), T.left());
-        for (const l of Array.isArray(logs) ? logs : []) {
-          if (!l || l.removed === true || !same(l.address, s.to) || !HEX32.test(String(l.transactionHash))) continue;
-          let ev = null;
-          try { ev = MARKET_V2_IFACE.parseLog({ topics: l.topics, data: l.data }); } catch (_) { ev = null; }
-          if (!ev || ev.name !== name || !same(ev.args.maker, wallet.address)) continue;
-          if (want ? !sameTerms(ev, want) : name === "BidMade" && opId != null && String(ev.args.agentId) !== String(opId)) continue;
-          const seen = await lookupTx(String(l.transactionHash), T.end);
-          return seen && seen.state === "mined" ? { hash: lc(l.transactionHash), rc: seen.rc } : null;
-        }
+      const logs = await logScanner({ until: T.end })(s.sentBlock > 0 ? s.sentBlock : Math.max(0, latest - LATEST_BLOCKS + 1), latest,
+        (b, e) => withinTime(provider.send("eth_getLogs", [{ address: s.to, topics, fromBlock: ethers.toQuantity(b), toBlock: ethers.toQuantity(e) }]), T.left()));
+      for (const l of logs) {
+        if (!l || l.removed === true || !same(l.address, s.to) || !HEX32.test(String(l.transactionHash))) continue;
+        let ev = null;
+        try { ev = MARKET_V2_IFACE.parseLog({ topics: l.topics, data: l.data }); } catch (_) { ev = null; }
+        if (!ev || ev.name !== name || !same(ev.args.maker, wallet.address)) continue;
+        if (want ? !sameTerms(ev, want) : name === "BidMade" && opId != null && String(ev.args.agentId) !== String(opId)) continue;
+        const seen = await lookupTx(String(l.transactionHash), T.end);
+        return seen && seen.state === "mined" ? { hash: lc(l.transactionHash), rc: seen.rc } : null;
       }
       return false;
     } catch (_) { return null; }

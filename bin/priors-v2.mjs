@@ -87,6 +87,7 @@ import { resolveV2 } from "../sdk/env.mjs";
 import { claimSending, intentAbandoned, keyJournal, listUnconfirmed, loadObservation, lockKey, recordDir, releaseResend, removeIntent, saveObservation, saveUnconfirmed, settleRecord, sweepTombs } from "../sdk/tx-record.mjs";
 import { BLOCKSCOUT_API, blockscoutLookup } from "../sdk/explorer.mjs";
 import { secretOnCommandLine } from "./secret-args.mjs";
+import { agentsMintedTo, nodeWords } from "../packages/mcp/src/log-scan.mjs";
 
 const USAGE = `usage:
   priors-v2 join [--invite <code> | --seat <staker>] [--uri <agentURI>]
@@ -173,11 +174,14 @@ const vaultKind = (addresses, at) => (at && addresses.seatVaultV4 && at.toLowerC
 const usd = (u) => `${fmtUsdg(u)} USDG`;
 const when = (t) => new Date(t * 1000).toISOString().replace(".000Z", "Z");
 
+/** The longest the lookup of a key's identity may take. */
+const LOOKUP_MS = 60_000;
 /**
  * The identity this key acts for: PRIORS_AGENT_ID, else the one the invite names if the key owns it, else the one
- * identity it holds that was minted to it since the v2 deploy and never left it. null if it holds none. Only a mint
- * counts: anyone can transfer an identity with an open loan to this key, and `repay` would then pay that loan (own
- * audit 2026-10-01); one that left and came back carries what its interim holder borrowed (GHSA-mmp8).
+ * identity it holds that was minted to it since the v2 deploy and never left it (@priors/mcp's log-scan.mjs, its rule and
+ * lookup). null if it holds none. Only a mint counts: anyone can transfer an identity with an open loan to this key, and
+ * `repay` would then pay that loan (own audit 2026-10-01); one that left and came back carries what its interim holder
+ * borrowed (GHSA-mmp8). A lookup that can't be read in LOOKUP_MS is said, never "none".
  */
 async function findAgent(sdk, me, addresses, hint) {
   const reg = await sdk._registry();
@@ -189,26 +193,12 @@ async function findAgent(sdk, me, addresses, hint) {
     return Number(env);
   }
   if (hint != null && (await owns(hint))) return Number(hint);
-  if ((await reg.balanceOf(me)) === 0n) return null;
-  // the registry is not enumerable: find mints to this key in the logs since the v2 deploy, then keep what it still owns
-  const T = ethers.id("Transfer(address,address,uint256)");
-  const latest = await sdk.provider.getBlockNumber();
-  const from = Number(addresses.deployBlock || Math.max(0, latest - 50_000));
-  const ids = new Set();
-  for (let b = from; b <= latest; b += 50_000) {
-    const logs = await sdk.provider.getLogs({ address: await reg.getAddress(), topics: [T, ethers.zeroPadValue(ethers.ZeroAddress, 32), ethers.zeroPadValue(me, 32)], fromBlock: b, toBlock: Math.min(latest, b + 49_999) });
-    for (const l of logs) ids.add(BigInt(l.topics[3]));
+  let found;
+  try { found = await agentsMintedTo(me, { provider: sdk.provider, registry: await reg.getAddress(), from: addresses.deployBlock, until: Date.now() + LOOKUP_MS }); } catch (e) {
+    throw new Error(`the identity of ${me} could not be looked up (${nodeWords(e) ?? e?.shortMessage ?? e?.message ?? e}): set PRIORS_AGENT_ID to the one to act for`);
   }
-  // then drop any that left this key since, even if it came back
-  if (ids.size) {
-    const asked = [...ids].map((id) => ethers.toBeHex(id, 32));
-    for (let b = from; b <= latest; b += 50_000) {
-      const logs = await sdk.provider.getLogs({ address: await reg.getAddress(), topics: [T, ethers.zeroPadValue(me, 32), null, asked], fromBlock: b, toBlock: Math.min(latest, b + 49_999) });
-      for (const l of logs) ids.delete(BigInt(l.topics[3]));
-    }
-  }
-  const mine = [];
-  for (const id of ids) if (await owns(id)) mine.push(Number(id));
+  if (found.held === 0n) return null;
+  const mine = found.ids.map(Number);
   if (mine.length === 1) return mine[0];
   if (mine.length > 1) throw new UsageError(`this key owns identities ${mine.map((i) => "#" + i).join(", ")}: set PRIORS_AGENT_ID to pick one`);
   throw new UsageError("this key owns an identity that was not minted to it since the v2 deploy and held ever since (minted earlier, transferred to it, or back after leaving it): set PRIORS_AGENT_ID to the id you mean to use, only one you know is yours");
@@ -246,7 +236,7 @@ function walletLines(s, declared) {
   if (declared !== ethers.ZeroAddress) return [`  wallet    ${at} (not the declared wallet, which is ${declared}: x402 income counts toward Score v2 only when paid to that address)`];
   return [
     `  wallet    ${at} (no wallet declared, a transfer clears it: x402 income does not count toward Score v2 until one is)`,
-    `            to declare this key: \`npx -y @priors/mcp@0.26.1 link-wallet --agent ${s.agentId}\` (priors-mcp link-wallet) signs with PRIORS_KEY; send the setAgentWallet call it prints from this key, the owner, within 4 minutes`,
+    `            to declare this key: \`npx -y @priors/mcp@0.26.2 link-wallet --agent ${s.agentId}\` (priors-mcp link-wallet) signs with PRIORS_KEY; send the setAgentWallet call it prints from this key, the owner, within 4 minutes`,
   ];
 }
 

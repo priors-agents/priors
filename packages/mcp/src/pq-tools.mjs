@@ -34,14 +34,12 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { ethers } from "ethers";
 import * as PQ from "./pq-binding.mjs";
 import { receiptBy, refused } from "./sent.mjs";
+import { logScanner } from "./log-scan.mjs";
 
 /** The parameter set pq_bind makes (FIPS 205, SHA2, category 1, small signatures). */
 export const ALGORITHM = "SLH-DSA-SHA2-128s";
 /** PRIORS_MAX_PQ_GAS_TOTAL's default: room for one anchor (about 34,000 gas, 37,400 held) and a retry. */
 export const DEFAULT_PQ_GAS_TOTAL = 100_000;
-/** The most blocks one eth_getLogs with an address covers on Robinhood Chain's public node (web/pq-binding.js LOG_SPAN),
- *  halved down to MIN_SPAN when a node refuses a range. */
-const LOG_SPAN = 10_000_000, MIN_SPAN = 50_000;
 // the PEM label, split so that no secret-shape scanner reads this source as a key
 const PEM_LABEL = ["PRIVATE", "KEY"].join(" ");
 const HASH = /^0x[0-9a-fA-F]{64}$/;
@@ -84,7 +82,7 @@ function pemOf(sk) {
   return out;
 }
 
-export function registerPqTools({ tool, serial, needWallet, provider, ToolError, settings, platform = process.platform }) {
+export function registerPqTools({ tool, serial, needWallet, provider, ToolError, callBudgetMs, settings, platform = process.platform }) {
   const { dir, gasTotal } = settings;
   let gasSpent = 0; // what pq_bind spent (or may have spent) while the server runs, against gasTotal
   const rpc = (method, params = []) => provider.send(method, params);
@@ -95,23 +93,11 @@ export function registerPqTools({ tool, serial, needWallet, provider, ToolError,
    *  ERC-8373 binding of its own address, and that no revocation it anchored names (web/pq-binding.js's rule); null when
    *  there is none. A read that fails throws: never "not bound". */
   async function boundOf(me) {
-    const logs = [];
+    let logs;
     try {
       const latest = Number(BigInt(await rpc("eth_blockNumber")));
       const who = ethers.zeroPadValue(me, 32);
-      let span = LOG_SPAN;
-      for (let b = PQ.ANCHOR_FROM_BLOCK; b <= latest;) {
-        const e = Math.min(latest, b + span - 1);
-        let got;
-        try { got = await rpc("eth_getLogs", [{ address: PQ.ANCHOR_ADDRESS, topics: [PQ.ANCHORED_TOPIC, who], fromBlock: hexq(b), toBlock: hexq(e) }]); } catch (err) {
-          if (span <= MIN_SPAN) throw err;
-          span = Math.max(MIN_SPAN, Math.floor(span / 2));
-          continue;
-        }
-        if (!Array.isArray(got)) throw new Error("the node answered something other than a list of logs");
-        logs.push(...got);
-        b = e + 1;
-      }
+      logs = await logScanner({ until: Date.now() + callBudgetMs / 2 })(PQ.ANCHOR_FROM_BLOCK, latest, (b, e) => rpc("eth_getLogs", [{ address: PQ.ANCHOR_ADDRESS, topics: [PQ.ANCHORED_TOPIC, who], fromBlock: hexq(b), toBlock: hexq(e) }]));
     } catch (e) {
       throw new ToolError(`this wallet's anchors on PqBindingAnchor could not be read from Robinhood Chain (${String(e?.shortMessage || e?.message || e).slice(0, 160)}), so pq_bind cannot tell whether it is bound already. ${NOTHING} Try again in a minute.`);
     }

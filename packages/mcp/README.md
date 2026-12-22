@@ -61,8 +61,9 @@ Tools that move money state the amounts in their answer, are marked destructive 
 descriptions tell the assistant to confirm with you first. They run one at a time and each answers within 45 s, under an
 MCP client's usual 60 s timeout: one whose transactions have not confirmed by then says so and goes on, and a money
 call made meanwhile does nothing and says so. After two minutes a new call can act while that one still runs; what that
-one may still borrow, sign or save keeps counting against the session caps until it ends. `credit_status` answers
-within 45 s too: a node that stops answering gets "the chain did not answer", and nothing changes. Merchant text (response bodies, listings, redirect targets)
+one may still borrow, sign or save keeps counting against the session caps until it ends. (from 0.26.2) From then on it
+sends no post and nothing more to Base, whose limits are read from the chain (`PRIORS_SOCIAL_MAX_DAY`,
+`PRIORS_MAX_BASE_FLOAT_USD`). `credit_status` answers within 45 s too: a node that stops answering gets "the chain did not answer", and nothing changes. Merchant text (response bodies, listings, redirect targets)
 comes back between random `<<merchant-data …>>` markers, as data. They act on Robinhood Chain mainnet.
 
 ## Open loans at a session's start (since 0.19.0)
@@ -741,7 +742,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 |---|---|---|
 | `PRIORS_KEY_FILE` | none | (0.8.0) the path of a file holding the agent wallet's private key, readable by your user only (`chmod 600`; on Windows an access list for you alone); a file others can read is refused and not read. Absolute, or starting with `~/`. Not together with `PRIORS_KEY` |
 | `PRIORS_KEY` | none | the agent wallet's private key; without it (or `PRIORS_KEY_FILE`) only the read-only tools work |
-| `PRIORS_AGENT_ID` | looked up from the identity registry | the Priors agent id the wallet acts for (the lookup finds only identities minted to the wallet since the v2 deploy that never left it, never one transferred to it, nor (0.8.1) one that left and came back; set it for an older, a bought or a returned one, or when the wallet holds several; (0.8.0) required with a daily limit) |
+| `PRIORS_AGENT_ID` | looked up from the identity registry | the Priors agent id the wallet acts for (the lookup finds only identities minted to the wallet since the v2 deploy that never left it, never one transferred to it, nor (0.8.1) one that left and came back; set it for an older, a bought or a returned one, or when the wallet holds several, or (0.26.2) when `PRIORS_RPC`'s first node reads the logs of few blocks at a time: a tool then says the agent could not be looked up; (0.8.0) required with a daily limit) |
 | `PRIORS_RPC` | `https://rpc.mainnet.chain.robinhood.com,https://robinhood-rpc.publicnode.com` (0.24.0; before, the first alone: it still takes every transaction) | JSON-RPC endpoint, or (0.24.0) a comma-separated list of them, each http(s) (an entry that is not stops the start); a private URL is redacted from every answer, each URL of a list too; (0.12.0) a signed transaction is sent once: never again after an HTTP 429, which then counts as a lost answer (reads are retried). With a list (0.24.0), a read the first URL answers with HTTP 429, a 5xx, no answer within 5 s or a network error goes to the next, and reads stay off that URL for a minute; every transaction goes to the first URL alone, sent once and never to another, and its receipt, its lookup by hash, the wallet's nonce, the chain's height and its logs are read from that URL alone (a node behind it could show a transaction that landed as missing). One URL works exactly as before |
 | `PRIORS_FACILITATOR` | `https://facilitator.priors.trade` | where `find_services` lists merchants |
 | `PRIORS_MAX_PRICE_USD` | `1.00` | ceiling on what `pay_url` (and `pay_gateway`) may be told to pay per call |
@@ -796,7 +797,7 @@ may spend. Rows marked (0.8.0) take effect from that version; 0.7.x ignores them
 | `PRIORS_JOIN` | `off` | (since 0.11.0) `on` offers `join`, which registers the wallet's identity with the URI `priors:agent:mcp:<its address>`; a registration it sends is kept in `PRIORS_STATE_DIR` (`join-<wallet>.json`), with the id once mined, so none is sent twice (with `off`, in memory only); any value other than on or off stops the start. (0.12.0) It also offers `first_line`, whose transactions and invite are kept there too (`first-line-<wallet>.json`). (0.22.0) And `start`, both in one call, which keeps what it sends in those same two files |
 | `PRIORS_BOT_URL` | `https://priors.trade` | (since 0.12.0) read only with `PRIORS_JOIN=on`: the invite bot's site, where `first_line` posts `/prove` (its check, its proof, the signed proof); https, or http for localhost only (a test bot); any other value stops the start |
 | `PRIORS_MAX_BOND_TOTAL_USD` | `5` | (since 0.13.0) read only with `PRIORS_JOIN=on`: most `first_line` may post in bonds while the server runs (InviteBond's bond is 5 USDG, so one by default; `0` posts none), counted from the deposit's broadcast; a deposit refused before it, or that the chain shows moved nothing, counts nothing; a value it cannot read stops the start |
-| `PRIORS_STATE_DIR` | `~/.local/state/priors-mcp` (on Linux, else `~/.priors-mcp`: see the end of this row) | where the payments signed and not yet settled are kept (one owner-only file per wallet, never the key, with a short-lived `.lock` beside it while it is written), so a restart, a new session or another session of the same wallet resends them instead of signing again. An absolute path, or one starting with `~/` (a relative one is refused at start). A payment that cannot be written there is not sent. `off` keeps them in memory only (0.8.3) On Linux and macOS it must be yours alone: owned by your user with no group or other write bit, and no directory above it that other users can write to unless it is sticky like `/tmp`; otherwise the money tools refuse (another local user could move the records aside), name each folder at fault and the one command that closes yours, and the read-only tools still answer. (from 0.26.1) With it unset, on Linux, a wallet with no records yet keeps them in `~/.priors-mcp` when only a folder above the usual one is open to other users (`~/.local` is on an ordinary Ubuntu account), and goes on there once it is used. Keep `~/.priors-mcp` even when it looks empty: it holds either the records themselves or only the link `in-use`, which says which of the two folders this account's servers use. Give every client of a wallet the same version: 0.26.0 and older know the usual folder only. |
+| `PRIORS_STATE_DIR` | `~/.local/state/priors-mcp` (on Linux, else `~/.priors-mcp`: see the end of this row) | where the payments signed and not yet settled are kept (one owner-only file per wallet, never the key, with a short-lived `.lock` beside it while it is written), so a restart, a new session or another session of the same wallet resends them instead of signing again. An absolute path, or one starting with `~/` (a relative one is refused at start). A payment that cannot be written there is not sent. `off` keeps them in memory only (0.8.3) On Linux and macOS it must be yours alone: owned by your user with no group or other write bit, and no directory above it, nor (from 0.26.2) one that holds a link on the way to it, that other users can write to unless it is sticky like `/tmp` (from 0.26.2, a link on the way must then be yours or root's); otherwise the money tools refuse (another local user could move the records aside), name each folder at fault and the one command that closes yours, and the read-only tools still answer. (from 0.26.1) With it unset, on Linux, a wallet with no records yet keeps them in `~/.priors-mcp` when only a folder above the usual one is open to other users (`~/.local` is on an ordinary Ubuntu account), and goes on there once it is used. (from 0.26.2) Until that folder holds a record, the server's first line and its instructions say that this wallet's records start new there: if the wallet was used with an earlier version, set this to the folder that holds its records before anything is paid. A folder above the usual one that belongs to another user is refused. Keep `~/.priors-mcp` even when it looks empty: it holds either the records themselves or only the link `in-use`, which says which of the two folders this account's servers use. Give every client of a wallet the same version: 0.26.0 and older know the usual folder only. |
 
 Contract addresses (pool, lens, registry, USDG) come from `deployments/4663.v2.json`, bundled in the package, and the
 accepted stock tokens from `deployments/stock-assets.4663.json`. The stock vault's address (live since 2026-09-28)
@@ -811,7 +812,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.26.1"],
+      "args": ["-y", "@priors/mcp@0.26.2"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -833,7 +834,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.26.1"],
+      "args": ["-y", "@priors/mcp@0.26.2"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -846,7 +847,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.26.1' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.26.2' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -954,7 +955,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.26.1"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.26.2"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -966,7 +967,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.26.1"]
+    args: ["-y", "@priors/mcp@0.26.2"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -993,7 +994,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.26.1 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.26.2 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

@@ -17,7 +17,7 @@ Priors also runs a hosted, read-only MCP server for use on its own; this package
 ## Install
 
 ```bash
-npm install -g @priors/mcp@0.26.1        # the priors-mcp command
+npm install -g @priors/mcp@0.26.2        # the priors-mcp command
 hermes plugins install priors            # once listed in Hermes's plugin catalog
 hermes plugins enable priors             # portable packages install disabled
 ```
