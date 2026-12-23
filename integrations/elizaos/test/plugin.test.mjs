@@ -19,7 +19,7 @@ function fakeRuntime(settings = { PRIORS_OWNER_ENTITY_IDS: OWNER }, answers = {}
       return { content: [{ type: "text", text: a ?? `${name} ok` }], isError: false };
     },
   });
-  priorsOf(runtime, { connect, base: {} }); // the plugin's own lookup now finds this one
+  priorsOf(runtime, { connect, base: {}, keyOf: () => ({ key: "", problem: null }) }); // the plugin's own lookup now finds this one; no key file is read
   return { runtime, calls };
 }
 const OWNER = "11111111-1111-4111-8111-111111111111"; // the elizaOS entity the agent's operator speaks as

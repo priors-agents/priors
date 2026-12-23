@@ -7,8 +7,10 @@
 // actions answer only the operator's elizaOS entities (PRIORS_OWNER_ENTITY_IDS): in a room, a message is from whoever
 // spoke in it, not from the agent's operator (GHSA-p29w). And they act only on a plain instruction, read whole
 // (payInstructionOf, repayInstructionOf): any other message is refused with what was not clear, nothing masked or
-// guessed.
+// guessed. And one message is one instruction: the money actions act on it once, however often elizaOS runs them on it
+// (once.js).
 import { priorsOf } from "./priors.js";
+import { oncePerMessage } from "./once.js";
 import { urlOf, agentIdOf, payInstructionOf, repayInstructionOf } from "./parse.js";
 
 const textOf = (message) => String((message && message.content && message.content.text) || "");
@@ -42,6 +44,11 @@ function notOperator(runtime) {
 // what a refusal asks for instead
 const PAY_PLAINLY = "Write one plain instruction, for example \"Pay https://seller.example/report at most 0.10, borrow up to 5\" (or \"don't borrow\"), with nothing quoted, in code or in markup; a JSON request body may follow it.";
 const REPAY_PLAINLY = "Write one plain instruction, for example \"Repay loan 50900\", with nothing quoted, in code or in markup.";
+
+/** What a money action answers when its message was acted on already; `did`: "paid" or "repaid". */
+const alreadyActedOn = (did) => `Nothing more was ${did}: this message was acted on already, and one message is one instruction, whatever the first run came to, a refusal included (its own answer says). To do it again, the operator sends the instruction again as a new message; an edited message is the same message.`;
+/** One money call for `message`, the first time it is acted on for this agent's wallet; else null. */
+const callOnce = (runtime, message, tool, args) => oncePerMessage(message, () => priorsOf(runtime).walletId(), () => priorsOf(runtime).wallet(tool, args));
 
 /** Answer through the callback and as the action's result. */
 async function answer(callback, action, ok, text, data = {}) {
@@ -96,7 +103,8 @@ export const payX402Action = {
     const { url, maxPrice, borrow, body } = p;
     // a borrow the message names, 0 included, is passed as said; none named leaves it to @priors/mcp's own setting
     const args = { url, max_price_usd: maxPrice, ...(borrow !== null ? { max_borrow_usd: borrow } : {}), ...(body ? { method: "POST", body } : {}) };
-    const r = await priorsOf(runtime).wallet("pay_url", args);
+    const r = await callOnce(runtime, message, "pay_url", args);
+    if (!r) return answer(callback, "PRIORS_PAY_X402", false, alreadyActedOn("paid"), { url });
     return answer(callback, "PRIORS_PAY_X402", r.ok, r.text, { url, maxPrice, maxBorrow: borrow ?? 0, ...(body ? { method: "POST" } : {}) });
   },
   examples: [[
@@ -118,7 +126,8 @@ export const repayAction = {
     const p = repayInstructionOf(textOf(message), { names: namesOf(runtime) });
     if (p.unclear) return answer(callback, "PRIORS_REPAY", false, `Nothing was repaid: ${p.unclear}. ${REPAY_PLAINLY}`, {});
     const loan = p.loanId;
-    const r = await priorsOf(runtime).wallet("repay", { loan_id: loan });
+    const r = await callOnce(runtime, message, "repay", { loan_id: loan });
+    if (!r) return answer(callback, "PRIORS_REPAY", false, alreadyActedOn("repaid"), { loanId: loan });
     return answer(callback, "PRIORS_REPAY", r.ok, r.text, { loanId: loan });
   },
   examples: [[

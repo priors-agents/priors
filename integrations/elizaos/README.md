@@ -35,11 +35,17 @@ Add it to the character's plugins (elizaOS 1.7 or later):
 | `PRIORS_OWNER_ENTITY_IDS` | the elizaOS entity ids whose messages may make the agent pay or repay, comma-separated. In a room (Discord, Telegram, X replies) a message is from whoever spoke, so unset, `PRIORS_PAY_X402` and `PRIORS_REPAY` answer no one; `*` lets anyone in the agent's rooms make it pay, within the caps below. The reads answer everyone. New in 0.3.0: an agent upgraded without it pays and repays for no one, so set it when upgrading |
 | `PRIORS_PAY_HOSTS` | the only hosts a payment may go to, comma-separated |
 | `PRIORS_MAX_PRICE_USD` | most one x402 call may cost (default 1.00) |
-| `PRIORS_STATE_DIR` | where the daily caps and sent payments are kept: a directory only this user can write to, with no group- or world-writable parent (otherwise nothing is signed) |
+| `PRIORS_STATE_DIR` | where the daily caps and sent payments are kept: a directory only this user can write to, with no group- or world-writable parent, the folders of any link on the way included (otherwise nothing is signed). Unset: `~/.local/state/priors-mcp`; on Linux, a wallet with no records yet keeps them in `~/.priors-mcp` when other users can write to a folder above the first |
 | `PRIORS_MAX_SPEND_DAY_USD`, `PRIORS_MAX_BORROW_DAY_USD` | optional daily caps |
 | `PRIORS_AUTO_BORROW_USD` | optional, off by default (`@priors/mcp` 0.15.0): auto-borrow. A payment whose message names no borrow then borrows the gap on its own, up to this amount, for 14 days, only while the agent wallet's Autopay covers the loan (from 0.3.0, on `@priors/mcp` 0.16.0, never while the agent wallet is its owner's own address, which Autopay does not repay under a wallet plan). Needs `PRIORS_MAX_BORROW_DAY_USD` above 0, `PRIORS_PAY_HOSTS`, `PRIORS_AGENT_ID` and `PRIORS_STATE_DIR` |
 
 Without a key, only `PRIORS_AGENT_RECORD` works.
+
+**Two agents on one wallet, in one process:** they share one set of limits and totals, so give them the same `PRIORS_*`
+settings. If any differs, only the first one to use the wallet pays: the other reads its line and repays its own loans, and
+its payments are refused. That includes two agents with different `PRIORS_AGENT_ID`s: to have both pay, give each its own
+wallet. A changed setting, a raised cap included, needs a restart of the process: stopping and starting the agent is not
+enough (below).
 
 ## Actions
 
@@ -63,16 +69,52 @@ The plugin runs [`@priors/mcp`](https://www.npmjs.com/package/@priors/mcp) in pr
 and reads records from the hosted read-only server at `https://mcp.priors.trade/mcp`. Every cap, the host
 allowlist and the signing are `@priors/mcp`'s own: a payment above `max_price_usd` or to a host outside
 `PRIORS_PAY_HOSTS` is refused before anything is signed, and the server's totals (`PRIORS_MAX_SPEND_USD` 5 and
-`PRIORS_MAX_BORROW_TOTAL_USD` 25 by default while it runs) bound what one process can spend or borrow. That server is
-kept for the runtime's life: a call that fails or times out leaves it and its totals as they are. (Corrected 2026-12-12:
-up to 0.4.4 a call that threw, in practice a read waiting past 180 s on a node that stopped answering, dropped it, and
-the next call's new server started its totals at 0: GHSA-x8x2-m268-pfrp, fixed in 0.4.5.) Amounts and
+`PRIORS_MAX_BORROW_TOTAL_USD` 25 by default while it runs) bound what one process can spend or borrow from one wallet
+([below](#one-wallet-one-set-of-totals)). Amounts and
 URLs are read from the message of a sender listed in `PRIORS_OWNER_ENTITY_IDS`, never chosen by the model, and only
 from a message that is one plain instruction (below): the URL is taken out before the amounts are read, so nothing in
 a seller's path or query (`/pay1/borrow5.json`, `#123`) is ever read as a price, a borrow or an id, and the JSON body
 is taken out too, so nothing in a prompt is read as a price or a borrow. A message must write exactly one JSON object
 for the body: with two (an example before the body), one that does not parse (a body cut short), or one joined to the
 URL with no space, nothing is paid.
+
+## One wallet, one set of totals
+
+One `@priors/mcp` pays from a wallet for as long as the process runs, whichever agent asks. So a second agent on the same
+wallet, or an agent that elizaOS stops and starts, goes on with the same totals, the same payments still out and the same
+queue of money calls. The wallet is recognised by its key, whether it comes from `PRIORS_KEY` or `PRIORS_KEY_FILE`. A call
+that fails or times out leaves the server and its totals as they are; only a server that never started is made again.
+
+- **Settings that differ.** That server runs on the settings of the first agent that used the wallet. An agent whose
+  `PRIORS_*` settings differ from them pays nothing: the answer names the settings that differ, never their values, and
+  nothing is signed. It still reads its own line and repays its own loans, on a server of its own that never pays. Settings
+  are compared as written, so a default written out (`PRIORS_MAX_SPEND_USD` "5") differs from one left unset. The key and
+  `PRIORS_OWNER_ENTITY_IDS` are not compared.
+- **To change a setting**, restart the process. Until then an agent started again with the changed setting is refused in the
+  same way.
+- **What the totals do not cover.** They are in memory: another process, a restart of this one, or a second copy of this
+  plugin loaded in it starts them again. `PRIORS_MAX_SPEND_DAY_USD` and `PRIORS_MAX_BORROW_DAY_USD` hold across all three,
+  while they share one `PRIORS_STATE_DIR`; they need `PRIORS_AGENT_ID`.
+
+(Corrected 2026-12-12: up to 0.4.4 a call that threw, in practice a read waiting past 180 s on a node that stopped
+answering, dropped the server, and the next call's new one started its totals at 0: GHSA-x8x2-m268-pfrp, fixed in 0.4.5.)
+
+## One message, one instruction
+
+`PRIORS_PAY_X402` and `PRIORS_REPAY` act on a message once. elizaOS can run an action several times on one message: when the
+model lists it more than once, or under its other names, and in multi-step mode, where the model picks again after reading
+the last answer. Every run after the first is refused, with nothing signed, and its answer starts "Nothing more was paid:"
+(or "Nothing more was repaid:").
+
+- The message is used up whatever the first run came to: paid, refused by a cap, or failed. To pay again, or to try again
+  after a refusal, send the instruction again as a new message. If a payment's answer was lost, the new message sends that
+  same payment again while it can still settle, and signs no second one.
+- An edited message is the same message. The exception is a message refused because it was not one plain instruction, or
+  because it did not come from an operator: nothing was tried, so an edit that completes it is acted on, once.
+- This holds for the wallet and the message's id, across the agents of one process. elizaOS gives each agent its own id for a
+  message, so in a room with two agents of one wallet, a message both of them act on is one instruction to each.
+- The last 10,000 messages are remembered, in memory, and one still being handled always is. After a restart, a message
+  that a chat service delivers again is acted on again.
 
 ## What the money actions accept
 

@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.4.10 (2026-12-23)
+
+Two security fixes. Every earlier version is affected and should be upgraded. If two of your agents share a wallet, read
+the first of the two bullets at the end before you upgrade.
+
+It runs `@priors/mcp` 0.26.2 (it ran 0.24.1), on the same `@priors/x402` 0.11.3. Of that package's changes since, these reach
+this plugin:
+
+- A payment signed earlier and still out is sent again only within the terms of the message that asks again, its price
+  included (0.25.3).
+- The records folder (`PRIORS_STATE_DIR`): with it unset, payments no longer refuse on an ordinary Ubuntu account, whose
+  `~/.local` the user's own group can write to; a wallet with no records yet keeps them in `~/.priors-mcp` there (0.26.1).
+  A folder or a key file reached through a link is checked whole (0.26.2). When another user could have moved earlier records
+  away, `@priors/mcp` says that a wallet's records start new only on its own first line and in its instructions, and this
+  plugin shows neither: if the wallet was used before, set `PRIORS_STATE_DIR` to its records.
+- An answer about a transaction that may be out names its hash, also when the call ran out of time, and one about a payment
+  whose answer was lost names its authorization's nonce (0.26.1).
+- With Base on in the process env (`PRIORS_PAY_NETWORKS`, `PRIORS_BRIDGE`, `PRIORS_AUTO_BASE_USD`; off by default), a payment
+  that ran on for minutes could bring the Base float above `PRIORS_MAX_BASE_FLOAT_USD` once; it no longer can (0.26.2).
+- With `PRIORS_AGENT_ID` unset, reading the line, repaying and paying on credit work again: the lookup of the wallet's agent
+  had been timing out (0.26.2).
+
+The others do not: they are in tools this plugin does not offer (posts, files, post-quantum keys, the board).
+
+- **One set of session totals for a wallet, for the whole process** (a security fix). One `@priors/mcp` pays from a wallet for
+  as long as the process runs, whichever agent asks: the session totals (`PRIORS_MAX_SPEND_USD`,
+  `PRIORS_MAX_BORROW_TOTAL_USD`), the payments still out and the queue of money calls are the wallet's. The wallet is
+  recognised by its key, from `PRIORS_KEY` or `PRIORS_KEY_FILE`.
+  - **An agent whose `PRIORS_*` settings differ from those of the first agent that used the wallet pays nothing.** The answer
+    names the settings that differ, never their values. It still reads its line and repays its own loans. This includes two
+    agents with different `PRIORS_AGENT_ID`s: to have both pay, give each its own wallet.
+  - **A changed setting needs a restart of the process**; stopping and starting the agent is not enough.
+  - **Residual:** the totals are in memory, so another process, a restart of this one, or a second loaded copy of the plugin
+    starts them again. The daily limits, when set, hold across those.
+- **One message is acted on once** (a security fix). `PRIORS_PAY_X402` and `PRIORS_REPAY` act on a message once for the wallet,
+  across the agents of a process. A later run is refused with nothing signed, whatever the first one came to. To pay again,
+  or to try again after a refusal, send the instruction again as a new message.
+  - **Residual:** the messages are remembered in memory (the last 10,000, and any still being handled), so after a restart a
+    message a chat service delivers again is acted on again. elizaOS gives each agent its own id for a message, so in a room
+    with two agents of one wallet, a message both act on is one instruction to each.
+
 ## 0.4.9 (2026-12-18)
 
 A security fix. Every earlier version is affected and should be upgraded. It runs `@priors/mcp` 0.24.1 (it ran 0.23.2),
