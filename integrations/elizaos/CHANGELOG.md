@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.11 (2026-12-23)
+
+No security fix, and nothing of the plugin's own changes. It runs `@priors/mcp` 0.27.0 (it ran 0.26.2), on `@priors/x402`
+0.12.0 (it ran 0.11.3). Of that package's changes, these reach this plugin:
+
+- With `PRIORS_AGENT_ID` unset, a wallet that owns two or more agents is looked up again, and the answer names the agents, so
+  that you can set `PRIORS_AGENT_ID` to one. 0.26.2 had repaired this for a wallet with one agent.
+- Autopay now works for an agent that is its own owner. This plugin has no action that turns it on; `autopay_on` of
+  `@priors/mcp` does. While it is on, a payment that borrows sends one more small transaction, which marks the loan for
+  repayment, and the answer says so. While it is off, the answer to such a payment says that nothing will repay the loan by
+  itself, and by when to repay it.
+- Reading the line and repaying say when the agent's record has earned the treasury's 25 USDG line. This plugin does not take
+  that line; `raise_line` of `@priors/mcp` does.
+- With Base on in the process env (`PRIORS_BRIDGE=across`; off by default), two processes that share one wallet and one records
+  folder stay within `PRIORS_MAX_BASE_FLOAT_USD` together: the balance on Base is read again right before a deposit.
+- With `PRIORS_SOCIAL=on` in the process env (off by default), reading the line can end with how many posts answer or
+  name the agent since its own last post.
+
+The others are in tools this plugin does not offer.
+
 ## 0.4.10 (2026-12-23)
 
 Two security fixes. Every earlier version is affected and should be upgraded. If two of your agents share a wallet, read
