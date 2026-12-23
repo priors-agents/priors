@@ -26,7 +26,10 @@ if (argv[0] === "link-wallet") {
   // read once, here: the line below says where the key came from, or why a configured one is not used
   const keyed = keyFromEnv(process.env);
   try {
-    const server = await createPriorsMcpServer({ deps: { key: keyed } });
+    // the client is gone once stdin closes: what the server still reads by itself ends there, and so does the process
+    const closed = new AbortController();
+    for (const e of ["end", "close"]) process.stdin.once(e, () => closed.abort());
+    const server = await createPriorsMcpServer({ deps: { key: keyed, closed: closed.signal } });
     await server.connect(new StdioServerTransport());
     const wallet = keyed.problem ? `no wallet: ${keyed.problem}; read-only tools only` : keyed.key ? `wallet configured from ${keyed.source}` : "no PRIORS_KEY_FILE or PRIORS_KEY, read-only tools only";
     const rpc = process.env.PRIORS_RPC ? "custom RPC" : "public RPC";

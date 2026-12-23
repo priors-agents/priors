@@ -532,10 +532,18 @@ it approves a budget and enrolls once, and Priors' keeper (or anyone) repays eac
 from that wallet, while it holds enough. AutoRepay has no owner and no upgrade; it sends the wallet's USDG only to the
 pool, for the agent's own loans. A plan lasts while the agent keeps the owner and the wallet it was set under: after a
 new key or a sale, `autopayStatus` says `stale` and `autopayOn` is needed again. From 0.5.0 `autopayOn` refuses
-AutoRepay v1 (retired before use) with `AUTOREPAY_V1`. The wallet must be a key of the agent's own, declared with the
-registry's `setAgentWallet`, not the owner's address: an agent whose declared wallet is its owner (what `register()`
-leaves) is repaid by AutoRepay under its owner's plan only, so `autopayOn` refuses it with `OWNER_IS_WALLET` and
-`autopayStatus` answers `ownerIsWallet: true` (since the version after 0.8.5).
+AutoRepay v1 (retired before use) with `AUTOREPAY_V1`.
+
+An agent whose declared wallet is its owner (what `register()` leaves; `autopayStatus` answers `ownerIsWallet: true`) is
+repaid by AutoRepay under its owner's plan only. For it, from 0.12.0, `autopayOn` sets that plan from the same wallet: the
+same limited approval, `enrollOwner`, then `cover(loanId)` for each open loan this wallet took and has not marked (0.8.6 to
+0.11.3 refused it with `OWNER_IS_WALLET`). That plan pays only loans marked as the owner's own, so mark each new loan once its
+borrow is mined: `autopayCover(c, wallet, loanId)`, or `autopayOn` again, which marks what is left. For such an agent
+`autopayStatus` adds `ownerPlan` and, per loan, `marked` and `unpaid` (null, or why the plan would not pay it: "off", "not
+marked", "over limit", "stale", "held", "closed", "another owner", "unread"). An `autopayOn` that stopped part way throws
+with `enrolled`, `covered` and `unmarked`. After a sale, a loan the seller took and marked is still the seller's debt: the
+seller's plan still pays it, never a loan the buyer takes. The seller cannot set the plan again (`enrollOwner` answers
+only the agent's owner now), and `autopayOff` still revokes it.
 
 ```js
 import { autopayContracts, autopayOn, autopayStatus, autopayOff, defaultCap } from "@priors/x402/autopay";

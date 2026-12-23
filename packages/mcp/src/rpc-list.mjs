@@ -5,6 +5,8 @@
 // the wallet's nonce, the chain's height and its logs never come from another node, which may not have seen it yet and
 // would answer "none" (no receipt, no transaction, no log, an older height), read as "never sent" or "dropped" (lookupTx,
 // x402's refusedUnsent, market-tools.mjs bidLanded's BidMade logs). Unset: DEFAULT_RPCS.
+import http from "node:http";
+import https from "node:https";
 import { ethers } from "ethers";
 
 /** Unset PRIORS_RPC: Robinhood Chain's public RPC first, 0.23.2's one URL, so every transaction and its lookups go where
@@ -98,3 +100,22 @@ export class FallbackRpcProvider extends ethers.JsonRpcProvider {
     throw new Error("unreachable");
   }
 }
+
+/** [social-answered] One JSON-RPC request to `url`, sent once: an HTTP 429 or any other failure throws, where ethers' provider
+ *  would ask again, and `signal` closes its connection, where ethers' cancel leaves it open and the process waiting for it. It
+ *  shares Node's own agent with that provider, so its open connections too. */
+export const askOnce = (url) => (method, params, signal) => new Promise((ok, no) => {
+  const at = new URL(url), body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
+  const req = (at.protocol === "http:" ? http : https).request(at, { method: "POST", signal, headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) } }, (res) => {
+    const got = [];
+    res.on("error", no).on("data", (d) => got.push(d)).on("end", () => {
+      try {
+        if (res.statusCode !== 200) throw new Error(`HTTP ${res.statusCode}`);
+        const j = JSON.parse(Buffer.concat(got).toString("utf8"));
+        if (j.error || j.result === undefined) throw Object.assign(new Error(String(j.error?.message ?? "no result")), { code: j.error?.code });
+        ok(j.result);
+      } catch (e) { no(e); }
+    });
+  });
+  req.on("error", no).end(body);
+});

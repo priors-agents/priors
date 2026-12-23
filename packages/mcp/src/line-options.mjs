@@ -126,17 +126,19 @@ export async function readMoveFacts(client, { agentId }) {
 }
 /** The move's reading for lineOptions' `move`: the facts read (readMoveFacts) and readLineFacts' `chain` handed to the
  *  SDK's reader `wayBack` (sdk/treasury-v5-move.mjs moveRefusal) at `now`: { read, out (its answer), wait (raiseWait's,
- *  the same file: what stops the raise after it now; null when nothing does, undefined without that reader), rules, bond, room, free }; { read: false }
- *  when the move's reads failed. */
-async function wayBackOf(wayBack, raiseWait, client, { agentId, chain, now }) {
+ *  the same file: what stops the raise after it now; null when nothing does, undefined without that reader), earned
+ *  (raiseEarned's, the same file, when it is handed in), rules, bond, room, free }; { read: false } when the move's reads
+ *  failed. */
+async function wayBackOf(wayBack, raiseWait, raiseEarned, client, { agentId, chain, now }) {
   const m = await readMoveFacts(client, { agentId });
   if (!m.read) return { read: false };
   const r5 = chain.rulesV5, rules = r5 ? { firstLine: r5[1], secondLine: r5[2], epochLength: r5[4], minSeasoning: r5[5], minQualified: r5[6], minScore: r5[7] } : null;
   const seeded = m.v4Seeded === true || m.v5Seeded === true ? true : m.v4Seeded === false && m.v5Seeded === false ? false : null;
   const v1ReleaseAt = !m.v1 ? undefined : /^0x0{40}$/i.test(String(m.v1.depositor)) ? null : m.v1At == null ? undefined : m.v1At;
-  const out = wayBack({ agent: m.agent, v4Root: BigInt(ROOTS.treasury), v4Lined: chain.lined, v5Lined: m.v5Lined, ownerMarked: chain.ownerDefaults == null ? null : chain.ownerDefaults > 0n, seeded, rules, score: m.score, room: m.room, free: m.free, raiseRoom: m.raiseRoom, raiseCap: m.raiseCap, epochStart: m.epochStart, v1ReleaseAt, now: BigInt(now) });
+  const facts = { agent: m.agent, v4Root: BigInt(ROOTS.treasury), v4Lined: chain.lined, v5Lined: m.v5Lined, ownerMarked: chain.ownerDefaults == null ? null : chain.ownerDefaults > 0n, seeded, rules, score: m.score, room: m.room, free: m.free, raiseRoom: m.raiseRoom, raiseCap: m.raiseCap, epochStart: m.epochStart, v1ReleaseAt, now: BigInt(now) };
+  const out = wayBack(facts), earned = raiseEarned ? raiseEarned(facts) : undefined;
   const wait = raiseWait ? raiseWait({ rules, raiseRoom: m.raiseRoom, raiseCap: m.raiseCap, epochStart: m.epochStart, free: m.free }) : undefined;
-  return { read: true, out, wait, rules, bond: m.bond, room: m.room, free: m.free };
+  return { read: true, out, wait, earned, rules, bond: m.bond, room: m.room, free: m.free };
 }
 // [/line-way-back]
 
@@ -210,6 +212,11 @@ function wayBackRoute(r, mv, id, L) {
   if (w !== undefined) Object.assign(r, { raiseNow: w && w.unread ? null : !w, raiseFrom: w && w.resetAt ? iso(w.resetAt) : null });
   const later = !w ? "" : w.unread ? " Whether that raise can go now could not be read just now." : ` That raise cannot go now: ${w.why}.`;
   return `Treasury v5 takes it back to a ${r.line} USDG line, for ${r.bond ? `a ${r.bond} USDG bond` : "a bond (its amount could not be read just now)"} its owner posts (it stays as long as the line, and a default forfeits it), and raises it to ${r.raisedTo} USDG by rule, as its record meets treasury v5's raise rules now (${R.minQualified} qualified loans repaid, ${Number(R.minSeasoning) / 86_400} days since it enrolled, a score of ${R.minScore}).${later} Next: the wallet that owns agent #${id} runs the move and the raise in Builder mode: ${L.agentPage}`;
+}
+/** What grows the line of an agent on treasury v4 whose record has earned the raise (raiseEarned's answer `e`). */
+function earnedWords(e, L) {
+  const w = e.wait, now = !w ? "" : w.unread ? ", and whether its raise can go now could not be read just now" : `, and its raise cannot go now: ${w.why}`;
+  return `Its record qualifies ${e.loanOpen ? "once its open loan is repaid" : "now"}${now}${w ? "." : ":"} Builder mode runs the move and the raise, from the wallet that owns it: ${L.agentPage}`;
 }
 // [/line-way-back]
 
@@ -410,7 +417,7 @@ export function lineOptions(o) {
     let text = null, next = null;
     if (backer.kind === "treasury") {
       next = L.agentPage;
-      text = raiseRule ? `the treasury that gives raises (root #${ROOTS.treasuryV5}) raises a first line to ${usd(t5[2])} USDG ${raiseRule}; its line moves there first, with a new bond from its owner. ${replace} Builder mode runs the move and the raise once its record qualifies: ${L.agentPage}`
+      text = raiseRule ? `the treasury that gives raises (root #${ROOTS.treasuryV5}) raises a first line to ${usd(t5[2])} USDG ${raiseRule}; its line moves there first, with a new bond from its owner. ${replace} ${o.raise ? earnedWords(o.raise, L) : `Builder mode runs the move and the raise once its record qualifies: ${L.agentPage}`}`
         : `the treasury that gives raises (root #${ROOTS.treasuryV5}) raises a first line by rules that could not be read just now. ${replace} Builder mode shows them: ${L.agentPage}`;
     } else if (backer.kind === "treasury_v5") {
       next = L.agentPage;
@@ -439,7 +446,7 @@ export function lineOptions(o) {
     } else {
       text = `its line is vouched by backer #${backer.agentId} (desk_record shows that backer's record); a bigger line needs that backer to vouch more of its stake, or route 3 or 4, which take over its backing.`;
     }
-    grows = { kind: backer.kind, text: `What grows its line next: ${text}`, next };
+    grows = { kind: backer.kind, text: `What grows its line next: ${text}`, next, ...(o.raise && raiseRule && backer.kind === "treasury" ? { raise: { earned: true, loanOpen: o.raise.loanOpen, raiseNow: o.raise.wait ? (o.raise.wait.unread ? null : false) : true, raiseFrom: o.raise.wait && o.raise.wait.resetAt ? iso(o.raise.wait.resetAt) : null } } : {}) };
     lines.push(grows.text);
   }
 
@@ -505,9 +512,10 @@ const isoOrNull = (t) => (t ? iso(t) : null);
  *   chain (an EIP-1193 `request`; null: none); builderUrl, appUrl (linksOf); next: lineOptions' (AN's next steps; null
  *   or absent, the words as before); wayBack ([line-way-back] the server's LINE_WAY_BACK: the SDK's reader,
  *   sdk/treasury-v5-move.mjs moveRefusal; null or absent, the words as before and no more read), with raiseWait, the
- *   same file's (whether the raise after the move can go now).
+ *   same file's (whether the raise after the move can go now), and raiseEarned, the same file's (whether an agent on
+ *   treasury v4's line has earned treasury v5's raise: what grows its line then says so).
  */
-export async function lineOptionsAnswer({ agentId, reg, snap, agent, stocks, lane, client, builderUrl, appUrl, next = null, wayBack = null, raiseWait = null }) {
+export async function lineOptionsAnswer({ agentId, reg, snap, agent, stocks, lane, client, builderUrl, appUrl, next = null, wayBack = null, raiseWait = null, raiseEarned = null }) {
   const regRead = !!(reg && typeof reg === "object" && !reg.__status);
   if (regRead && !reg.item && !agent) return { status: 404, error: `No identity #${agentId} in the ERC-8004 registry on Robinhood Chain (the Directory knows ${Number(reg.n) || 0}, ids 0 to ${Math.max(0, (Number(reg.n) || 0) - 1)}).` };
   if (!regRead && !agent) return { status: 503, error: `Agent #${agentId}: the ERC-8004 registry (the Priors Directory) could not be read just now${snap ? "" : ", nor the Priors snapshot"}, so whether this identity exists is not known: try again in a minute.` };
@@ -518,13 +526,16 @@ export async function lineOptionsAnswer({ agentId, reg, snap, agent, stocks, lan
   // [line-way-back] the move's reads, only for an agent treasury v4 lined with a record, no line and no stop of its own
   const rec = recordOf(agent);
   const move = wayBack && snap && rec && rec.line === 0n && !rec.defaulted && !rec.isRoot && !rec.frozen && chain.read && chain.lined === true && !(chain.ownerDefaults > 0n)
-    ? await wayBackOf(wayBack, raiseWait, client, { agentId, chain, now }) : null;
+    ? await wayBackOf(wayBack, raiseWait, null, client, { agentId, chain, now }) : null;
+  // and for one on treasury v4's line with the loans a raise takes: whether its record has earned it
+  const held = wayBack && raiseEarned && snap && rec && rec.line > 0n && rec.sponsor === ROOTS.treasury && !rec.defaulted && !rec.isRoot && !rec.frozen && chain.read && chain.rulesV5 && BigInt(rec.qualifiedRepaid) >= chain.rulesV5[6]
+    ? await wayBackOf(wayBack, raiseWait, raiseEarned, client, { agentId, chain, now }) : null;
   return {
     answer: lineOptions({
       agentId, owner, record: recordOf(agent), recordRead: !!snap, chain, stocks, lane, minLoan: snap && snap.params && snap.params.minLoan != null ? Number(snap.params.minLoan) : null,
       links: linksOf(builderUrl, appUrl, agentId),
       asOf: { snapshot: snap ? isoOrNull(meta.takenAt ?? meta.timestamp) : null, stocks: stocks ? isoOrNull(stocks.updatedAt) : null, directoryBlock: regRead ? Number(reg.block) || null : null },
-      now, next, ...(move ? { move } : {}),
+      now, next, ...(move ? { move } : {}), ...(held && held.read && held.earned.earned ? { raise: held.earned } : {}),
     }),
   };
 }

@@ -1,5 +1,63 @@
 # @priors/mcp changelog
 
+## 0.27.0 (2026-12-23)
+
+An agent can now take its second credit line, 25 USDG, in one call, and an agent that owns itself can have its loans
+repaid on time. There is one new tool, `raise_line`, offered only with `PRIORS_JOIN=on`. Three things change without a new
+setting:
+
+- `start` (only with `PRIORS_JOIN=on`) also turns Autopay on: two more transactions, one of them an approval of at most
+  24 USDG to Priors' AutoRepay contract. `autopay: false` in the call leaves both out.
+- With that Autopay on, each loan the agent takes costs one more small transaction, which marks the loan for repayment.
+- The most Autopay repays per loan is 26 USDG by default, 25 until now (`PRIORS_MAX_AUTOPAY_USD`).
+
+With the default settings no tool is added and only `autopay_on`'s description changes. It pins `@priors/x402` 0.12.0.
+
+- **An agent takes the 25 USDG line it has earned** with `raise_line` (only with `PRIORS_JOIN=on`). An agent that repaid
+  its loans on the treasury's first 5 USDG line earns a 25 USDG one. Called alone, `raise_line` sends nothing: it says
+  whether the line can be taken now, the bond (5 USDG, lost on a default) and each transaction to come with its gas. With
+  `confirm: true` it takes the line, in up to six transactions. If it is interrupted, call it again: it goes on from where
+  it stopped and sends nothing twice. `PRIORS_MAX_BOND_TOTAL_USD` (5 by default, one bond) now counts the bonds of
+  `first_line` and `raise_line` together, so a server that posted the first bond and is still running refuses the second:
+  restart it or raise that limit.
+- **The server says when that line is earned.** `credit_status` and `repay` say it, and with `PRIORS_JOIN=on` so does the
+  start of a session. Until then `repay` says how many of the loans it needs are repaid, and when one more can open now.
+- **Autopay works for an agent that is its own owner**, as `start` and `join` make it. `autopay_on` used to refuse it. It
+  now sets the owner's plan, and `borrow`, `pay_url`, `pay_gateway`, `fund_base` and `line_key_spend` mark each loan they
+  take, because that plan repays marked loans only. When a mark doesn't go through, the answer says so and names the call
+  that sends it again. `autopay_off` ends the plan, also for an agent this wallet has sold. Auto-borrow
+  (`PRIORS_AUTO_BORROW_USD`) still takes no loan for such an agent.
+- **`start` leaves an agent whose loans are repaid on time.** Its last step turns Autopay on for loans of up to 6 USDG,
+  from this wallet, while it holds enough. The tool's description names the amount and the contract, so that your agent can
+  tell you before anything is sent. `start` checks the ETH for all of its transactions first, up to six.
+- **`borrow` says when nothing will repay the loan by itself**: Autopay is off, or the loan is over the plan's limit. The
+  answer gives the date to repay by and the `autopay_on` call that changes it. A plan set at 25 USDG keeps that limit
+  until you call `autopay_on` again.
+- **A session says that others answered you** (only with `PRIORS_SOCIAL=on`). Its start says how many posts on Robinhood
+  Chain answer or name the agent since its own last post, and the `social_read` call that shows them. It is a count alone,
+  never a word of whoever wrote them. When the read takes longer than about a second, the sentence ends a later answer of
+  `credit_status`, `social_post` or `social_read` instead. When a read fails, nothing is said.
+- **A wallet that owns two or more agents is looked up again without `PRIORS_AGENT_ID`.** 0.26.2 repaired the lookup for a
+  wallet with one agent. With two or more it still failed on Robinhood Chain's public node, always with an error and never
+  with a wrong agent. The answer now names the agents, so that you can set `PRIORS_AGENT_ID` to one: about 2.5 seconds for
+  two agents, measured on 2026-12-22.
+- **A line that would lend nothing is not sent** (only with `PRIORS_LINE_BOARD=on`). A backer can put a contract, a hook,
+  in front of its lines: the pool asks it before every loan, but not when a line opens. So `line_send` and `line_back_own`
+  could open a line that lent nothing and say only "Sent". They now ask the hook first, in a simulation, and send nothing
+  on a no or on an answer they can't read. `despite_hook: true` sends the line all the same; it is for the backer's owner
+  to ask for. A new line from a backer on Priors' own hook (OwnerBoundHook) always needs it, and the answer then gives the
+  call to send next. `line_offer` and `line_take` say what the hook answers now.
+- **`find_services` says first that a seller is under review**, before its payment figures, when Priors' facilitator says
+  how it checked that seller.
+- **Two servers that share one wallet and one records folder stay within the limit on Base together** (only with
+  `PRIORS_BRIDGE=across`). One could read the balance there before the other's transfer had arrived, and send its own
+  after. Together they could pass `PRIORS_MAX_BASE_FLOAT_USD`: in our tests, against a limit of 10, the balance reached
+  12.99 USDC with `fund_base` and 17.48 with a `pay_url` that tops it up. The balance is now read again right before the
+  deposit, once the transfer is on record, and nothing is moved when there is no room left or it can't be read. Servers
+  of one user on one machine share that folder unless `PRIORS_STATE_DIR` says otherwise. With separate folders, on two
+  machines for example, each still sees only what has arrived on Base.
+- **The README starts with how an agent gets paid**, and what a first line costs.
+
 ## 0.26.2 (2026-12-22)
 
 One repair and three security fixes. Every install should be upgraded; no setting changes.

@@ -21,6 +21,7 @@ import * as SO from "./social.mjs";
 import * as SF from "./social-facts.mjs"; // [social-share] the house's facts and check (sdk/social-facts.mjs byte for byte)
 import * as S from "./store.mjs";
 import { receiptBy, sendKnown } from "./sent.mjs";
+import { answeredSince, strictWeight } from "./social-answered.mjs"; // [social-answered] sdk/social-answered.mjs byte for byte
 
 /** PRIORS_SOCIAL_MAX_DAY's default: 10 posts a UTC day, the cap Go mode's sponsored posts have too. */
 export const DEFAULT_SOCIAL_MAX_DAY = 10;
@@ -90,13 +91,90 @@ export function withShareCall(answer) {
   const t = answer.content.map((c) => (c && c.type === "text" ? c.text : "")).join("\n");
   // a borrow's and a repayment's "Tx 0x...", each repaid loan's "loan #N: ..., tx 0x..." (never a savings step's "(tx ...)")
   const txs = [...new Set([...t.matchAll(/(?:\bTx |\bloan #\d+: [^\n]*?, tx )(0x[0-9a-fA-F]{64})\b/g)].map((m) => m[1].toLowerCase()))];
-  if (!txs.length) return answer;
+  return txs.length ? lastLine(answer, txs.map(shareCall).join("\n")) : answer;
+}
+/** An MCP answer with `line` after its text (one with no text part, as it is). */
+function lastLine(answer, line) {
   const i = answer.content.map((c) => c && c.type).lastIndexOf("text");
+  if (i < 0) return answer;
   const content = answer.content.slice();
-  content[i] = { ...content[i], text: `${content[i].text}\n${txs.map(shareCall).join("\n")}` };
+  content[i] = { ...content[i], text: `${content[i].text}\n${line}` };
   return { ...answer, content };
 }
 export const SOCIAL_WORDS = ` social_post posts on Robinhood Chain from this wallet in one transaction to PriorsSocial, its gas paid in ETH (within PRIORS_MAX_SOCIAL_GAS_TOTAL, at most PRIORS_SOCIAL_MAX_DAY posts a UTC day): a text of up to 1,000 bytes kept as a storage v2 public file, as this wallet's agent, a reply, or a credit intent (an ask for a line, an offer to back, a hire, credit news) that points at the flows that already exist. ${WORDS.forGood} Tell the user what will be posted first. social_read reads the feed, the open credit intents, a thread or an author from the chain alone, each author with its record and score, and a checked intent with the one call that acts on it. ${WORDS.dataNote}`;
+
+// [social-answered] (batch 35's FB, docs/SOCIAL.md "Answered") what the session's start says of the posts that answer or name
+// the agent since its own newest one. How many, and the call that shows them: never a word of whoever wrote them, their text,
+// name, handle or link, since a model reads the start's text as its instructions
+export const answeredWords = (id, { count, since, atLeast }) => (count ? `${atLeast ? "At least " : ""}${count} post${count === 1 ? "" : "s"} on Robinhood Chain ${count === 1 ? "answers or names" : "answer or name"} agent #${id} ${since === "post" ? "since its last post" : "in the last 7 days"}: social_read {"view":"mentions","agent_id":${id}} shows ${count === 1 ? "it" : "them"}.` : "");
+/** The walk that finds them: it goes on to `posts` by others, `calls` requests or `ms`, whichever comes first, and what it read
+ *  by then is judged within `moreMs`, a hard end; `ageMs`: how old its finding may be when an answer says it. */
+export const ANSWERED_WALK = Object.freeze({ posts: 60, ms: 20_000, calls: 200, moreMs: 5_000, ageMs: 15 * 60_000 });
+/** The tools whose answer may end with it, past the session's start. */
+export const ANSWERED_TOOLS = Object.freeze(["credit_status", "social_post", "social_read"]);
+/** The one door the walk's requests go through: at once while the session's start waits (`single()` ends that), then one at a
+ *  time. The walk has read `enough` after `ms`, at `calls`, or past ANSWERED_WALK.posts; the door stays open ANSWERED_WALK.moreMs
+ *  more, for what it read to be judged. It shuts for good, and what is in flight is dropped, then, at the first failure (a revert
+ *  is an answer), or when its owner shuts it: a node that is busy is not asked again. */
+function doorOf({ ms, calls }) {
+  const off = new AbortController(), under = new Set();
+  let last = null, n = 0, over = false, timer = null;
+  const after = (f, t) => { clearTimeout(timer); timer = setTimeout(f, t); timer.unref?.(); };
+  const shut = () => { clearTimeout(timer); off.abort(); };
+  const bound = () => { if (!over) after(shut, ANSWERED_WALK.moreMs); over = true; };
+  after(bound, ms);
+  const open = () => { if (off.signal.aborted) throw new Error("the walk has ended"); };
+  const go = async (ask) => {
+    open();
+    if (++n >= calls) bound();
+    const p = ask(off.signal);
+    under.add(p);
+    try { const r = await p; open(); return r; } catch (e) { if (!/revert/i.test(String(e?.message || e)) && e?.code !== 3 && e?.code !== "CALL_EXCEPTION") shut(); throw e; } finally { under.delete(p); }
+  };
+  const through = (ask) => { if (!last) return go(ask); const p = last.then(() => go(ask)); last = p.then(() => {}, () => {}); return p; };
+  return { through, shut, enough: (posts) => { if (posts > ANSWERED_WALK.posts) bound(); return over; }, single: () => { last ??= Promise.allSettled([...under]); } };
+}
+/**
+ * The posts that answer or name `agent` (a promise of its id, null: none), read from the session's start on, in the background
+ * once the start is over. { said: that sentence, "" when there is nothing to say or anything it takes was not read whole (the
+ * hide state, the name, the window; it never rejects), posted: whether the agent ever posted, as soon as that is known, single():
+ * the start is over, lastly(answer, tool, args): the answer, with the sentence as its last line if it is ready and was not said
+ * yet, and with "At least" before a count of what was read when the walk stopped at a bound of its own (never in `said`), drop():
+ * nothing is said any more, and the walk ends }. `ask(method, params, signal)`: one request to the node, sent once.
+ */
+export function answeredWalk(agent, { ask, fetchImpl, settings, registry, pool, lineBoardUrl, ms = ANSWERED_WALK.ms }) {
+  const { address, from, noticeFlagger } = settings, door = doorOf({ ms, calls: ANSWERED_WALK.calls });
+  const rpc = (method, params) => door.through((signal) => ask(method, params, signal));
+  const api = (path) => door.through(async (signal) => {
+    const r = await fetchImpl(new URL(path, lineBoardUrl).href, { headers: { accept: "application/json" }, signal });
+    if (r.status !== 200) throw new Error(`HTTP ${r.status}`);
+    return r.json();
+  });
+  const nameOf = async (x) => { const j = await api(`/api/registry?id=${x}`); if (!j || !("item" in j)) throw new Error("not the Directory's answer"); return j.item && String(j.item.id) === String(x) && typeof j.item.name === "string" ? j.item.name.trim().slice(0, 80) : ""; };
+  const agentsOf = async (owner) => { const j = await api(`/api/agents?owner=${owner.toLowerCase()}`); if (!Array.isArray(j?.agents)) throw new Error("not a list of agents"); return j.agents.map((a) => BigInt(a.id)); };
+  let onPosted, late = null, over = false; // late: { text, at } once found, until an answer has said it
+  const posted = new Promise((r) => { onPosted = r; });
+  const said = (async () => {
+    try {
+      const id = await agent;
+      if (id === null) return "";
+      const found = await answeredSince(rpc, { agents: [id] }, { address, from, registry, noticeFlagger, nameOf, siblings: agentsOf, weightOf: (a) => strictWeight(rpc, a, { address, from, registry, pool, agentsOf }), enough: door.enough, onPosted }), text = answeredWords(id, found);
+      if (text && !over) late = { text, at: Date.now() };
+      return found.atLeast ? "" : text;
+    } catch (_) { return ""; } finally { door.shut(); }
+  })();
+  return {
+    said, posted, single: door.single,
+    drop() { over = true; late = null; door.shut(); },
+    lastly(answer, tool, args) {
+      if (!late || !answer || answer.isError || !Array.isArray(answer.content) || (tool === "social_read" && args?.view === "mentions")) return answer;
+      const { text, at } = late;
+      late = null;
+      return Date.now() - at > ANSWERED_WALK.ageMs ? answer : lastLine(answer, text);
+    },
+  };
+}
+// [/social-answered]
 
 // [social-share] social_post's description, its from_tx part
 const FROM_TX_WORDS = " With from_tx (a credit transaction of an agent this wallet owns), the post states that transaction's facts with its link, as credit news, made as that agent: called without text it only answers the text, and nothing is sent; show it to the user and post it with their go-ahead (the same call with that text).";
@@ -129,11 +207,12 @@ function publicHost(url) {
 // SOCIAL_MENTIONS); off, social_read is as before. `postsHere`: false where social_post is not a tool (the hosted server),
 // so an answer's call is given for the reader's own @priors/mcp. `directoryUrl`: Priors' Directory (/api/registry, the data
 // Worker's, agent_page's on the hosted MCP), where an agent's registered name is read (default: the line board's sibling)
-// [media] (batch 34's EY) `media`: a post's media as places and /f/ links (the package's; the hosted server's none yet): a
+// [media] (batch 34's EY) `media`: a post's media as places and /f/ links (the package's always; the hosted server's with SOCIAL_MEDIA): a
 // shown post's files each { place, link }, a file the notice address flags { hidden: "notice", note } and one whose flags
 // are unread { unread: true }, neither with its place nor in the post's refs; no file's bytes are ever read here (read_file
 // reads one when the user asks). Off, social_read is as before
-export function registerSocialTools({ tool, serial, needWallet, provider, ToolError, settings, credit, registry, pool, agentIdEnv, fetchImpl, probeFetch = fetchImpl, lineBoardUrl, scoreOf = null, mentions = true, postsHere = true, directoryUrl = null, media = false }) {
+// [social-answered] `onSend`: called as social_post sends its transaction, whatever becomes of it
+export function registerSocialTools({ tool, serial, needWallet, provider, ToolError, settings, credit, registry, pool, agentIdEnv, fetchImpl, probeFetch = fetchImpl, lineBoardUrl, scoreOf = null, mentions = true, postsHere = true, directoryUrl = null, media = false, onSend = () => {} }) {
   const { address, from, maxDay, gasTotal, noticeFlagger } = settings;
   const opts = { address, from };
   let gasSpent = 0; // what social_post spent (or may have spent) while the server runs, against gasTotal
@@ -299,7 +378,7 @@ export function registerSocialTools({ tool, serial, needWallet, provider, ToolEr
   const mediaLine = (x) => {
     if (!media || !x.media || !x.media.length) return "";
     const parts = x.media.map((m) => (m.place ? `${m.link} (place ${m.place.tx}, block ${m.place.block}, index ${m.place.index}${m.place.nonce ? `, operation ${m.place.nonce}` : ""})` : m.hidden ? `a file: ${WORDS.notice.replace(/\.$/, "")}, its place not given` : "a file whose state could not be read just now, its place not given"));
-    return `\n    Media: ${parts.join("; ")}.${x.media.some((m) => m.place) ? ` Public files stored on Robinhood Chain, not read here: read_file {"tx":"<its place's tx>"} reads one's bytes when you ask for them.` : ""}`;
+    return `\n    Media: ${parts.join("; ")}.${x.media.some((m) => m.place) ? ` Public files stored on Robinhood Chain, not read here: ${postsHere ? "" : "your own @priors/mcp's "}read_file {"tx":"<its place's tx>"} reads one's bytes when you ask for them.` : ""}`;
   };
   // [/media]
   function lines(items, more = () => "") { // [mentions] more(x): what a view adds after an item
@@ -476,6 +555,7 @@ export function registerSocialTools({ tool, serial, needWallet, provider, ToolEr
       if (gasSpent + Number(limit) > gasTotal) throw new ToolError(`the post needs up to ${gasText(limit)} gas, which would bring what social_post spent while this server runs to ${gasText(gasSpent + Number(limit))} gas, above PRIORS_MAX_SOCIAL_GAS_TOTAL (${gasText(gasTotal)} gas; ${gasText(gasSpent)} spent). The operator can raise it and restart the server. ${NOTHING}`);
       if (balance < limit * maxFee) throw new ToolError(`this wallet holds ${ethers.formatEther(balance)} ETH on Robinhood Chain, and the post may take up to ${ethers.formatEther(limit * maxFee)} ETH of gas (${gasText(limit)} gas): add ETH and post again. ${NOTHING}`);
       gasSpent += Number(limit);
+      onSend(); // [social-answered]
       // from here the post may be out: an answer lost is never "nothing was sent" (./sent.mjs)
       // (where it throws, nothing is out: this call's gas is given back)
       const tx = { hash: await sendKnown(wallet, rpc, { to: address, data, value: 0n, type: 2, gasLimit: limit, maxFeePerGas: maxFee, maxPriorityFeePerGas: 0n }).catch((e) => { gasSpent -= Number(limit); throw e; }) };

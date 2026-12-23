@@ -1,5 +1,24 @@
 # @priors/x402 changelog
 
+## 0.12.0 (2026-12-23)
+
+No security fix.
+
+- **Autopay works for an agent that is its own owner.** An agent that registered itself has one address for its owner and
+  its wallet, and `autopayOn` refused it (`OWNER_IS_WALLET`, 0.8.6 to 0.11.3). `autopayOn` now sets the owner's plan for
+  it: the same limited approval to AutoRepay, the plan, and a mark on each loan that is open. That plan repays marked
+  loans only, so mark each new loan once it is taken: `autopayCover(c, wallet, loanId)`, which is new, or `autopayOn`
+  again. If your code relied on the refusal, note that the same call now sends transactions.
+- **`autopayStatus` says why a loan will not be repaid.** For such an agent it adds `ownerPlan` and, for each loan,
+  `marked` and `unpaid`: null when the plan pays it, else the reason ("not marked", "over limit" and so on).
+- **`autopayOff` also ends the owner's plan**, and works for a wallet that has sold the agent. Its answer says which plan
+  it ended (`plan`: "wallet", "owner" or "both").
+- **The default limit per loan is 26 USDG** (`AUTOPAY_STAGE_CAP`; 25 until now), so that a plan covers a 25 USDG loan and
+  its fee. The budget it approves by default stays 4 times the limit. A plan that is already set keeps its own limit until
+  you call `autopayOn` again.
+- **A time limit for both calls.** `autopayOn` and `autopayCover` take `until` (a time in milliseconds): nothing is sent
+  after it, and the call says so (`AUTOPAY_NO_TIME`).
+
 ## 0.11.3 (2026-12-17)
 
 No security fix.

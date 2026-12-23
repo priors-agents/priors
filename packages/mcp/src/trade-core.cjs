@@ -82,7 +82,7 @@
   // the stock tokens a strategy may trade (automation-core.js LIQUID, the Desk's own list)
   const LIQUID = Object.freeze(["TSLA", "NVDA", "SPY", "QQQ", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "PLTR"]);
   // Repay on time's most per loan for now (automation-core.js REPAY_CAP), unless the gate names less
-  const REPAY_CAP = 25;
+  const REPAY_CAP = 26;
   const SCHEMA = "priors.strategy", VERSION = 1, MAX_NODES = 40;
   const LIMITS = Object.freeze({ perTrade: "5", total: "20", keep: "5", days: 14 });
 

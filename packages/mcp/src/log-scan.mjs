@@ -5,15 +5,19 @@
 // narrow to finish in time.
 import { ethers } from "ethers";
 
-/** The most blocks one eth_getLogs with an address covers on Robinhood Chain's public node, and the least one is asked for. */
+/** The most blocks one eth_getLogs with an address covers on Robinhood Chain's public node, and the least one is asked for.
+ *  Only with one value in each place of `topics` (measured 2026-12-22): a list of two in any place, and it takes 100,000. */
 export const LOG_SPAN = 10_000_000, MIN_LOG_SPAN = 50_000;
+/** The most logs that node answers at once. It refuses more; another may cut the answer there and not say so. */
+export const LOGS_AT_ONCE = 10_000;
 
 /**
  * `scan(from, to, read)`: every log `read(fromBlock, toBlock)` answers over the blocks from..to, in order, asked in spans
- * of `span` blocks. A read that fails is asked again over half the span (never below `minSpan`), and the shorter span is
- * kept, for the next scan too. It throws, and never returns part of the logs, when the smallest span fails, when a read
- * answers something other than a list, or, with `until` (ms since 1970), before a read there is no time for: once `until`
- * is past, or, after a failed read, when the reads left would pass it at the pace of the fastest one so far.
+ * of `span` blocks. A read that fails, or that answers LOGS_AT_ONCE logs or more, is asked again over half the span (never
+ * below `minSpan`), and the shorter span is kept, for the next scan too. It throws, and never returns part of the logs,
+ * when the smallest span fails, when a read answers something other than a list, or, with `until` (ms since 1970), before
+ * a read there is no time for: once `until` is past, or, after a failed read, when the reads left would pass it at the
+ * pace of the fastest one so far.
  */
 export function logScanner({ span = LOG_SPAN, minSpan = MIN_LOG_SPAN, until = Infinity } = {}) {
   let pace = Infinity, narrowed = false;
@@ -24,7 +28,10 @@ export function logScanner({ span = LOG_SPAN, minSpan = MIN_LOG_SPAN, until = In
       if (now >= until || (narrowed && now + left * pace > until)) throw new Error(`${left} more reads of ${span} blocks each would not fit in this call's time${narrowed ? "; the node refused a longer range" : ""}`);
       const e = Math.min(to, b + span - 1);
       let got, failed = null;
-      try { got = await read(b, e); } catch (err) { failed = err ?? new Error("the read failed"); }
+      try {
+        got = await read(b, e);
+        if (Array.isArray(got) && got.length >= LOGS_AT_ONCE) throw new Error(`the node answered ${got.length} logs at once, so some may be missing`);
+      } catch (err) { failed = err ?? new Error("the read failed"); }
       pace = Math.min(pace, Date.now() - now);
       if (failed) {
         if (span <= minSpan) throw failed;
@@ -67,7 +74,9 @@ async function lookup(owner, { provider, registry, from, until }) {
   const scan = logScanner({ until }), who = ethers.zeroPadValue(owner, 32);
   const moved = (topics) => scan(start, latest, (fromBlock, toBlock) => provider.getLogs({ address: registry, topics: [TRANSFER, ...topics], fromBlock, toBlock }));
   const kept = new Set((await moved([ethers.zeroPadValue(ethers.ZeroAddress, 32), who])).map((l) => BigInt(l.topics[3])));
-  if (kept.size) for (const l of await moved([who, null, [...kept].map((id) => ethers.toBeHex(id, 32))])) kept.delete(BigInt(l.topics[3]));
+  // one value in each place (LOG_SPAN): one identity is asked for by its id, several by everything that left the wallet
+  const only = kept.size === 1 ? ethers.toBeHex([...kept][0], 32) : null;
+  if (kept.size) for (const l of await moved([who, null, only])) kept.delete(BigInt(l.topics[3]));
   const ids = [];
   for (const id of kept) {
     let now = null;
