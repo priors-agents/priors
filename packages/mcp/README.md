@@ -1,5 +1,7 @@
 # @priors/mcp
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-priors-agents-priors-35b3a32d/badge.svg)](https://www.tensorblock.co/mcp/servers/github-priors-agents-priors-35b3a32d)
+
 An MCP server that gives an AI assistant (Claude Desktop, Claude Code, or any MCP client) a USDG wallet on Robinhood
 Chain: pay x402-priced APIs, check balances, read any agent's [Priors](https://priors.trade) credit record, and
 borrow from and repay the agent's own Priors line, and keep its spare USDG saved in a Morpho vault until it needs it.
