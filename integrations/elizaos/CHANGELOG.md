@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.12 (2026-12-24)
+
+No security fix, and nothing of the plugin's own changes. It runs `@priors/mcp` 0.27.1 (it ran 0.27.0), on `@priors/x402`
+0.13.0 (it ran 0.12.0). Of that package's changes, these reach this plugin:
+
+- A borrow, a repayment and their approvals go with 25% more gas than the node estimates; gas that is not used is not
+  charged. Before, a borrow could need a little more gas than its estimate, run out and fail. One that still runs out of gas
+  says so, and says what did not happen.
+- With `PRIORS_AGENT_ID` unset, an identity that the wallet once transferred to itself is found again.
+- When the wallet owns no agent, the answer names `start`, which registers one and, while an invite is open to the wallet,
+  takes the first line. This plugin has no action for it; `start` of `@priors/mcp` does it.
+- Reading the line of an agent with a line of 25 USDG or more says that its owner can ask another backer for more on the
+  line board, and that no line is promised.
+
+The others are in tools this plugin does not offer.
+
 ## 0.4.11 (2026-12-23)
 
 No security fix, and nothing of the plugin's own changes. It runs `@priors/mcp` 0.27.0 (it ran 0.26.2), on `@priors/x402`
