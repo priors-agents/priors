@@ -1,5 +1,18 @@
 # @priors/x402 changelog
 
+## 0.13.0 (2026-12-24)
+
+No security fix.
+
+- **Every transaction the package sends goes with the node's gas estimate plus 25%** (savings keep their own, larger
+  margin); gas that is not used is not charged. ethers sends exactly the estimate, and a borrow estimated in the second
+  of the agent's last borrow and mined a second later cost 2,800 gas more, so it ran out of gas and failed. A wallet
+  that holds ETH for the estimate and not for the margin sends with the limit its ETH covers.
+- **New in `@priors/x402/credit`: `gasWithMargin(signer, estimate, value?)`**, the limit for a transaction of your own.
+- **A transaction that used its whole limit says so**, and what did not happen, with `outOfGas: true` on the error. Its
+  `code` stays the one of a mined revert: `CALL_EXCEPTION`, `BRIDGE_REVERTED` for a deposit to Base, `REVERTED` for
+  savings. `scripts/test-gas-margin.mjs`.
+
 ## 0.12.0 (2026-12-23)
 
 No security fix.

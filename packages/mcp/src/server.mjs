@@ -319,8 +319,8 @@ const JOIN_URI_PREFIX = "priors:agent:mcp:";
 // [mcp-start] start (PRIORS_JOIN=on; growth loop batch 27's DQ, docs/growth/mcp-first-line.md "start"): its sentence in
 // the instructions, after join's and first_line's, and its description. `plan`: Autopay as start turns it on ({ cap,
 // budget, contract }, in words), said before anything is sent; null when no AutoRepay is known (batch 36)
-const startWords = (plan) => " start does both in one call: it first checks, signing nothing, the wallet's ETH for the gas, its USDG (10.03: the 5 USDG bond, and 5.03 that repays a 5 USDG loan for 14 days), this week's room and the invite bot's limits, and names anything short with its amount; then it registers the identity, posts the bond and takes the line" + (plan ? `, and turns Autopay on for it (an approval of ${plan.budget} at most, to AutoRepay, which repays each loan of up to ${plan.cap} from this wallet before it is due; autopay: false leaves it out)` : "") + "; state the bond to the user and get their go-ahead first.";
-const startDescription = (plan) => "From no identity to the treasury's first line ($5, by invite) in one call, for the configured wallet: join's registration when it owns no identity, then first_line's bond, invite and line. First it checks, signing nothing: the wallet's ETH for the gas of every step left (on Robinhood Chain, chain 4663), its USDG (10.03 USDG: the 5 USDG bond, and 5.03 that repays a 5 USDG loan for 14 days), this week's room for first lines, a default marked on the owner's account, whether Priors' invite bot has an automatic invite open to this wallet (its limits per owner and per day), and the bond against PRIORS_MAX_BOND_TOTAL_USD and PRIORS_MAX_SPEND_DAY_USD; anything short is named with its amount, and nothing is signed. Then up to four transactions from this wallet, their gas paid in its ETH: the registration, the bond's approval and deposit (it comes back by InviteBond's release, and a default forfeits it), and treasury v4's firstLine with the pool consent, after one signature that proves ownership to the invite bot." + (plan ? ` Then Autopay, two more, unless autopay is false: this wallet approves AutoRepay (${plan.contract}), Priors' contract that repays loans, for ${plan.budget} of its USDG at most, and sets the plan of the agent's owner, which this wallet is (enrollOwner): each loan of up to ${plan.cap} taken here is then repaid from this wallet in the 6 hours before it is due, while it holds enough. AutoRepay sends that USDG only to the pool, for this agent's loans; autopay_off ends it. State the approval to the user too.` : "") + " Moves real money: state the bond to the user and get their go-ahead first. An identity that already has a line gets it back, and nothing is sent. If the answer is TX_UNCONFIRMED, or the call stopped for time, call start again: it goes on from where it stopped, never registers a second identity and never posts a second bond.";
+const startWords = (plan) => " start does both in one call: it first checks, signing nothing, the wallet's ETH for the gas, its USDG (5.03: the 5 USDG bond, and 0.03 for the fee of a 5 USDG loan for 14 days), this week's room and the invite bot's limits, and names anything short with its amount; then it registers the identity, posts the bond and takes the line" + (plan ? `, and turns Autopay on for it (an approval of ${plan.budget} at most, to AutoRepay, which repays each loan of up to ${plan.cap} from this wallet before it is due; autopay: false leaves it out)` : "") + "; state the bond to the user and get their go-ahead first.";
+const startDescription = (plan) => "From no identity to the treasury's first line ($5, by invite) in one call, for the configured wallet: join's registration when it owns no identity, then first_line's bond, invite and line. First it checks, signing nothing: the wallet's ETH for the gas of every step left (on Robinhood Chain, chain 4663), its USDG (5.03 USDG: the 5 USDG bond, and 0.03 for the fee of a 5 USDG loan for 14 days; a loan is paid to this wallet too, which must hold 5.03 USDG by its due date), this week's room for first lines, a default marked on the owner's account, whether Priors' invite bot has an automatic invite open to this wallet (its limits per owner and per day), and the bond against PRIORS_MAX_BOND_TOTAL_USD and PRIORS_MAX_SPEND_DAY_USD; anything short is named with its amount, and nothing is signed. Then up to four transactions from this wallet, their gas paid in its ETH: the registration, the bond's approval and deposit (it comes back by InviteBond's release, and a default forfeits it), and treasury v4's firstLine with the pool consent, after one signature that proves ownership to the invite bot." + (plan ? ` Then Autopay, two more, unless autopay is false: this wallet approves AutoRepay (${plan.contract}), Priors' contract that repays loans, for ${plan.budget} of its USDG at most, and sets the plan of the agent's owner, which this wallet is (enrollOwner): each loan of up to ${plan.cap} taken here is then repaid from this wallet in the 6 hours before it is due, while it holds enough. AutoRepay sends that USDG only to the pool, for this agent's loans; autopay_off ends it. State the approval to the user too.` : "") + " Moves real money: state the bond to the user and get their go-ahead first. An identity that already has a line gets it back, and nothing is sent. If the answer is TX_UNCONFIRMED, or the call stopped for time, call start again: it goes on from where it stopped, never registers a second identity and never posts a second bond.";
 // [/mcp-start]
 // [raise-line] PRIORS_JOIN on: raise_line's sentence and description (./raise-line.mjs)
 const RAISE_WORDS = " raise_line takes the treasury's second line (25 USDG) once the agent's record has earned it: called alone it only reads and says the bond and the transactions; with confirm: true it sends them, so state both to the user and get their go-ahead first.";
@@ -575,6 +575,13 @@ class TurnWallet extends ethers.Wallet {
   }
   unpin() { const call = MONEY_CALL.getStore(); if (call) call.turn = null; }
   async getNonce(blockTag) { const t = MONEY_CALL.getStore()?.turn; return t ? t.next : super.getNonce(blockTag); }
+  // ethers sends exactly what the node estimates, which the block that mines it may outgrow: a transaction that names no
+  // limit of its own goes with the estimate + 25%, @priors/x402's rule (gasWithMargin). Here and not in estimateGas, which
+  // the tools with a margin of their own read; pt-usdg.mjs sendCalls signs what this fills in
+  async populateTransaction(tx) {
+    if (tx.gasLimit !== null && tx.gasLimit !== undefined) return super.populateTransaction(tx);
+    return super.populateTransaction({ ...tx, ...(await C.gasWithMargin(this, await this.estimateGas(tx), tx.value ?? 0n)) });
+  }
   /** Throws HOLD_ENDED when the running call may sign no more (above). */
   held() {
     const call = MONEY_CALL.getStore();
@@ -969,6 +976,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
    *  or its deposit that reverted; "" when it sent nothing. */
   const sentByMove = (e, from) => {
     if (e?.approveHash) return ` The approval of the amount to Across's contract was sent (tx ${e.approveHash}) and stays: it moves no USDG by itself.`;
+    if (e?.outOfGas) return ""; // mined, and its own words name it (the deposit's, or the approval's)
     if (e?.code === "BRIDGE_REVERTED") return e.hash ? ` The deposit that reverted is tx ${e.hash}.` : "";
     const hash = e?.code === "NO_GAS" ? null : signedNow()[from]?.hash; // NO_GAS: the node refused it, nothing is out
     return hash ? ` The approval of the amount to Across's contract was sent (tx ${hash}) and may still land: it moves no USDG by itself. Look it up (https://robinhoodchain.blockscout.com/tx/${hash}) before calling again.` : "";
@@ -1857,7 +1865,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
     const mine = await credit.agentsOf(wallet.address);
     if (mine.length === 1) return (agentCache = mine[0]);
     if (mine.length > 1) throw new ToolError(`This wallet owns several agent identities (${mine.map((i) => "#" + i).join(", ")}). Set PRIORS_AGENT_ID or pass agent_id.`);
-    throw Object.assign(new ToolError(`This wallet owns no Priors agent identity minted to it since the v2 deploy and held ever since. Set PRIORS_AGENT_ID if it owns an older one, or one that left it and came back, ${joinOn ? "or register one with the join tool (an ERC-8004 identity for this wallet on Robinhood Chain)." : "or register first (`npx priors-v2 join`, from a clone of github.com/priors-agents/priors)."}`), { noAgent: true });
+    throw Object.assign(new ToolError(`This wallet owns no Priors agent identity minted to it since the v2 deploy and held ever since. Set PRIORS_AGENT_ID if it owns an older one, or one that left it and came back, ${joinOn ? "or call the start tool: it registers one (an ERC-8004 identity for this wallet on Robinhood Chain) and, while an invite is open to it, takes the treasury's $5 first line. The join tool registers the identity alone." : "or register one with no clone: restart this MCP server with PRIORS_JOIN=on in its env and call its start tool, which, while an invite is open to this wallet, also takes the treasury's $5 first line. Or `npx priors-v2 join`, from a clone of github.com/priors-agents/priors."}`), { noAgent: true });
   }
 
   function needWallet(action) {
@@ -1910,7 +1918,7 @@ export async function createPriorsMcpServer({ env = process.env, fetchImpl = glo
   const explainRaw = (e) => {
     if (e instanceof ToolError) return e.message;
     if (e?.name === "SavingsError") return `${e.message} [${e.code}]`;
-    if (e?.name === "PayError") return `${e.message} [${e.code}]`;
+    if (e?.name === "PayError") return `${e.message} [${e.outOfGas ? "OUT_OF_GAS" : e.code}]`;
     if (e?.name === "ZodError") return `invalid arguments: ${e.message}`;
     const m = e?.shortMessage || e?.message || String(e);
     if (/ECONNREFUSED|ENOTFOUND|fetch failed|timeout|network/i.test(m)) return `could not reach the network: ${m}`;
@@ -3068,6 +3076,9 @@ throw new ToolError(`Auto-borrow borrows only when an automatic repayment covers
     }
     // the way to a bigger line when a task needs one (once per task: the tool's own rule)
     if (!s.defaulted && !s.isRoot && !s.collateral && contracts.stockVault) lines.push("A task that needs more than this line: stock_line_request asks the agent's owner for a line backed by a Robinhood stock token they hold.");
+    // [top-line-board] (batch 39's E62) at the treasury's top line, 25 USDG, or above: the line board too. Not while the pool
+    // refuses the agent a loan (a frozen line, an owner marked by a default)
+    if (!s.defaulted && !s.isRoot && !s.collateral && !s.frozen && !s.refused && BigInt(s.line) >= 25_000_000n) lines.push(`A bigger line can also come from another backer, on Priors' line board: its owner asks there (${lineBoardOn ? "line_ask, signed by this server's wallet when it owns the agent" : `line_ask on Priors' hosted MCP, ${HOSTED_MCP_URL}, drafts the request to sign`}), a backer may answer, and no line is promised.`);
     lines.push(...(await autopayLines(id)));
     if (autoText && (agent_id === undefined || BigInt(agent_id) === dayAgent)) lines.push(autoText);
     // The day's limits (0.8.0) for the agent this server acts for: what is used today, across restarts and sessions.
@@ -4287,7 +4298,7 @@ throw new ToolError(`Auto-borrow borrows only when an automatic repayment covers
             throw new ToolError(`A payment of ${usd(units)} to ${to} through agent #${id}'s spending key was sent${e.hash ? ` (tx ${e.hash})` : ""} and its answer was lost (${why(e.cause ?? e)}), so it may have gone through, as a loan of the agent: its ${usd(units)} stays counted against this server's borrowing limits. Check line_key_status (what the key paid in its period) and credit_status (the agent's open loans) before trying again${hasRef ? ": with the same ref, a second payment is refused if the first went through" : ": a second call could pay twice"}.`);
           }
           sent = false;
-          if (e?.code === "CALL_EXCEPTION" && e.hash) throw new ToolError(`The payment (tx ${e.hash}) was mined and reverted: it paid nothing and opened no loan. Check line_key_status before trying again.`);
+          if (e?.code === "CALL_EXCEPTION" && e.hash) throw new ToolError(`The payment (tx ${e.hash}) was mined and ${e.outOfGas ? "ran out of gas (it used its whole limit)" : "reverted"}: it paid nothing and opened no loan. Check line_key_status before trying again.`);
           throw new ToolError(`${why(e)}. ${nothing}`);
         }
         sent = true;
@@ -5195,11 +5206,12 @@ throw new ToolError(`Auto-borrow borrows only when an automatic repayment covers
      *  quoted spans, left alone. */
     const asStart = (s) => String(s).split(/("[^"\n]*")/).map((p, i) => (i % 2 ? p : p.replace(/(?<![\w./\\-])(?:first_line|join)(?![\w/\\-])/g, "start"))).join("");
     const restated = (e) => (e instanceof ToolError ? new ToolError(asStart(e.message)) : e);
-    // What a first line asks the wallet to hold beside the bond: 5.03 USDG, which repays a 5 USDG loan for 14 days, as Go
-    // mode's Start page asks (web/start.js FIRST_REPAY: the pool's fee of 1% per 30 days, pro rata, up to the cent).
+    // What a first line asks the wallet to hold beside the bond: 0.03 USDG, the fee of a 5 USDG loan for 14 days (1% per
+    // 30 days, pro rata, up to the cent). The loan itself is paid to this same wallet, so its 5 USDG is there to repay
+    // it, unless it is spent and not put back: said wherever the amount is (growth loop batch 38; 5.03 more until then).
     // SHORTCUT: a figure, not the pool's quote. Ceiling: a change of the pool's fee or of the treasury's first line.
     // Upgrade trigger: either of them changes (then read the pool's quoteFee for the line's amount, here and on Go mode).
-    const FIRST_LOAN = 5_000_000n, FIRST_REPAY = 5_030_000n;
+    const FIRST_LOAN = 5_000_000n, FIRST_FEE = 30_000n;
 
     // SHORTCUT: enrollOwner's gas cannot be estimated before the identity exists, so the up-front ETH check takes these
     // ceilings for the plan's two transactions, about twice what they used on a fork of block 144,142,330 (USDG's approve
@@ -5359,10 +5371,10 @@ throw new ToolError(`Auto-borrow borrows only when an automatic repayment covers
       }
       let held = 0n;
       try { held = BigInt(heldForPayments() || 0n); } catch (_) { held = 0n; }
-      const needUsdg = amount + FIRST_REPAY, free = usdgHeld > held ? usdgHeld - held : 0n;
+      const needUsdg = amount + FIRST_FEE, free = usdgHeld > held ? usdgHeld - held : 0n;
       if (free < needUsdg) {
         short.usdg = { have: X.formatUsdg(usdgHeld), held: X.formatUsdg(held), need: X.formatUsdg(needUsdg), add: X.formatUsdg(needUsdg - free) };
-        said.push(`USDG: it holds ${usd(usdgHeld)}${held > 0n ? `, ${usd(held)} of it held for payments signed and not settled yet` : ""}, and start needs ${usd(needUsdg)}: the ${usd(amount)} bond, and ${usd(FIRST_REPAY)} that repays a ${usd(FIRST_LOAN)} loan for 14 days. Add ${usd(needUsdg - free)} to this wallet on Robinhood Chain.`);
+        said.push(`USDG: it holds ${usd(usdgHeld)}${held > 0n ? `, ${usd(held)} of it held for payments signed and not settled yet` : ""}, and start needs ${usd(needUsdg)}: the ${usd(amount)} bond, and ${usd(FIRST_FEE)} for the fee of a ${usd(FIRST_LOAN)} loan for 14 days. Add ${usd(needUsdg - free)} to this wallet on Robinhood Chain. A loan is paid to this wallet too: have ${usd(FIRST_LOAN + FIRST_FEE)} in it by its due date.`);
       }
       if (ch.read && ch.rules && ch.room != null) {
         const fl = BigInt(ch.rules[1]), room = BigInt(ch.room);
@@ -5838,7 +5850,7 @@ throw new ToolError(`Auto-borrow borrows only when an automatic repayment covers
       } catch (e) {
         const why = clean(e?.shortMessage || e?.message || String(e), 300);
         if (e?.unconfirmed) throw Object.assign(new ToolError(`The line was sent${e.hash ? ` (tx ${e.hash})` : ""} and its answer was lost (${clean(e.cause?.shortMessage || e.cause?.message || String(e.cause ?? e), 200)}), so it may have gone through. ${lost}`), { sentMaybe: true });
-        if (e?.code === "CALL_EXCEPTION" && e.hash) throw Object.assign(new ToolError(`The line's transaction (tx ${e.hash}) was mined and reverted: it moved nothing.`), { notSent: true });
+        if (e?.code === "CALL_EXCEPTION" && e.hash) throw Object.assign(new ToolError(`The line's transaction (tx ${e.hash}) was mined and ${e.outOfGas ? "ran out of gas (it used its whole limit)" : "reverted"}: it moved nothing.`), { notSent: true });
         throw Object.assign(new ToolError(`${why}. ${SENT_NOTHING}`), { notSent: true });
       }
       const hash = hashes[0];

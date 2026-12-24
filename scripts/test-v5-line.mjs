@@ -39,7 +39,7 @@ const V5_ROOT = 7001n;
 const OTHER_ROOT = BigInt(REC.treasuryV4AgentId);
 const AGENT = 77n;
 const BLOCK = 80_000_000;
-const REFRESH_GAS = 200_000n, NOTE_GAS = 60_000n, BORROW_GAS = 300_000n;
+const REFRESH_GAS = 200_000n, REFRESH_LIMIT = 250_000n, NOTE_GAS = 60_000n, BORROW_GAS = 300_000n;
 const WITH_V5 = { ...NO_V5, seatVaultV5: V5, seatVaultV5AgentId: Number(V5_ROOT) };
 const nowS = () => Math.floor(Date.now() / 1000);
 const DAY = 86_400n;
@@ -187,10 +187,10 @@ async function onChain(over, fn) {
 }
 const asSent = (c) => c.sent.map((s) => `${s.to}.${s.fn}`);
 const noV5Asked = (c) => assert.ok(!c.asked.some((a) => a.startsWith("v5.")) && !c.sent.some((s) => s.to === "v5"), `V5 was asked: ${c.asked.join(", ")}`);
-/** The refresh (simulated first, sent at the plain estimate: no margin), then the borrow, both from `from`. */
+/** The refresh (simulated first, sent with the estimate plus 25%, sdk/gas-margin.mjs), then the borrow, both from `from`. */
 function refreshThenBorrow(c, from = owner.address) {
   assert.deepEqual(asSent(c), ["v5.refresh", "pool.borrow"]);
-  assert.equal(c.sent[0].gasLimit, REFRESH_GAS, `refresh gas ${c.sent[0].gasLimit}, want the estimate ${REFRESH_GAS}`);
+  assert.equal(c.sent[0].gasLimit, REFRESH_LIMIT, `refresh gas ${c.sent[0].gasLimit}, want the estimate plus 25%, ${REFRESH_LIMIT}`);
   assert.equal(c.sent[0].from, from);
   assert.ok(c.asked.indexOf("v5.refresh") >= 0, "the refresh is simulated before it is sent");
 }
@@ -220,7 +220,7 @@ await check("no V5 in the record, or seatVaultV5 without seatVaultV5AgentId: the
   }
 });
 
-await check("the owner's key on a V5 line: refresh, simulated then sent at the plain estimate and waited for, then the borrow (v5Refreshed)", () =>
+await check("the owner's key on a V5 line: refresh, simulated then sent with the estimate plus 25% and waited for, then the borrow (v5Refreshed)", () =>
   onChain({}, async (c) => {
     const r = await borrow5(c, owner);
     refreshThenBorrow(c);

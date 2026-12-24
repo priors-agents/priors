@@ -8,8 +8,10 @@
 // the funds. The package carries its own copy so it installs on its own; the package tests check it
 // against sdk/float.mjs on the same inputs.
 import { ethers } from "ethers";
-import { robinhood, DEFAULT_TERM_SECONDS } from "./robinhood.mjs";
+import { robinhood, DEFAULT_TERM_SECONDS, formatUsdg } from "./robinhood.mjs";
 import { repayWindow } from "./autopay.mjs";
+import { gasWithMargin, sendWithMargin, minedRevert as revertOf } from "./gas-margin.mjs";
+export { gasWithMargin, sendWithMargin };
 
 const LOAN_T = "tuple(uint256 agentId, uint256 sponsorId, uint256 principal, uint256 fee, uint256 sponsorCut, uint256 reserveCut, uint256 premium, address owner, uint64 issuedAt, uint64 dueAt, uint64 defaultableAt, uint64 minScoreTerm, uint64 closedAt, uint8 status)";
 const AGENT_T = "tuple(bool enrolled,bool isRoot,bool defaulted,bool frozen,bool importedFromV1,uint64 enrolledAt,uint64 lastBorrowAt,uint64 lastRepayAt,uint256 sponsor,uint256 delegatedIn,uint256 delegatedOut,uint256 principalOut,uint256 activeLoans,uint256 premiumBps,uint256 premiumCap,uint256 loansRepaid,uint256 volumeRepaid,uint256 feesPaid,uint256 recourseHonored,uint256 childrenDefaulted,uint256 qualifiedRepaid,uint256 dollarSecondsRepaid)";
@@ -171,9 +173,12 @@ export async function refusedUnsent(e, runner) {
  * with that hash (GHSA-rh27-m4c4-p2c7).
  */
 async function sendBorrow(poolC, args, amount, prefix) {
-  return sendOnce(() => poolC.borrow(...args), poolC.runner, (hash, e) => new PayError("BORROW_UNCONFIRMED", lostText(`${prefix}a borrow of ${amount}`, hash, e, "opened a loan"),
-    { borrowed: amount, loanId: null, dueAt: null, unconfirmed: true, hash, cause: e }));
+  return sendOnce(() => sendWithMargin(poolC, "borrow", args, poolC.runner), poolC.runner, (hash, e) => new PayError("BORROW_UNCONFIRMED", lostText(`${prefix}a borrow of ${amount}`, hash, e, "opened a loan"),
+    { borrowed: amount, loanId: null, dueAt: null, unconfirmed: true, hash, cause: e }), [`${prefix}the borrow of ${formatUsdg(amount)} USDG`, "nothing was borrowed"]);
 }
+
+/** gas-margin.mjs's minedRevert, as this package's error. */
+export const minedRevert = (e, tx, what, not) => revertOf(e, tx, what, not, PayError);
 
 /**
  * Send one write (`send()` gives its transaction) and wait for its receipt, under the borrow's rule (C-13): once the
@@ -181,15 +186,16 @@ async function sendBorrow(poolC, args, amount, prefix) {
  * `lost(hash, e)`, the error naming it (`hash`: the tx hash when known, else null). Only a refusal that shows nothing was
  * done is rethrown as is: a mined revert (CALL_EXCEPTION with its receipt), and before a hash came back what
  * refusedUnsent says was not sent (asked through `runner`). sendBorrow's, and since 0.9.0 a repayment's,
- * its approval's and V5's step before a borrow.
+ * its approval's and V5's step before a borrow. A mined revert that used its whole gas limit says so, with `what` was
+ * sent and what then did not happen (minedRevert).
  */
-async function sendOnce(send, runner, lost) {
+async function sendOnce(send, runner, lost, [what, not]) {
   let tx;
   try {
     tx = await send();
     return { tx, rc: await tx.wait() };
   } catch (e) {
-    if (tx ? e?.code === "CALL_EXCEPTION" && e.receipt : await refusedUnsent(e, runner)) throw e;
+    if (tx ? e?.code === "CALL_EXCEPTION" && e.receipt : await refusedUnsent(e, runner)) throw minedRevert(e, tx, what, not);
     throw lost(typeof tx?.hash === "string" ? tx.hash : refusedTxHash(e), e);
   }
 }
@@ -201,7 +207,7 @@ const lostText = (what, hash, e, may) => `${what} was sent${hash ? ` (tx ${hash}
 async function approveForRepay(send, runner, loanId, due, done = "") {
   const { tx } = await sendOnce(send, runner, (hash, e) => new PayError("APPROVAL_UNCONFIRMED",
     lostText(`the approval of ${due} atomic USDG to the pool for loan #${loanId}`, hash, e, `set the allowance; loan #${loanId} was not repaid${done}`),
-    { loanId: BigInt(loanId), due, unconfirmed: true, hash, cause: e }));
+    { loanId: BigInt(loanId), due, unconfirmed: true, hash, cause: e }), [`the approval of ${formatUsdg(due)} USDG to the pool for loan #${loanId}`, `nothing was approved, and loan #${loanId} was not repaid${done}`]);
   return tx.hash ?? null;
 }
 /** Loan `loanId`'s repayment of `due`, under sendOnce's rule: a lost answer is REPAY_UNCONFIRMED (it may have repaid the
@@ -209,7 +215,7 @@ async function approveForRepay(send, runner, loanId, due, done = "") {
 function repayOnce(send, runner, loanId, due, done = "", extra = {}) {
   return sendOnce(send, runner, (hash, e) => new PayError("REPAY_UNCONFIRMED",
     lostText(`the repayment of loan #${loanId} (${due} atomic USDG)`, hash, e, `repaid the loan${done}; check it before repaying again`),
-    { loanId: BigInt(loanId), due, ...extra, unconfirmed: true, hash, cause: e }));
+    { loanId: BigInt(loanId), due, ...extra, unconfirmed: true, hash, cause: e }), [`the repayment of loan #${loanId} (${formatUsdg(due)} USDG)`, `loan #${loanId} was not repaid${done}`]);
 }
 /** What a repayment's error says came before it: the loans `repaid` already in this run. */
 const repaidBefore = (repaid) => (repaid.length ? ` (repaid before it: loan${repaid.length > 1 ? "s" : ""} #${repaid.join(", #")})` : "");
@@ -293,7 +299,7 @@ export async function v5BeforeBorrow({ signer, pool, v5, v5Root, agentId, term, 
   const owner = ethers.getAddress(ownerOf ? await ownerOf(id) : await new ethers.Contract(await poolC.registry(), REGISTRY_ABI, signer).ownerOf(id));
   const refresh = async () => {
     try { await v5C.refresh.staticCall(id); } catch (e) { throw new PayError("V5_REFRESH_WOULD_REVERT", `agent #${id}'s line is on SeatVaultV5 and its refresh would revert (${explainRevert(e, v5C.interface)}): the line can't be raised now`); }
-    await sendOnce(() => v5C.refresh(id), signer, (hash, e) => new PayError("V5_REFRESH_UNCONFIRMED", lostText(`agent #${id}'s line is on SeatVaultV5: its refresh`, hash, e, "raised the line; nothing was borrowed"), { hash, cause: e }));
+    await sendOnce(() => sendWithMargin(v5C, "refresh", [id], signer), signer, (hash, e) => new PayError("V5_REFRESH_UNCONFIRMED", lostText(`agent #${id}'s line is on SeatVaultV5: its refresh`, hash, e, "raised the line; nothing was borrowed"), { hash, cause: e }), [`agent #${id}'s line is on SeatVaultV5: its refresh`, "the line was not raised, and nothing was borrowed"]);
     out.refreshed = true;
   };
   if (owner === me) { await refresh(); return out; }
@@ -305,8 +311,8 @@ export async function v5BeforeBorrow({ signer, pool, v5, v5Root, agentId, term, 
   if (!recorded) {
     if (!(await poolC.isController(id, me))) throw new PayError("NOT_CONTROLLER", `agent #${id} is not controlled by ${me} (neither its owner nor its pool delegate)`);
     const readyAt = now() + V5_DELEGATE_WAIT_S;
-    const { tx } = await sendOnce(() => v5C.noteDelegate(id), signer, (hash, e) => new PayError("V5_NOTE_UNCONFIRMED",
-      lostText(`agent #${id}'s line is on SeatVaultV5: V5's record of this key (noteDelegate)`, hash, e, `recorded it, and then this key can borrow from ${utc(readyAt)}; nothing was borrowed`), { hash, readyAt, cause: e }));
+    const { tx } = await sendOnce(() => sendWithMargin(v5C, "noteDelegate", [id], signer), signer, (hash, e) => new PayError("V5_NOTE_UNCONFIRMED",
+      lostText(`agent #${id}'s line is on SeatVaultV5: V5's record of this key (noteDelegate)`, hash, e, `recorded it, and then this key can borrow from ${utc(readyAt)}; nothing was borrowed`), { hash, readyAt, cause: e }), [`agent #${id}'s line is on SeatVaultV5: V5's record of this key (noteDelegate)`, "this key was not recorded, and nothing was borrowed"]);
     out.noted = tx.hash;
   }
   const when = recorded ? ready : now() + V5_DELEGATE_WAIT_S;
@@ -415,8 +421,8 @@ export async function settleLoans({ signer, pool, agentId, topUp, onlyInWindow =
       const due = l.principal + l.fee;
       if (balance < due) { open.push(id); continue; }
       // a lost answer names the loan, its hash and the loans repaid before it; nothing after it is tried
-      if ((await usdg.allowance(me, target)) < due) await approveForRepay(() => usdg.approve(target, due), signer, id, due, repaidBefore(repaid));
-      await repayOnce(() => poolC.repay(id, agentId, due), signer, id, due, repaidBefore(repaid));
+      if ((await usdg.allowance(me, target)) < due) await approveForRepay(() => sendWithMargin(usdg, "approve", [target, due], signer), signer, id, due, repaidBefore(repaid));
+      await repayOnce(() => sendWithMargin(poolC, "repay", [id, agentId, due], signer), signer, id, due, repaidBefore(repaid));
       balance -= due;
       repaid.push(id);
     }
@@ -674,9 +680,9 @@ export async function repayLoan(c, signer, loanId) {
   if (bal < due) throw new PayError("INSUFFICIENT_USDG", `repaying loan #${loanId} needs ${due} atomic USDG but the wallet holds ${bal}`, { due, balance: bal });
   const target = await pool.getAddress();
   // the approval and the repayment under the borrow's rule: a lost answer names the loan and its hash
-  const approveHash = (await usdg.allowance(me, target)) < due ? await approveForRepay(() => usdg.approve(target, due), signer, loanId, due) : null;
+  const approveHash = (await usdg.allowance(me, target)) < due ? await approveForRepay(() => sendWithMargin(usdg, "approve", [target, due], signer), signer, loanId, due) : null;
   try { await pool.repay.staticCall(BigInt(loanId), l.agentId, due); } catch (e) { throw new PayError("REPAY_WOULD_REVERT", `repay would revert: ${explainRevert(e, pool.interface)}`); }
-  const { tx } = await repayOnce(() => pool.repay(BigInt(loanId), l.agentId, due), signer, loanId, due, approveHash ? ` (the approval before it mined, tx ${approveHash})` : "", { approveHash });
+  const { tx } = await repayOnce(() => sendWithMargin(pool, "repay", [BigInt(loanId), l.agentId, due], signer), signer, loanId, due, approveHash ? ` (the approval before it mined, tx ${approveHash})` : "", { approveHash });
   return { hash: tx.hash, loanId: BigInt(loanId), agentId: l.agentId, paid: due };
 }
 

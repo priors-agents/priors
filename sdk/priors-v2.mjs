@@ -43,7 +43,7 @@ import { ethers } from "ethers";
 import { parseInvite, explainRevert } from "./priors.mjs";
 import { pay as floatPay, resend as floatResend, settleLoans as floatSettleLoans, v5BeforeBorrow, SEAT_VAULT_V5_ABI } from "./float.mjs";
 import { PT_USDG, ptQuote, ptBuy, ptSell, ptRedeem, ptPosition, ptListing } from "./pt-usdg.mjs";
-import { STOCK_VAULT_ABI, stockAssets as readStockAssets, stockPosition as readStockPosition, collateralOf, borrowable, drawRefusal, ownerMarkOf, borrowGateOf } from "./stock-vault.mjs";
+import { STOCK_VAULT_ABI, stockAssets as readStockAssets, stockPosition as readStockPosition, collateralOf, borrowable, drawRefusal, ownerMarkOf, borrowGateOf, readMany } from "./stock-vault.mjs";
 
 export { parseInvite, explainRevert, SEAT_VAULT_V5_ABI };
 
@@ -1351,10 +1351,22 @@ export class PriorsV2 {
     return { ...out, state: "replaced", final: finality === "finalized", ran: false, by, block: user.block, finality, seen: obs };
   }
 
-  /** Every loan of an agent, decoded. */
+  /** Every loan of an agent, decoded. Read through Multicall3 (stock-vault.mjs readMany), 50 a call, more than that only
+   *  to keep to 12 calls: a call a loan, all at once, is what the public node refuses with HTTP 429 from some tens of
+   *  loans on. The calls go out together: a fork reads a call's loans from its node one slot after the other. */
   async loans(agentId) {
     const ids = await this.pool.loansOf(agentId);
-    return Promise.all(ids.map(async (id) => this._loan(id, await this.pool.getLoan(id))));
+    const one = async (id) => this._loan(id, await this.pool.getLoan(id));
+    const batch = Math.max(50, Math.ceil(ids.length / 12)), parts = [];
+    for (let i = 0; i < ids.length; i += batch) parts.push(ids.slice(i, i + batch));
+    let read;
+    try {
+      read = (await Promise.all(parts.map((p) => readMany(this.provider, p.map((id) => ({ target: this.addresses.pool, iface: this.pool.interface, fn: "getLoan", args: [id] })), { batch })))).flat();
+    } catch (e) {
+      if (e?.code !== "BAD_DATA") throw e; // the node's own error or refusal: not answered by asking it more
+      return Promise.all(ids.map(one)); // no Multicall3 on this chain (a local one)
+    }
+    return Promise.all(read.map((r, i) => (r.ok ? this._loan(ids[i], r.value) : one(ids[i])))); // one it cannot give: asked by itself, its error thrown
   }
   /** The agent's active loans. */
   async openLoans(agentId) { return (await this.loans(agentId)).filter((l) => l.status === "active"); }

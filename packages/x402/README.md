@@ -459,6 +459,14 @@ From 0.6.3 it also pays only a loan the agent's owner now took: a loan opened wh
 else held the agent (`Loan.owner` is another address) is refused with `NOT_OWNERS_LOAN`, and `settleLoans` leaves such
 loans in `open` and lists them in `others` with who opened them (GHSA-mmp8).
 
+(from 0.13.0) Every transaction this package sends goes with the node's gas estimate plus 25% (savings keep their own,
+larger margin); gas that is not used is not charged. ethers sends exactly the estimate, and a borrow estimated in the
+second of the agent's last one ran out of gas when it was mined in the next. A node asks for the whole limit in the
+wallet, so one that holds ETH for the estimate and not for the margin sends with the limit its ETH covers.
+`gasWithMargin(signer, estimate, value?)` gives the limit for a transaction of your own. A transaction that used its whole
+limit says that it ran out of gas and what did not happen, with `outOfGas: true` on the error, whose `code` stays the one
+of a mined revert (`CALL_EXCEPTION`; `BRIDGE_REVERTED` for a deposit to Base, `REVERTED` for savings).
+
 From 0.9.0, a repayment, or the approval before it, whose answer was lost (the broadcast's or the
 receipt's) is named as a borrow's is. `repayLoan` and `settleLoans` throw `REPAY_UNCONFIRMED`
 (it may have repaid the loan: check it before repaying again; the pool refuses a second repayment of a repaid loan) or

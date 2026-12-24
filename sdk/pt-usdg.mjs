@@ -36,7 +36,7 @@
 // user's approval included). `onSend(hash, what)` is told of each step as it leaves.
 // With both `account` and `wallet`, the wallet must send from that account: another is refused before anything is read
 // or sent (GHSA-qggf-jcw4-33pf).
-import { formatUnits, getAddress, parseUnits, encodeFunctionData, decodeFunctionResult, keccak256 } from "viem";
+import { formatUnits, getAddress, parseUnits, encodeFunctionData, decodeFunctionResult, keccak256, parseTransaction } from "viem";
 import { PENDLE, PENDLE_ADDR, ORACLE_ABI, PT_ABI, buildBuy, buildSell, buildRedeem, quoteBuy, quoteSell, marketOf, maturedMarkets } from "./pendle-pt.mjs";
 import PT from "../deployments/pt-usdg.4663.json" with { type: "json" };
 
@@ -237,20 +237,22 @@ async function lookup(client, hash, end) {
     return { state: tx ? "pending" : "unknown" };
   } catch (_) { return null; }
 }
-/** Step `c`'s receipt `rc`: itself when it succeeded, an ordinary error when it reverted (that step did nothing). */
-function checked(c, hash, rc, hashes) {
-  if (!succeeded(rc)) throw Object.assign(new Error(`${c.what || "the call"} (tx ${hash}) reverted: that step did nothing`), { code: "CALL_EXCEPTION", hash, hashes: [...hashes] });
-  return rc;
+/** Step `c`'s receipt `rc`: itself when it succeeded, an ordinary error when it reverted (that step did nothing). With the
+ *  gas `limit` it was signed with here: one whose receipt says it used all of it ran out of gas (`outOfGas`). */
+function checked(c, hash, rc, hashes, limit = null) {
+  if (succeeded(rc)) return rc;
+  const outOfGas = limit !== null && rc.gasUsed != null && BigInt(rc.gasUsed) >= limit;
+  throw Object.assign(new Error(`${c.what || "the call"} (tx ${hash}) ${outOfGas ? `ran out of gas: it used all ${limit} gas of its limit, so` : "reverted:"} that step did nothing`), { code: "CALL_EXCEPTION", hash, hashes: [...hashes], ...(outOfGas ? { outOfGas } : {}) });
 }
 
 /** Wait, until `end`, for step `c`'s receipt: done when it succeeded, an ordinary error when it reverted (that step did
  *  nothing), TX_UNCONFIRMED when none came; a lookup that fails is asked again. */
-async function receipt(client, c, hash, hashes, end, recheck) {
+async function receipt(client, c, hash, hashes, end, recheck, limit) {
   let last = null;
   for (;;) {
     let rc;
     try { rc = await within(rpc(client, "eth_getTransactionReceipt", [hash]), end - Date.now()); } catch (e) { last = e; }
-    if (rc) return checked(c, hash, rc, hashes);
+    if (rc) return checked(c, hash, rc, hashes, limit);
     if (Date.now() >= end) throw unconfirmed(c, hash, last || new Error("no receipt in time"), hashes, { recheck });
     await sleep(Math.min(1500, Math.max(1, end - Date.now())));
   }
@@ -285,6 +287,7 @@ export async function sendCalls(client, wallet, calls, from, { waitTimeoutMs = 1
     let hash = null;
     if (signed) {
       hash = keccak256(signed);
+      const limit = parseTransaction(signed).gas ?? null;
       const end = Date.now() + waitTimeoutMs;
       // awaited, within the deadline: a caller that could not record the step (or never answers) stops it before it is
       // sent; a rejection after the deadline is consumed
@@ -305,8 +308,8 @@ export async function sendCalls(client, wallet, calls, from, { waitTimeoutMs = 1
         }
         // "mined" (its receipt in hand) or "pending" (waited for below): the node took it
       }
-      if (seen?.state === "mined") checked(c, hash, seen.rc, hashes);
-      else await receipt(client, c, hash, hashes, end, recheck);
+      if (seen?.state === "mined") checked(c, hash, seen.rc, hashes, limit);
+      else await receipt(client, c, hash, hashes, end, recheck, limit);
     } else {
       // a wallet that sends itself: one deadline from the moment it is asked (its user's approval included), over its
       // send (an ethers JsonRpcSigner polls the node before it returns) and the receipt

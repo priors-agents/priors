@@ -17,7 +17,7 @@ Priors also runs a hosted, read-only MCP server for use on its own; this package
 ## Install
 
 ```bash
-npm install -g @priors/mcp@0.27.0        # the priors-mcp command
+npm install -g @priors/mcp@0.27.1        # the priors-mcp command
 hermes plugins install priors            # once listed in Hermes's plugin catalog
 hermes plugins enable priors             # portable packages install disabled
 ```
@@ -60,7 +60,7 @@ tools that sign answer that they need a wallet.
    is at least the pool's minimum (5 USDG today), so a 0.10 payment from an empty wallet borrows 5.
 4. `repay(loan_id)` repays the loan, principal and fee.
 5. With `PRIORS_JOIN=on` (off by default), `start` takes a new agent from no identity to the treasury's first line in
-   one call: it checks first, signing nothing, that the wallet holds the ETH for the gas and 10.03 USDG, then registers
+   one call: it checks first, signing nothing, that the wallet holds the ETH for the gas and 5.03 USDG, then registers
    the identity, posts the 5 USDG bond, takes the line and turns Autopay on for it (`autopay: false` leaves that out;
    `join` and `first_line` do the rest step by step). Once the agent's record has earned the treasury's 25 USDG line,
    `raise_line` says what it takes, a new 5 USDG bond among it, and with `confirm: true` takes it.

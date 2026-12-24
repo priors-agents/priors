@@ -37,6 +37,10 @@ export declare function refusedTxHash(err: unknown): string | null;
  *  transaction it does not know (asked through `runner`'s provider). A copy ethers sent again after a 429 can be
  *  refused that way while the first was taken (GHSA-rh27-m4c4-p2c7). (0.8.2) */
 export declare function refusedUnsent(err: unknown, runner: any): Promise<boolean>;
+/** The gas a transaction the node estimates at `estimate` is sent with from `signer`: the estimate + 25%, or, for a wallet
+ *  whose ETH covers the estimate and not the margin, the limit it covers, with the fee that was reckoned with; {} when it
+ *  does not cover the estimate either (sent as it was: refused by the node, or its gas paid by somebody else). From 0.13.0. */
+export declare function gasWithMargin(signer: any, estimate: bigint, value?: bigint): Promise<{ gasLimit?: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint; gasPrice?: bigint }>;
 
 export interface LoanView { loanId: bigint; agentId: bigint; sponsorId: bigint; principal: bigint; fee: bigint; due: bigint; issuedAt: number; dueAt: number; defaultableAt: number; status: string }
 /** The stock collateral behind a stock line. */

@@ -435,8 +435,8 @@ export async function postAt(rpc, id, { address } = {}) {
   const rec = (await logs(rpc, address, [TOPICS.posted], at.block, at.block)).map(decodePosted).find((r) => r && same(r.address, address) && r.index === at.index);
   return rec ? openPost({ ...rec, id: BigInt(id) }) : null;
 }
-/** The thread of `root`: { root (null when its place holds no post), replies (newest first; each with parentFound),
- *  next }. */
+/** The thread of `root`: { root (null when its place holds no post), replies (newest first; each with parentFound: true,
+ *  false when its parent's place was read and holds no post, null when it could not be read), next }. */
 export async function thread(rpc, root, { address, from = 0, before, n = 20 } = {}) {
   const r = BigInt(root);
   const [top, page] = await Promise.all([
@@ -445,7 +445,7 @@ export async function thread(rpc, root, { address, from = 0, before, n = 20 } = 
   ]);
   const known = new Set(page.posts.map((p) => String(p.id)));
   if (top) known.add(String(top.id));
-  for (const p of page.posts) p.parentFound = known.has(String(p.parent)) || !!(await postAt(rpc, p.parent, { address }).catch(() => null));
+  for (const p of page.posts) p.parentFound = known.has(String(p.parent)) || (await postAt(rpc, p.parent, { address }).then((x) => !!x, () => null));
   return { root: top, replies: page.posts, next: page.next };
 }
 

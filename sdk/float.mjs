@@ -12,6 +12,7 @@
 // "Global Dollar" v1 domain, sent back base64-encoded in X-PAYMENT (format: sdk/x402.mjs).
 import { ethers } from "ethers";
 import { NETWORKS, TRANSFER_WITH_AUTHORIZATION_TYPES, domainFor, encodePaymentHeader, decodePaymentHeader, USDG_MAINNET } from "./x402.mjs";
+import { sendWithMargin, minedRevert } from "./gas-margin.mjs";
 
 const LOAN = "tuple(uint256 agentId, uint256 sponsorId, uint256 principal, uint256 fee, uint256 sponsorCut, uint256 reserveCut, uint256 premium, address owner, uint64 issuedAt, uint64 dueAt, uint64 defaultableAt, uint64 minScoreTerm, uint64 closedAt, uint8 status)";
 export const POOL_V2_FLOAT_ABI = [
@@ -127,7 +128,7 @@ export async function v5BeforeBorrow({ signer, pool, v5, v5Root, agentId, term, 
   const owner = ethers.getAddress(ownerOf ? await ownerOf(id) : await new ethers.Contract(await poolC.registry(), REGISTRY_OWNER_ABI, signer).ownerOf(id));
   const refresh = async () => {
     try { await v5C.refresh.staticCall(id); } catch (e) { throw new FloatError("V5_REFRESH_WOULD_REVERT", `agent #${id}'s line is on SeatVaultV5 and its refresh would revert (${revertText(e, v5C.interface)}): the line can't be raised now`); }
-    await sendOnce(() => v5C.refresh(id), signer, (hash, e) => new FloatError("V5_REFRESH_UNCONFIRMED", lostText(`agent #${id}'s line is on SeatVaultV5: its refresh`, hash, e, "raised the line; nothing was borrowed"), { hash, cause: e }));
+    await sendOnce(() => sendWithMargin(v5C, "refresh", [id], signer), signer, (hash, e) => new FloatError("V5_REFRESH_UNCONFIRMED", lostText(`agent #${id}'s line is on SeatVaultV5: its refresh`, hash, e, "raised the line; nothing was borrowed"), { hash, cause: e }), [`agent #${id}'s line is on SeatVaultV5: its refresh`, "the line was not raised, and nothing was borrowed"]);
     out.refreshed = true;
   };
   if (owner === me) { await refresh(); return out; }
@@ -139,8 +140,8 @@ export async function v5BeforeBorrow({ signer, pool, v5, v5Root, agentId, term, 
   if (!recorded) {
     if (!(await poolC.isController(id, me))) throw new FloatError("NOT_CONTROLLER", `agent #${id} is not controlled by ${me} (neither its owner nor its pool delegate)`);
     const readyAt = now() + V5_DELEGATE_WAIT_S;
-    const { tx } = await sendOnce(() => v5C.noteDelegate(id), signer, (hash, e) => new FloatError("V5_NOTE_UNCONFIRMED",
-      lostText(`agent #${id}'s line is on SeatVaultV5: V5's record of this key (noteDelegate)`, hash, e, `recorded it, and then this key can borrow from ${utc(readyAt)}; nothing was borrowed`), { hash, readyAt, cause: e }));
+    const { tx } = await sendOnce(() => sendWithMargin(v5C, "noteDelegate", [id], signer), signer, (hash, e) => new FloatError("V5_NOTE_UNCONFIRMED",
+      lostText(`agent #${id}'s line is on SeatVaultV5: V5's record of this key (noteDelegate)`, hash, e, `recorded it, and then this key can borrow from ${utc(readyAt)}; nothing was borrowed`), { hash, readyAt, cause: e }), [`agent #${id}'s line is on SeatVaultV5: V5's record of this key (noteDelegate)`, "this key was not recorded, and nothing was borrowed"]);
     out.noted = tx.hash;
   }
   const when = recorded ? ready : now() + V5_DELEGATE_WAIT_S;
@@ -189,13 +190,13 @@ async function refusedUnsent(e, runner) {
  * refusedUnsent says was not sent (GHSA-rh27-m4c4-p2c7). The borrow's, and since GHSA-xvcg-q929-mfmc and
  * GHSA-2c8c-2c8g-m536 a repayment's, its approval's and V5's step before a borrow; @priors/x402's sendOnce, rule for rule.
  */
-async function sendOnce(send, runner, lost) {
+async function sendOnce(send, runner, lost, [what, not]) {
   let tx;
   try {
     tx = await send();
     return { tx, rc: await tx.wait() };
   } catch (e) {
-    if (tx ? e?.code === "CALL_EXCEPTION" && e.receipt : await refusedUnsent(e, runner)) throw e;
+    if (tx ? e?.code === "CALL_EXCEPTION" && e.receipt : await refusedUnsent(e, runner)) throw minedRevert(e, tx, what, not, FloatError);
     throw lost(typeof tx?.hash === "string" ? tx.hash : refusedTxHash(e), e);
   }
 }
@@ -332,8 +333,8 @@ async function payOne(url, { signer, pool, agentId, maxBorrow = 0n, maxPrice = D
     // (GHSA-v9xj). Only a mined revert (CALL_EXCEPTION with its receipt), and before a hash came back what refusedUnsent
     // says was not sent, borrowed nothing: the node's "insufficient funds" for a borrow it knows answers a copy ethers
     // sent again after the first was taken (GHSA-rh27-m4c4-p2c7).
-    const { rc } = await sendOnce(() => poolC.borrow(agentId, amount, term, me, fee), poolC.runner, (hash, e) => new FloatError("BORROW_UNCONFIRMED", lostText(`pay: a borrow of ${amount}`, hash, e, "opened a loan"),
-      { borrowed: amount, loanId: null, dueAt: null, unconfirmed: true, hash, cause: e }));
+    const { rc } = await sendOnce(() => sendWithMargin(poolC, "borrow", [agentId, amount, term, me, fee], poolC.runner), poolC.runner, (hash, e) => new FloatError("BORROW_UNCONFIRMED", lostText(`pay: a borrow of ${amount}`, hash, e, "opened a loan"),
+      { borrowed: amount, loanId: null, dueAt: null, unconfirmed: true, hash, cause: e }), [`pay: the borrow of ${ethers.formatUnits(amount, 6)} USDG`, "nothing was borrowed"]);
     const ev = rc.logs.map((l) => { try { return poolC.interface.parseLog(l); } catch (_) { return null; } }).find((e) => e && e.name === "Borrowed");
     loanId = ev ? ev.args.loanId : null;
     dueAt = ev ? ev.args.dueAt : null; // when to have settleLoans() run by, so the line is never defaulted
@@ -459,11 +460,11 @@ export async function settleLoans({ signer, pool, agentId, ownerOf, agentWalletO
       // a lost answer names the loan, its hash and the loans repaid before it; nothing after it is tried
       const before = repaid.length ? ` (repaid before it: loan${repaid.length > 1 ? "s" : ""} #${repaid.join(", #")})` : "";
       if ((await usdg.allowance(me, target)) < due) {
-        await sendOnce(() => usdg.approve(target, due), signer, (hash, e) => new FloatError("APPROVAL_UNCONFIRMED",
-          lostText(`the approval of ${due} atomic USDG to the pool for loan #${id}`, hash, e, `set the allowance; loan #${id} was not repaid${before}`), { loanId: BigInt(id), due, unconfirmed: true, hash, cause: e }));
+        await sendOnce(() => sendWithMargin(usdg, "approve", [target, due], signer), signer, (hash, e) => new FloatError("APPROVAL_UNCONFIRMED",
+          lostText(`the approval of ${due} atomic USDG to the pool for loan #${id}`, hash, e, `set the allowance; loan #${id} was not repaid${before}`), { loanId: BigInt(id), due, unconfirmed: true, hash, cause: e }), [`the approval of ${ethers.formatUnits(due, 6)} USDG to the pool for loan #${id}`, `nothing was approved, and loan #${id} was not repaid${before}`]);
       }
-      await sendOnce(() => poolC.repay(id, agentId, due), signer, (hash, e) => new FloatError("REPAY_UNCONFIRMED",
-        lostText(`the repayment of loan #${id} (${due} atomic USDG)`, hash, e, `repaid the loan${before}; check it before repaying again`), { loanId: BigInt(id), due, unconfirmed: true, hash, cause: e }));
+      await sendOnce(() => sendWithMargin(poolC, "repay", [id, agentId, due], signer), signer, (hash, e) => new FloatError("REPAY_UNCONFIRMED",
+        lostText(`the repayment of loan #${id} (${due} atomic USDG)`, hash, e, `repaid the loan${before}; check it before repaying again`), { loanId: BigInt(id), due, unconfirmed: true, hash, cause: e }), [`the repayment of loan #${id} (${ethers.formatUnits(due, 6)} USDG)`, `loan #${id} was not repaid${before}`]);
       balance -= due;
       repaid.push(id);
     }

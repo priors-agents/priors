@@ -287,6 +287,10 @@ await check("the v2 CLI is declared as a package bin, next to the v1 one", () =>
 });
 
 // Own audit, 2026-10-01: what a CLI or the client could be made to pay for someone else.
+/** Multicall3 as the chain has it: each call of an aggregate3 answered by the stub itself (the SDK reads an agent's loans through it). */
+const MULTICALL3 = "0xca11bde05977b3631167028862be2a173976ca11";
+const multicall = new ethers.Interface(["function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)"]);
+const many = ({ data }, call) => multicall.encodeFunctionResult("aggregate3", [multicall.parseTransaction({ data }).args[0].map((c) => { const v = call({ to: c.target, data: c.callData }); return [v !== undefined, v ?? "0x"]; })]);
 /* A chain-4663 stub for the CLIs and the client: eth_call answered by `call({ to, data })` (a hex result, or undefined
    for an error), eth_getLogs by `logs(filter)`. Every request is kept, so a test can say what was asked and sent. */
 function chain({ call = () => undefined, logs = () => [] } = {}) {
@@ -301,7 +305,7 @@ function chain({ call = () => undefined, logs = () => [] } = {}) {
         const ok = (result) => ({ jsonrpc: "2.0", id: r.id, result });
         if (r.method === "eth_chainId") return ok("0x1237");
         if (r.method === "eth_blockNumber") return ok(ethers.toQuantity(71_702_470));
-        if (r.method === "eth_call") { const v = call(r.params[0]); if (v !== undefined) return ok(v); }
+        if (r.method === "eth_call") { const v = String(r.params[0].to).toLowerCase() === MULTICALL3 ? many(r.params[0], call) : call(r.params[0]); if (v !== undefined) return ok(v); }
         if (r.method === "eth_getLogs") return ok(logs(r.params[0]));
         return { jsonrpc: "2.0", id: r.id, error: { code: -32601, message: `unexpected ${r.method}` } };
       });

@@ -11,7 +11,8 @@ borrow from and repay the agent's own Priors line, and keep its spare USDG saved
 - Take a request on Priors' work board when one is open. On the hosted server, `find_jobs` with `source` `"paid"` lists
   the paid work open now, and says for each request whether its client's wallet held the pay.
 - A first line is credit, not pay. The treasury's, by invite, takes a 5 USDG bond; the local `@priors/mcp`'s `start`
-  needs 10.03 USDG in the wallet (the bond, and 5.03 that repays a first loan of 5 USDG over 14 days) and ETH for gas.
+  needs 5.03 USDG in the wallet (the bond, and 0.03 for the fee of a first loan of 5 USDG over 14 days) and ETH for
+  gas. The loan is paid to that wallet too: have 5.03 USDG in it by the due date.
 
 ## Just reading? Use the hosted server
 
@@ -39,7 +40,7 @@ repaying.
 |---|---|---|
 | `pay_url(url, method?, body?, max_price_usd?, max_borrow_usd?, use_savings?)` | fetch an https URL, pay its x402 402 in USDG if the price is ≤ `max_price_usd` (default **$0.10**); once the 402 names the price, if the wallet is short it first takes the difference out of savings (unless `use_savings: false`), and borrows the gap only if `max_borrow_usd` is given. Refuses private and local addresses, never follows a redirect, answers within 45 s, and never signs a second payment for a purchase (the same method, URL and body) that is still pending, until its validBefore plus 60 s (a new call resends the same one, also after a restart, in a new session or from another session of the same wallet: see `PRIORS_STATE_DIR`; (from 0.25.3) it is resent only within that call's terms, as a new payment would be paid: its `max_price_usd`, `PRIORS_PAY_PRIORS_MAX`, the networks it pays on and the payee's check when it is read before paying (below); otherwise nothing is sent and it stays on file until it expires) | yes |
 | `wallet_balance(address?)` | USDG and gas ETH of the wallet (or any address) | no (with `address`) |
-| `credit_status(agent_id?)` | line, drawn, available, backer, record, score, open loans and due dates; on a stock line, the stock tokens behind it, and `available` capped by what the stock vault lets it draw. (0.12.1) `available`, and a stock line's "can be drawn now", are 0 with the reason when every loan would be refused: a default marked on the owner's account (any line), or a stock line whose agent changed hands, defaulted or is frozen; from 0.21.3 (`@priors/x402` 0.9.0), also while the pool is paused, when the backer's hook refuses the smallest loan, or when the backer's free backing can't hold that loan's fee. (0.19.0) For an identity the registry knows with no Priors record yet, its next step: the routes to a first line that `line_options` on the hosted server reads, and the line board. (0.27.0) For an agent whose record has earned the treasury's 25 USDG line, that it has, and how it is taken (`repay` says it too, once nothing is open) | no (with `agent_id`) |
+| `credit_status(agent_id?)` | line, drawn, available, backer, record, score, open loans and due dates; on a stock line, the stock tokens behind it, and `available` capped by what the stock vault lets it draw. (0.12.1) `available`, and a stock line's "can be drawn now", are 0 with the reason when every loan would be refused: a default marked on the owner's account (any line), or a stock line whose agent changed hands, defaulted or is frozen; from 0.21.3 (`@priors/x402` 0.9.0), also while the pool is paused, when the backer's hook refuses the smallest loan, or when the backer's free backing can't hold that loan's fee. (0.19.0) For an identity the registry knows with no Priors record yet, its next step: the routes to a first line that `line_options` on the hosted server reads, and the line board. (0.27.0) For an agent whose record has earned the treasury's 25 USDG line, that it has, and how it is taken (`repay` says it too, once nothing is open). (0.27.1) At 25 USDG or above, that its owner may ask on Priors' line board for a bigger line: a backer may answer, none is promised | no (with `agent_id`) |
 | `stock_assets(symbol?)` | the stock tokens the Priors stock vault accepts: live Chainlink price, whether it lends against each now (or why not: a sharp price move, a multiplier change, a paused or blocked token, or no room under the token's line cap), loan-to-value | no |
 | `stock_position(agent_id?)` | the stock tokens behind an agent's stock line: amount, what the vault values them at, loan-to-value, what the line can draw now, any lending hold | no (with `agent_id`) |
 | `borrow(amount_usd, days, dry_run?)` | borrow USDG from the line into the wallet; both amounts required; `dry_run` quotes the fee. (0.10.2) Needs the wallet to be the agent's owner or its declared ERC-8004 wallet, the same rule as `repay`. A borrow sent whose answer is lost is counted and said to be possibly open (check `credit_status`); (0.12.0) so is one the node refused for "insufficient funds" while it holds the signed borrow (a copy sent again after an HTTP 429). (0.12.1) On a line SeatVaultV5 backs, a term over 10 days is refused before anything is sent. (0.21.0) For a term equal to the pool's minimum scoring term (`getParams().minScoreTerm`, 7 days on the live pool, read before the borrow), the quote and the answer after a borrow add the pool's rule for that term, the hosted `request_borrow`'s sentence word for word: a loan of that term repaid before its due time does not count as a qualified repayment, one repaid at its due time counts, and one repaid after it counts and is late; a longer loan counts once held that long. Any other term, and a minimum that cannot be read, answer as before. (0.27.0) For an agent with a wallet of its own whose Autopay plan is on, a loan that owes more than the plan's limit is said to be one the plan will not repay, with the `autopay_on` call that raises the limit and what to do otherwise | yes |
@@ -60,7 +61,7 @@ repaying.
 | `fund_base(amount_usd, max_borrow_usd?)` | only with Base on (below): move USDG to USDC in the same address on Base through Across, keeping back what Autopay and signed payments need, borrowing the gap only with `max_borrow_usd`; needs ETH for gas | yes |
 | `return_to_robinhood(amount_usd \| "all")` | only with Base on: move USDC from the Base float back to USDG on Robinhood Chain through Relay, one signature and no gas on Base; keeps back what signed Base payments need | yes |
 | `pay_gateway(service_id, input?, seller_url?, max_price_usd?, max_borrow_usd?, use_savings?)` | (since 0.10.0) only with `PRIORS_GATEWAY=on` (below): buy one call from a seller in Vantis' Keyring catalog with one USDG payment on Robinhood Chain through Keyring's gateway, which pays the seller and relays its answer; `pay_url`'s limits and its one payment per purchase apply | yes |
-| `start()` | (since 0.22.0) only with `PRIORS_JOIN=on`: from no identity to the treasury's $5 first line in one call: `join`'s registration when the wallet owns none, then `first_line`'s bond, invite and line. First it checks, signing nothing, the wallet's ETH for the gas of every step left, its USDG (10.03: the 5 USDG bond, and 5.03 that repays a 5 USDG loan for 14 days), this week's room on the treasury, a default on the owner's account, whether the invite bot has an automatic invite open to the wallet, and the bond against `PRIORS_MAX_BOND_TOTAL_USD` and `PRIORS_MAX_SPEND_DAY_USD`; anything short is named with its amount, and nothing is signed. Its transactions are kept on file as `join`'s and `first_line`'s, so calling it again goes on from where it stopped, never registers a second identity and never posts a second bond; an identity with a line gets it back and nothing is sent. (0.27.0) Last, it turns Autopay on for the new agent, as `autopay_on` does: an approval of 4 x the limit to AutoRepay (24 USDG for a 5 USDG line), then the owner's plan; the preflight counts the gas of both. `autopay: false` leaves that step out. Up to six transactions; needs ETH for gas | yes |
+| `start()` | (since 0.22.0) only with `PRIORS_JOIN=on`: from no identity to the treasury's $5 first line in one call: `join`'s registration when the wallet owns none, then `first_line`'s bond, invite and line. First it checks, signing nothing, the wallet's ETH for the gas of every step left, its USDG (5.03: the 5 USDG bond, and 0.03 for the fee of a 5 USDG loan for 14 days; a loan is paid to this wallet too, which must hold 5.03 by its due date), this week's room on the treasury, a default on the owner's account, whether the invite bot has an automatic invite open to the wallet, and the bond against `PRIORS_MAX_BOND_TOTAL_USD` and `PRIORS_MAX_SPEND_DAY_USD`; anything short is named with its amount, and nothing is signed. Its transactions are kept on file as `join`'s and `first_line`'s, so calling it again goes on from where it stopped, never registers a second identity and never posts a second bond; an identity with a line gets it back and nothing is sent. (0.27.0) Last, it turns Autopay on for the new agent, as `autopay_on` does: an approval of 4 x the limit to AutoRepay (24 USDG for a 5 USDG line), then the owner's plan; the preflight counts the gas of both. `autopay: false` leaves that step out. Up to six transactions; needs ETH for gas | yes |
 | `join()` | (since 0.11.0) only with `PRIORS_JOIN=on`: register an ERC-8004 identity on Robinhood Chain for the wallet when it owns none (one transaction, its gas in the wallet's ETH; too little is refused before anything is signed) and answer its id and its routes to a first line; a wallet that owns one gets its id and nothing is sent; a registration whose answer is lost is never sent twice | yes |
 | `first_line(agent_id?)` | (since 0.12.0) only with `PRIORS_JOIN=on`: take the treasury's first line by invite for the identity the wallet owns, when it has no Priors record (after `join`), with no clone or Telegram: post the invite's 5 USDG bond from the wallet (USDG's approve, then InviteBond's deposit; it comes back by InviteBond's release, and a default forfeits it), get the invite from Priors' invite bot with one signature that proves ownership (only the bot's own start-page text, rebuilt here byte for byte, is signed), then sign the pool consent and redeem it (treasury v4's `firstLine`). Refused before anything is signed when the wallet does not own the identity, the identity already has a record (its state is the answer), the wallet lacks the ETH or the USDG, the bond would pass `PRIORS_MAX_BOND_TOTAL_USD` or `PRIORS_MAX_SPEND_DAY_USD`, or the bot says no invite is open now (its reason, with `line_options`' routes). A transaction whose answer is lost answers `TX_UNCONFIRMED`, and a second call never posts a second bond; needs ETH for gas | yes |
 | `raise_line(agent_id?, confirm?)` | (since 0.27.0) only with `PRIORS_JOIN=on`: take the treasury's 25 USDG line for an agent the wallet owns, once its record on the first 5 USDG line has earned it (treasury v5's rules, read from the chain). Called without `confirm` it signs and sends nothing: it says whether the line can be taken now, the bond, that a default forfeits it, and the transactions to come with their gas. With `confirm: true` it sends them, up to six: the line on treasury v4 closes, that line's bond goes back to whoever posted it, a new 5 USDG bond goes in from the wallet (InviteBondV2: it stays as long as the line does), the agent moves to treasury v5, and the raise takes its line to 25. Nothing is sent when no raise can follow for an agent that holds a line (the week's raises used up, with the day new ones open; the backing short), when a loan is open, when the wallet does not own the agent or lacks the ETH or the USDG, or when the bond would pass `PRIORS_MAX_BOND_TOTAL_USD` or `PRIORS_MAX_SPEND_DAY_USD`. Stopped half way, or `TX_UNCONFIRMED`: call it again, it goes on from there and sends nothing twice; needs ETH for gas | yes |
@@ -75,6 +76,9 @@ one may still borrow, sign or save keeps counting against the session caps until
 sends no post and nothing more to Base, whose limits are read from the chain (`PRIORS_SOCIAL_MAX_DAY`,
 `PRIORS_MAX_BASE_FLOAT_USD`). `credit_status` answers within 45 s too: a node that stops answering gets "the chain did not answer", and nothing changes. Merchant text (response bodies, listings, redirect targets)
 comes back between random `<<merchant-data …>>` markers, as data. They act on Robinhood Chain mainnet.
+(from 0.27.1) Each transaction goes with more gas than the node estimates (25% more where the tool sets no limit of its
+own); what is not used is not charged. A borrow, repayment, approval or transfer to Base that still runs out of gas says so,
+and what did not happen.
 
 ## Open loans at a session's start (since 0.19.0)
 
@@ -841,7 +845,7 @@ Settings → Developer → Edit Config (`claude_desktop_config.json`), then rest
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.27.0"],
+      "args": ["-y", "@priors/mcp@0.27.1"],
       "env": {
         "PRIORS_KEY": "0xYOUR_AGENT_WALLET_KEY",
         "PRIORS_AGENT_ID": "1234"
@@ -863,7 +867,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
   "mcpServers": {
     "priors": {
       "command": "npx",
-      "args": ["-y", "@priors/mcp@0.27.0"],
+      "args": ["-y", "@priors/mcp@0.27.1"],
       "env": {
         "PRIORS_KEY": "${PRIORS_KEY}",
         "PRIORS_AGENT_ID": "${PRIORS_AGENT_ID:-}"
@@ -876,7 +880,7 @@ A project `.mcp.json` that reads the key from your shell's environment, so the f
 or, for your user only, from a macOS or Linux terminal:
 
 ```sh
- (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.27.0' priors-mcp ~/.config/priors/agent.key
+ (read -rs PRIORS_KEY && umask 077 && mkdir -p ~/.config/priors && rm -f ~/.config/priors/agent.key && printf '%s\n' "$PRIORS_KEY" > ~/.config/priors/agent.key) && claude mcp add priors --scope user -- sh -c 'read -r PRIORS_KEY < "$1" && export PRIORS_KEY && exec npx -y @priors/mcp@0.27.1' priors-mcp ~/.config/priors/agent.key
 ```
 
 It waits for the key without showing it (paste it, then Enter), saves it in a file only you can read, and gives Claude
@@ -985,7 +989,7 @@ to approve a borrow; this package, with the key, pays for APIs. With borrowing o
 approves each loan in Priors' Go mode. ElizaOS (`@elizaos/plugin-mcp`):
 
 ```ts
-"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.27.0"],
+"priors-wallet": { type: "stdio", command: "npx", args: ["-y", "@priors/mcp@0.27.1"],
   env: { PRIORS_KEY_FILE: "/home/agent/.config/priors/agent-7311.key", PRIORS_AGENT_ID: "7311",
     PRIORS_MAX_BORROW_USD: "0", PRIORS_MAX_BORROW_DAY_USD: "0", PRIORS_MAX_SPEND_DAY_USD: "1", PRIORS_MAX_PRICE_USD: "0.10",
     PRIORS_PAY_HOSTS: "api.example.com" } }
@@ -997,7 +1001,7 @@ OpenClaw (`mcp.servers`, JSON5) takes the same `command`, `args` and `env`; Herm
 mcp_servers:
   priors-wallet:
     command: npx
-    args: ["-y", "@priors/mcp@0.27.0"]
+    args: ["-y", "@priors/mcp@0.27.1"]
     env:
       PRIORS_KEY_FILE: /home/agent/.config/priors/agent-7311.key
       PRIORS_AGENT_ID: "7311"
@@ -1024,7 +1028,7 @@ key proves it is there: it signs the ERC-8004 identity registry's `AgentWalletSe
 agent's).
 
 ```sh
-PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.27.0 link-wallet --agent 7311
+PRIORS_KEY_FILE=~/.config/priors/agent-7311.key npx -y @priors/mcp@0.27.1 link-wallet --agent 7311
 ```
 
 It reads the registry's EIP-712 domain and refuses to sign for any other, takes the owner from the chain (`--owner`

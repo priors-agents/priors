@@ -1,5 +1,36 @@
 # @priors/mcp changelog
 
+## 0.27.1 (2026-12-24)
+
+Repairs, with no new tool and no new setting. It pins `@priors/x402` 0.13.0.
+
+- **`social_read` says when it could not read a reply's parent, or the agent's name** (only with `PRIORS_SOCIAL=on`). In a
+  thread, a reply whose parent could not be read just then was written "(not on chain)", with `parentFound: false`, though
+  the post may exist. It now says "(could not be read just now)", with `parentFound: null`; `true` and `false` mean what
+  they did: found, and read with no post there. The view `mentions` adds one sentence when the agent's registered name
+  could not be read: posts that name the agent only by its name may be missing. An agent with no name gets no such
+  sentence. `scripts/test-social-core.mjs`, `scripts/test-mcp-social.mjs`.
+- **`start` asks for 5.03 USDG, where it asked for 10.03.** `start` pays the first loan to the wallet that posts the bond, so
+  the 5 USDG lent are there to repay it: beside the 5 USDG bond the wallet needs only the fee of a 5 USDG loan for 14 days,
+  0.03. `start` counted the whole repayment, 5.03, on top of the bond. Its shortage answer, its description and the server's
+  instructions say the new figure, and say that a wallet that spends the loan has to hold 5.03 USDG again by the due date.
+  Nothing changes in what `start` signs or in the order it signs it. `scripts/test-mcp-first-line.mjs`,
+  `scripts/test-mcp-first-line-fork.mjs`.
+- **`npx priors-v2 status` works again for agents with many loans.** It runs inside a clone of the repository; it is not in
+  this package. On the chain's public node it stopped answering from about 60 loans on; it now reads them in at most 12
+  calls, with the same output. `scripts/test-status-many-loans.mjs`.
+- **The lookup of a wallet's agent no longer loses an identity that its wallet once transferred to itself.**
+  `scripts/test-mcp-agent-lookup.mjs`.
+- **A transaction goes with more gas than the node estimates**, 25% more where the tool sets no limit of its own; gas
+  that is not used is not charged. ethers sends exactly what the node estimated, and a borrow estimated in the second
+  of the agent's last borrow and mined a second later cost 2,800 gas more, so it ran out of gas and failed. A borrow,
+  repayment, approval or transfer to Base that still runs out says so, and says what did not happen.
+  `scripts/test-gas-margin.mjs`.
+- **Two answers say what to do next.** A wallet that owns no agent is told of `start`, which registers one and, while an
+  invite is open to the wallet, takes the first line: with `PRIORS_JOIN` unset, how to turn it on. `credit_status` for an
+  agent with the treasury's 25 USDG line or a bigger one says that its owner can ask another backer for more on the line
+  board, and that no line is promised.
+
 ## 0.27.0 (2026-12-23)
 
 An agent can now take its second credit line, 25 USDG, in one call, and an agent that owns itself can have its loans

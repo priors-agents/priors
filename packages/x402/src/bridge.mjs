@@ -23,7 +23,7 @@
 // Nothing here retries a transfer either: a transfer that may be out is reported (with what identifies it), never sent
 // again. ethers v6.
 import { ethers } from "ethers";
-import { PayError, ERC20_ABI, explainRevert, refusedUnsent, refusedTxHash } from "./credit.mjs";
+import { PayError, ERC20_ABI, explainRevert, minedRevert, refusedUnsent, refusedTxHash, sendWithMargin } from "./credit.mjs";
 import { formatUsdg } from "./robinhood.mjs";
 import { readCapped } from "./payer.mjs";
 import { ACROSS, RELAY, ROBINHOOD_USDG, BASE_USDC } from "./networks.mjs";
@@ -207,12 +207,13 @@ export async function fundBase({ signer, amount, maxFeeBps = DEFAULT_MAX_FEE_BPS
   if (BigInt(await usdg.allowance(me, q.spoke)) < amount) {
     try { await usdg.approve.staticCall(q.spoke, amount); } catch (e) { throw new PayError("BRIDGE_WOULD_REVERT", `fundBase: approving the Across spoke would revert (${explainRevert(e)}); nothing was sent`, { moved: false }); }
     let tx;
-    try { tx = await usdg.approve(q.spoke, amount); } catch (e) {
+    try { tx = await sendWithMargin(usdg, "approve", [q.spoke, amount], signer); } catch (e) {
       if (e?.code === "INSUFFICIENT_FUNDS") throw new PayError("NO_GAS", "fundBase: the wallet has no ETH for gas on Robinhood Chain; nothing was sent", { moved: false });
       throw e;
     }
     approveHash = tx.hash;
-    await tx.wait(); // an approval whose answer is lost moves nothing: the error goes up as it is
+    // an approval whose answer is lost moves nothing: the error goes up as it is (one that ran out of gas says so)
+    try { await tx.wait(); } catch (e) { throw minedRevert(e, tx, `fundBase: the approval of ${formatUsdg(amount)} USDG to the Across spoke`, "nothing was approved and nothing moved"); }
   }
   const args = [me, me, ROBINHOOD_USDG.asset, BASE_USDC.asset, amount, q.outputAmount, BigInt(BASE_USDC.chainId), q.exclusiveRelayer, q.timestamp, q.fillDeadline, q.exclusivityDeadline, "0x"];
   // Simulate first: a doomed deposit says why (its custom error) before any gas is spent or any record is written.
@@ -229,7 +230,7 @@ export async function fundBase({ signer, amount, maxFeeBps = DEFAULT_MAX_FEE_BPS
   // From here the USDG may be out. A lost answer (the broadcast's or the receipt's) may hide a deposit that mined.
   let tx, rc;
   try {
-    tx = await spoke.depositV3(...args);
+    tx = await sendWithMargin(spoke, "depositV3", args, signer);
     if (typeof onDepositSent === "function") { try { await onDepositSent({ ...transfer, hash: tx.hash }); } catch (_) { /* best effort: the record already says a transfer may be out */ } }
     rc = await tx.wait();
   } catch (e) {
@@ -238,7 +239,10 @@ export async function fundBase({ signer, amount, maxFeeBps = DEFAULT_MAX_FEE_BPS
     // not know (refusedUnsent). Its "insufficient funds" for one it knows answers a copy ethers sent again after the
     // first was taken (GHSA-rh27-m4c4-p2c7): DEPOSIT_UNCONFIRMED below, with that hash.
     if (tx ? e?.code === "CALL_EXCEPTION" && e.receipt : await refusedUnsent(e, signer)) {
-      if (e?.code === "CALL_EXCEPTION") throw new PayError("BRIDGE_REVERTED", `fundBase: the Across deposit reverted (${explainRevert(e, spoke.interface)}); nothing moved`, { moved: false, hash: typeof tx?.hash === "string" ? tx.hash : null, approveHash });
+      if (e?.code === "CALL_EXCEPTION") {
+        const out = minedRevert(e, tx, "fundBase: the Across deposit", "nothing moved");
+        throw new PayError("BRIDGE_REVERTED", out.outOfGas ? out.message : `fundBase: the Across deposit reverted (${explainRevert(e, spoke.interface)}); nothing moved`, { moved: false, hash: typeof tx?.hash === "string" ? tx.hash : null, approveHash, ...(out.outOfGas ? { outOfGas: true } : {}) });
+      }
       throw new PayError("NO_GAS", "fundBase: the wallet has no ETH for gas on Robinhood Chain; nothing was sent", { moved: false, approveHash });
     }
     const hash = typeof tx?.hash === "string" ? tx.hash : refusedTxHash(e);

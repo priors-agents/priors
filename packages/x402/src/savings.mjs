@@ -19,7 +19,7 @@
 //   moment it is sent.
 import { ethers } from "ethers";
 import { robinhood } from "./robinhood.mjs";
-import { refusedUnsent, refusedTxHash } from "./credit.mjs";
+import { minedRevert, refusedUnsent, refusedTxHash } from "./credit.mjs";
 
 /** Steakhouse USDG (Morpho Vault V2) on Robinhood Chain. */
 export const DEFAULT_SAVINGS_VAULT = "0xBeEff033F34C046626B8D0A041844C5d1A5409dd";
@@ -113,7 +113,10 @@ async function send(signer, fn, args, what, o) {
   if (o) o.sent = tx.hash;
   let rc;
   try { rc = await tx.wait(); } catch (e) {
-    if (e?.code === "CALL_EXCEPTION" && e.receipt) throw new SavingsError("REVERTED", `${what} reverted on chain (tx ${tx.hash})`, { hash: tx.hash });
+    if (e?.code === "CALL_EXCEPTION" && e.receipt) {
+      const out = minedRevert(e, tx, what, "nothing moved");
+      throw new SavingsError("REVERTED", out.outOfGas ? out.message : `${what} reverted on chain (tx ${tx.hash})`, { hash: tx.hash, ...(out.outOfGas ? { outOfGas: true } : {}) });
+    }
     throw new SavingsError("UNCONFIRMED", `${what} was sent (tx ${tx.hash}) but its confirmation could not be read; check the savings before trying again`, { hash: tx.hash });
   }
   return { hash: tx.hash, receipt: rc };

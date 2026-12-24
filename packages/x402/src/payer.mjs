@@ -45,7 +45,7 @@ import { x402Client, x402HTTPClient, decodePaymentResponseHeader } from "@x402/f
 import { wrapFetchWithPayment } from "@x402/fetch";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { robinhood, ROBINHOOD_NETWORKS, DEFAULT_MAX_PRICE, MAX_VALIDITY_SECONDS, TRANSFER_WITH_AUTHORIZATION_TYPES, toAtomicUsdg, formatUsdg, toAtomicPriors, formatPriors } from "./robinhood.mjs";
-import { PayError, borrowGap, settleLoans, poolContract, ERC20_ABI } from "./credit.mjs";
+import { PayError, borrowGap, gasWithMargin, minedRevert, settleLoans, poolContract, ERC20_ABI } from "./credit.mjs";
 import { DEFAULT_PAY_NETWORKS, ROBINHOOD_USDG, networkOf, payNetworks } from "./networks.mjs";
 import { gatewayConfig, findGatewayService, checkGatewayQuote, gatewayRun } from "./gateway.mjs";
 
@@ -467,8 +467,10 @@ export async function approvePermit2({ signer, amount, confirm, priors = robinho
   if (a <= 0n) throw new PayError("BAD_AMOUNT", "approvePermit2: the amount must be above 0 (an approval of 0 takes the allowance back: send that one yourself); nothing was sent");
   if (typeof confirm !== "function") throw new PayError("BAD_CONFIRM", "approvePermit2: pass `confirm(prompt)`, which shows the prompt to the wallet's operator and answers true only on their yes; nothing was sent");
   if ((await confirm(permit2ApprovalPrompt(a))) !== true) throw new PayError("NOT_CONFIRMED", "approvePermit2: the approval to Permit2 was not confirmed; nothing was sent");
-  const tx = await signer.sendTransaction({ to: ethers.getAddress(priors), data: APPROVE_IFACE.encodeFunctionData("approve", [robinhood.permit2, a]) });
-  const rc = await tx.wait();
+  const call = { to: ethers.getAddress(priors), data: APPROVE_IFACE.encodeFunctionData("approve", [robinhood.permit2, a]) };
+  const tx = await signer.sendTransaction({ ...call, ...(typeof signer.estimateGas === "function" ? await gasWithMargin(signer, await signer.estimateGas(call)) : {}) });
+  let rc;
+  try { rc = await tx.wait(); } catch (e) { throw minedRevert(e, tx, `approvePermit2: the approval of ${formatPriors(a)} PRIORS to Permit2`, "nothing was approved"); }
   if (!rc || Number(rc.status) !== 1) throw new PayError("APPROVE_FAILED", `approvePermit2: the approval transaction ${tx.hash} did not succeed`, { txHash: tx.hash });
   return { txHash: tx.hash, amount: a };
 }

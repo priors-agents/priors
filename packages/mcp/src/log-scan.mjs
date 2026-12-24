@@ -58,7 +58,8 @@ const REGISTRY_ABI = ["function balanceOf(address) view returns (uint256)", "fun
  * are its own now: { held, ids }, `held` its whole balance there, `ids` in the order they were minted. A wallet that holds
  * none costs that one read. Only a mint counts: anyone can transfer an identity with an open loan to a wallet, and a
  * repayment would then pay that loan (own audit); one that left and came back carries what its interim holder borrowed
- * (GHSA-mmp8). Any read that fails throws: never "none". `until`: logScanner's, and it throws then even inside a read.
+ * (GHSA-mmp8). A transfer from the wallet to itself had no other holder, so it is not leaving. Any read that fails throws:
+ * never "none". `until`: logScanner's, and it throws then even inside a read.
  */
 export async function agentsMintedTo(owner, { provider, registry, from, until = Infinity }) {
   if (until === Infinity) return lookup(owner, { provider, registry, from });
@@ -76,7 +77,7 @@ async function lookup(owner, { provider, registry, from, until }) {
   const kept = new Set((await moved([ethers.zeroPadValue(ethers.ZeroAddress, 32), who])).map((l) => BigInt(l.topics[3])));
   // one value in each place (LOG_SPAN): one identity is asked for by its id, several by everything that left the wallet
   const only = kept.size === 1 ? ethers.toBeHex([...kept][0], 32) : null;
-  if (kept.size) for (const l of await moved([who, null, only])) kept.delete(BigInt(l.topics[3]));
+  if (kept.size) for (const l of await moved([who, null, only])) if (l.topics[2].toLowerCase() !== who.toLowerCase()) kept.delete(BigInt(l.topics[3]));
   const ids = [];
   for (const id of kept) {
     let now = null;
