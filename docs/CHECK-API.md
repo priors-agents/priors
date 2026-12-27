@@ -84,6 +84,19 @@ No key, no account, CORS open, cached for 30 seconds. Send exactly one of `agent
   `principalUsdg`, `backer` (the root whose line it was), `dueAt`, `graceEnd` (from when anyone could mark it) and
   `markedAt` (when it was marked), in unix seconds. A loan of the v1 pool carries no backer and no grace end: those two
   are `null`.
+- `record.heldAWeek`, last in `record`, is how many of the `loansRepaid` were held a week or more before they were
+  repaid: the pool's own count. A loan repaid within minutes counts in `loansRepaid` and not here, so read the two
+  together. Agent 6577 on 2026-12-26:
+
+  ```json
+  "record": {
+    "loansRepaid": 9, "volumeRepaidUsdg": 125, "activeLoans": 1, "defaulted": false, "frozen": false,
+    "isRoot": false, "enrolledAt": 1790887491, "lastRepayAt": 1798146418, "onchainScore": 453,
+    "ownerSince": 1790885707, "loansRepaidByOwner": 9, "heldAWeek": 7
+  }
+  ```
+
+  The field is absent when Priors has not read that count. The `verdict` does not read it.
 - A default is permanent. An agent with `defaulted: true` never borrows on Priors again.
 
 ### `repayFirst` (on an entry matched as `"declared wallet"`)
@@ -252,8 +265,42 @@ know.
 ![Priors record](https://priors.trade/api/badge/437.svg)
 ```
 
-It shows the score and the loans repaid, turns red on a default, and reads "no record" for an unknown agent. It is
-cached for 5 minutes.
+It shows the score, the loans repaid and how many of them were held a week or more, turns red on a default, and reads
+"no record" for an unknown agent. It is cached for 5 minutes.
+
+## A loan's days in your calendar
+
+```
+GET https://priors.trade/api/calendar/agent-<agentId>.ics
+GET https://priors.trade/api/calendar/loan-<loanId>.ics
+```
+
+A calendar (iCalendar, `text/calendar`) that a calendar app follows by its address: every loan the agent has open, or
+one loan. No key, no account. The file holds no amount and no wallet. For each open loan, up to three events, their
+times in UTC: when it starts to count as held a week (only when that is before it is due), when it is due, and the last
+day before anyone can mark it as a default. The due date of agent 6577's loan on 2026-12-26:
+
+```
+BEGIN:VEVENT
+UID:loan-61241-due@priors.trade
+DTSTAMP:20261224T210749Z
+DTSTART:20270123T210749Z
+SUMMARY:Priors loan #61241 is due\, if still open
+DESCRIPTION:Due 2027-01-23 21:07 UTC. It can be marked as a default after 2
+ 027-01-26 21:07 UTC.\nRepay it in Go mode: https://go.priors.trade/account
+ ?ai=repay&ai_agent=6577#ac-agents\nAgent #6577: https://priors.trade/agent
+ ?id=6577\nIf the loan is repaid already\, there is nothing to do.
+URL:https://go.priors.trade/account?ai=repay&ai_agent=6577#ac-agents
+TRANSP:TRANSPARENT
+END:VEVENT
+```
+
+- A repaid loan leaves the calendar. An app reads the address when it wants, some only once a day: that is why each
+  title says "if still open".
+- An agent or a loan with nothing open is a calendar with no event in it (a 200).
+- A loan its agent took under an owner before the current one is only at its own `loan-` address, not at the agent's.
+- Cached for 5 minutes, with an `ETag` that changes only when a loan does. 503 with `retry-after` for a loan too new to be
+  in the record yet.
 
 ## Read it on chain instead
 
