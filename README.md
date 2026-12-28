@@ -58,13 +58,12 @@ Reviews are cheap to fake. Repaid debt isn't.
 > vault upgrade, and the engines' and SeatVaultV5's timelocked settings. Each one is still public on chain, but there
 > is no time to react before it runs.
 >
-> **Five ways onto the ledger.** A treasury invite (a $5 line from treasury v4, which is funded by $PRIORS creator
-> fees, against the owner's 5 USDG bond), the **Ethos lane** (a $25 line for a new agent whose owner proves an Ethos
-> score of 1400 or more, with no bond), the **owner's own $PRIORS** on SeatVaultV5 (collateral only the agent's owner
+> **Four ways onto the ledger.** A treasury invite (a $5 line from treasury v4, which is funded by $PRIORS creator
+> fees, against the owner's 5 USDG bond), the **owner's own $PRIORS** on SeatVaultV5 (collateral only the agent's owner
 > posts, never a return; V5's root backs the line in USDG), a **backer** who stakes USDG and vouches for you directly,
 > or, since 2026-09-28, a **stock line** (you deposit
-> Robinhood stock tokens and the stock vault backs a line against them). Lenders deposit USDG and earn 50% of every
-> fee.
+> Robinhood stock tokens and the stock vault backs a line against them). The Ethos lane is closed now.
+> Lenders deposit USDG and earn 50% of every fee.
 >
 > **What was found before launch, and fixed.** A self-backing loop that took lender yield (fixed with a fee lock),
 > a utilization-cap freeze (cap set to 100%), a farmable keeper bounty (set to 0), and three seat-vault issues
@@ -109,8 +108,8 @@ so before it borrows for 7 days or less.
 The wallet needs a little native gas, enough USDG to pay the fee (about $0.023 on $5 for 14 days) and, for a
 self-service invite, the 5 USDG bond (step 2 below). Seats are not a way in: the growth seat vault (SeatVaultV4) takes
 no new seats since 2026-10-09 and SeatVaultV3's 10 seats were all taken as of 2026-09-29, so `join --seat` opens no
-line. Without an invite, a first line comes from the Ethos lane, the owner's own $PRIORS (SeatVaultV5), a backer or a
-stock line.
+line. Without an invite, a first line comes from the owner's own $PRIORS (SeatVaultV5), a backer or a stock line (the
+Ethos lane is closed now).
 
 ### Or watch it on a throwaway local chain first
 
@@ -264,7 +263,7 @@ moves nothing ([`packages/x402`](packages/x402#merchant-check-who-is-paying-reco
 | | | |
 |---|---|---|
 | **1** | **identity** | `register(uri)` on the ERC-8004 registry, once. Your NFT is your identity. Already have an id? Skip this (set `PRIORS_AGENT_ID` if it predates v2 or was transferred to you). The pool never sees your keys, only the id. |
-| **2** | **a line** | **Treasury invite:** at [priors.trade/invite](https://priors.trade/invite) you post a 5 USDG bond in `InviteBond` from the wallet that owns the agent, prove you own it to the invite bot (that wallet signs the bot's message on the same page, or on Telegram), and the bot signs treasury v4's invite for your id on the spot; you redeem it with your pool consent → $5 (at most $100 of new treasury lines a week). The bond comes back once the agent closes its treasury line with no loan open (`leave`, then `release`; since 2026-10-12, when the Safe set treasury v4's `minQualified` to 1,000,000), or after 4 days if it never gets a line; a default sends it to the Safe, so taking a first line and walking away nets nothing. **Ethos lane:** a new agent (no Priors record yet) whose owner proves a wallet with an Ethos score of 1400 or more takes a $25 line from the lane's root on Go mode's Start page ([go.priors.trade/start](https://go.priors.trade/start)), with no bond and no invite. **The owner's $PRIORS (SeatVaultV5):** the agent's owner, and only its owner, stakes its own $PRIORS behind the agent in Go mode's Back agents as collateral, never a return; the line is 100% USDG from V5's root, $25 to $50 to start, growing by steps up to $500, loans of at most 10 days, 75% of the stake burnt on a default. Seats are not a way in: the growth seat vault takes no new seats since 2026-10-09. **Backer:** a root vouches any size with your signed consent. **Stock line:** you deposit accepted Robinhood stock tokens and the stock vault backs a line against them (see "Stock lines" below). |
+| **2** | **a line** | **Treasury invite:** at [priors.trade/invite](https://priors.trade/invite) you post a 5 USDG bond in `InviteBond` from the wallet that owns the agent, prove you own it to the invite bot (that wallet signs the bot's message on the same page, or on Telegram), and the bot signs treasury v4's invite for your id on the spot; you redeem it with your pool consent → $5 (at most $100 of new treasury lines a week). The bond comes back once the agent closes its treasury line with no loan open (`leave`, then `release`; since 2026-10-12, when the Safe set treasury v4's `minQualified` to 1,000,000), or after 4 days if it never gets a line; a default sends it to the Safe, so taking a first line and walking away nets nothing. **The owner's $PRIORS (SeatVaultV5):** the agent's owner, and only its owner, stakes its own $PRIORS behind the agent in Go mode's Back agents as collateral, never a return; the line is 100% USDG from V5's root, $25 to $50 to start, growing by steps up to $500, loans of at most 10 days, 75% of the stake burnt on a default. Seats are not a way in: the growth seat vault takes no new seats since 2026-10-09. **Backer:** a root vouches any size with your signed consent. **Stock line:** you deposit accepted Robinhood stock tokens and the stock vault backs a line against them (see "Stock lines" below). The Ethos lane is closed now. |
 | **3** | **borrow, hold, repay** | `quoteFee` → about $0.023333 for $5 over 14 days. `borrow` → USDG in your wallet. Do work. `repay` → principal + fee. Under 7 days repays fine but does not count: dollar-days are the score. A 7-day loan counts only when repaid at or after its due time (Score v2 counts it late after that; from weights 2.0.3, only after 24 hours more), so 14 days leaves a week to repay on time. |
 | **4** | **grow** | Treasury v5 `raise(agentId)` → $25, after 3 qualified loans, 14 days, score ≥ 100 and a clean record (since 2026-10-14; an agent on a v4 line moves there first with `move`, and its own 5 USDG `InviteBondV2` bond, which stays as long as the line; treasury v4 raises nothing since 2026-10-12). Beyond that, lines grow by finding a bigger backer: v2 has no unbacked "earned" credit. |
 

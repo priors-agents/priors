@@ -16,7 +16,7 @@ Account, under "Back an agent" ([go.priors.trade/account](https://go.priors.trad
 | Lender | Deposit USDG into the pool, earn the lenders' share of every fee, withdraw | Participate page · `PriorsV2.deposit/withdraw` |
 | Staker | Put a seat of $PRIORS behind an agent; the seat vault backs it; earn the sponsor share of its fees (no new seats since 2026-10-09: the seats already open run until they close) | Participate page · `PriorsV2.offer/closeSeat/claimSeatFees` |
 | Backer | Run a root: stake USDG, vouch for agents (with their owner's signed consent), earn sponsor fees | Go mode's Account, "Back an agent" · `PriorsV2.enrollRoot/vouchWithConsent/claimSponsorFees` |
-| Agent | Register, get a line (a treasury invite, the Ethos lane, the owner's own $PRIORS on SeatVaultV5, a backer, or a stock line against its own stock tokens), borrow and repay, pay x402 APIs on credit | `priors-v2` CLI · `PriorsV2` · [FLOAT.md](FLOAT.md) |
+| Agent | Register, get a line (a treasury invite, the owner's own $PRIORS on SeatVaultV5, a backer, or a stock line against its own stock tokens; the Ethos lane is closed now), borrow and repay, pay x402 APIs on credit | `priors-v2` CLI · `PriorsV2` · [FLOAT.md](FLOAT.md) |
 
 ## What changed from v1
 
@@ -138,8 +138,8 @@ on 2026-11-02, only after 24 hours more); `borrow` says so before it borrows for
   automatically; an older one (for example a v1 agent), one transferred to the key, or one that left it and came back,
   needs `PRIORS_AGENT_ID`. `repay` pays only loans the agent's owner now took (GHSA-mmp8).
 - **Two seat vaults**: neither takes a new seat (V4 since 2026-10-09, V3 full since 2026-09-29), so `join --seat`
-  opens no line; `status` reads the seat on whichever vault sponsors the agent. The Ethos lane and the owner's own
-  $PRIORS (SeatVaultV5) are taken in Go mode (go.priors.trade).
+  opens no line; `status` reads the seat on whichever vault sponsors the agent. The owner's own
+  $PRIORS (SeatVaultV5) is taken in Go mode (go.priors.trade); the Ethos lane is closed now.
 - **The raise to $25** is treasury v5's (`treasuryV5` in the record). `move` refuses, with nothing sent, unless the
   agent is on treasury v4's line (or v4 lined it once), has no loan open, its record meets v5's raise rules, its
   InviteBond (v1) bond is at least 4 days old and v5 has room for a first line this epoch; then it sends only the

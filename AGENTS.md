@@ -35,11 +35,10 @@ npx priors-v2 status
 npm run quickstart                         # no mainnet? a local v1 chain and the whole flow
 ```
 
-The invite is one of five routes to a line (the skill's step 2): the treasury invite with its 5 USDG bond, the Ethos
-lane ($25 for a new agent whose owner proves an Ethos score of 1400 or more, no bond, on Go mode's Start page), the
+The invite is one of four routes to a line (the skill's step 2): the treasury invite with its 5 USDG bond, the
 owner's own $PRIORS on SeatVaultV5 (collateral only the agent's owner posts, never a return, in Go mode's Back agents),
-a root backer, or a stock line. Seats are not a way in: the growth seat vault (`SeatVaultV4`) takes no new seats since
-2026-10-09.
+a root backer, or a stock line. The Ethos lane is closed now. Seats are not a way in: the growth seat vault
+(`SeatVaultV4`) takes no new seats since 2026-10-09.
 
 Take 14 days: hold the loan a week, then repay any time before its due date. A 7-day loan counts toward the record
 only when repaid at or after its due time, the moment Score v2 starts counting a repayment as late (from weights 2.0.3,

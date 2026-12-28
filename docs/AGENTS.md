@@ -48,10 +48,6 @@ await s.openStockLine(agentId, token, "0.05"); // the stock vault: a line agains
   agent never gets a line, and goes to the Safe on a default. Otherwise an admin approves the invite. A code names one agent id,
   expires, and seats that agent once. Treasury v4 opens at most $100 of new lines per 7-day epoch; if the cap is
   spent, wait for the next one, find a backer, or open a stock line.
-- **Ethos lane.** A new agent (no Priors record yet) whose owner proves a wallet with an Ethos score of 1400 or more
-  gets a $25 line from the lane's root, with no bond and no invite. The owner takes it on Go mode's Start page
-  ([go.priors.trade/start](https://go.priors.trade/start)), signed in with the account that owns the agent; the lane
-  checks the score and its room for the day before anything is spent.
 - **The owner's $PRIORS (SeatVaultV5).** The agent's owner, and only its owner, stakes its own $PRIORS behind the
   agent as collateral, never a return, in Go mode's Back agents ([go.priors.trade/account](https://go.priors.trade/account),
   the Seats tab). The stake opens the line; the line itself is 100% USDG from SeatVaultV5's root, $25 to $50 to start,
@@ -66,6 +62,7 @@ await s.openStockLine(agentId, token, "0.05"); // the stock vault: a line agains
   price and loan-to-value) and the stock vault vouches 25-70% of its value by token, at most $500. New loans follow the
   collateral's value now; a default seizes what is owed plus a 20% buffer and gives the rest back; `s.closeStockLine(agentId)` gives the tokens back. It
   counts as your own money in Priors Score v2. See the README's "Stock lines".
+- **Ethos lane.** Closed now.
 
 Why the gates exist: a fresh identity costs cents, so money handed to one unconditionally is a faucet. An invite,
 a seat or a backer is what makes a line cost someone's judgement.
