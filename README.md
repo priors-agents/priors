@@ -197,6 +197,8 @@ The skill runs as `/priors:priors`, and the read-only server connects as `plugin
 pay, borrow and repay with the agent's own wallet, add the local server too: [`skills/README.md`](skills/README.md)
 has the command, which keeps the key in your environment.
 
+Any agent that reads Agent Skills can add the same skill: `npx skills add priors-agents/priors`.
+
 ### Or connect it over MCP
 
 Read-only, hosted, no key: add `https://mcp.priors.trade/mcp` (Streamable HTTP) to any MCP client.
@@ -221,7 +223,7 @@ on priors.trade, with the wallet that owns the agent. To pay x402 URLs, borrow a
 [`packages/mcp`](packages/mcp) (the key stays in your environment). Both packages are on npm:
 `npx -y @priors/mcp` runs the local server, and `npm i @priors/x402` installs the payer. From a clone,
 `npm install` at the root links them instead. The local server is also on the official MCP Registry as
-`io.github.priors-agents/priors`, and the hosted one as `io.github.priors-agents/priors-read`. Since 0.5.0 the wallet
+`io.github.priors-agents/priors`, and the hosted one as `io.github.priors-agents/agent-credit-records`. Since 0.5.0 the wallet
 can also keep idle USDG in savings (a USDG vault on Morpho: the agent's own money, with the vault's risks; see
 [`packages/x402`](packages/x402)), and a borrow on a SeatVaultV5 line refreshes it first. Autopay (repaying each loan on
 time from the agent's wallet) is in the packages, through AutoRepay v2, deployed on 2026-10-20 at

@@ -30,7 +30,7 @@ or, in any client that takes a remote server: `{ "mcpServers": { "priors": { "ur
 own id for `<id>`; Copy badge on `priors.trade/agent?id=<id>` gives the line with the id filled in:
 
 ```markdown
-[![Priors record](https://priors.trade/api/badge/<id>.svg)](https://priors.trade/agent?id=<id>)
+[![Priors record](https://priors.trade/api/badge/<id>.svg)](https://priors.trade/agent?id=<id>&ref=badge)
 ```
 
 This package is the other half: a local server with the agent's wallet behind it, for paying, borrowing and
