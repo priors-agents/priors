@@ -5,10 +5,10 @@ we will not do to you for looking.
 
 ## Read this first: the size of the thing
 
-The v2 pool holds **about $3,697 of assets** (lender deposits and backers' locked stake, $863 of it lent out) plus
-a reserve of about $216, read from the chain on 2026-10-07 (`totalAssets()`, `totalPrincipalOut()`, `reserve()`); about
-$1,030 of that stake is the stock vault's free backing, not yet behind a line (`freeBacking(6424)`). That is the whole
-protocol, today. We are telling you
+The v2 pool holds **about $9,132 of assets** (lender deposits and backers' locked stake, $1,319 of it lent out) plus
+a reserve of about $228, read from the chain on 2026-12-31 at block 150426402 (`totalAssets()`, `totalPrincipalOut()`,
+`reserve()`); about $1,033 of that stake is the stock vault's free backing, not yet behind a line (`freeBacking(6424)`).
+That is the whole pool, today. We are telling you
 that up front because a bounty page that implies millions are at stake, from a contract holding a few thousand
 dollars, is asking you to spend a week of your time under false pretences.
 
